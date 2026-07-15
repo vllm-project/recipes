@@ -62,6 +62,7 @@ export const PROVIDERS = {
   "adventists-ai":   { display_name: "Adventists AI",            logo: "/providers/adventists-ai.jpeg" },
   "Amazon-FMR":      { display_name: "Amazon FMR",               logo: "/providers/Amazon-FMR.png" },
   "GensPI":          { display_name: "Vidu (Shengshu Technology)", logo: "/providers/GensPI.png" },
+  "ThaiLLM":         { display_name: "ThaiLLM",                        logo: "/providers/ThaiLLM.png" },
 };
 
 export function getProviderLogo(hfOrg) {
