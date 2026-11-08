@@ -1338,6 +1338,29 @@ export function variantRunsOnHardware(hwProfile, variant, hwId = null) {
   return fitsSingleNode(hwProfile, variant, hwId);
 }
 
+/**
+ * Why `variantRunsOnHardware` refused `variant` on `hwId`, as a short phrase
+ * an author can act on: a precision gate is fixed by the checkpoint format,
+ * a `supported_hardware` list by adding the id, an opt-in profile by naming
+ * the GPU in that list, and a fit budget only by more VRAM (or more nodes).
+ * Returns undefined when the variant does run there.
+ */
+export function variantIncompatibleReason(hwProfile, variant, hwId = null) {
+  if (variantRunsOnHardware(hwProfile, variant, hwId)) return undefined;
+  if (!isPrecisionCompatible(hwProfile, variant)) return `${variant?.precision || "?"} is not supported on ${hwId}`;
+  // `requires_variant_opt_in` excludes a variant that declares no list at all,
+  // which is a different fix from a list that excludes this GPU: the author
+  // has to name it (`supported_hardware: [${hwId}]`), not widen what is there.
+  if (!variant?.supported_hardware?.length && hwProfile?.requires_variant_opt_in) {
+    return `${hwId} requires an explicit supported_hardware entry`;
+  }
+  if (variant?.supported_hardware?.length) return `supported_hardware is ${variant.supported_hardware.join("/")}`;
+  // The budget `fitsSingleNode` compared against — an exact-GPU
+  // `hardware_overrides.<hwId>.vram_minimum_gb` replaces the top-level value,
+  // so quoting the latter would name a number that was never checked.
+  return `the weights do not fit single-node on ${hwId} (${variantVramMinimumGb(variant, hwId) || "?"} GB)`;
+}
+
 // A hardware's list narrows the existing constraints. It can never grant
 // access to a restricted profile or override the checkpoint's own selectors.
 export function variantUnavailableReason(recipe, key, hwId, profile) {

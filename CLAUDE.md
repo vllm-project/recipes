@@ -27,7 +27,7 @@ node scripts/validate-source.mjs --source <name> --dir <path>  # Validate a sour
 pnpm test:overlay                       # Overlay merge/split round-trip over every recipe + scope violations
 pnpm test:schema                        # Recipes + templates match the schema; misspelled keys and references that name nothing are rejected; authoring warnings (src/lib/recipe-lint.js)
 pnpm test:guide-html                    # Guide Markdown renders no raw HTML or unsafe URLs (source-PR previews render guides unreviewed)
-pnpm test:presets                      # Tuned presets: migrating exact-GPU blocks renders identically, baseline opt-out, validation, overlay scope
+pnpm test:presets                      # Tuned presets: migrating exact-GPU blocks renders identically, baseline opt-out, validation, overlay scope, the build rejecting a preset variant that cannot run on its hardware
 pnpm test:preset-links                  # Every preset's own link (Presets tab, Markdown) opens on it, and picking it from any node count lands on its strategy
 pnpm test:context                       # notes / troubleshooting: `when` matching, labels, validation, schema
 pnpm test:coverage                      # Brands greyed only by supported_hardware read as "no recipe yet" (page note, pills, JSON, Markdown)
