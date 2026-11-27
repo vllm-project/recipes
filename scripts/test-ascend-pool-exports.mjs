@@ -100,7 +100,12 @@ test("clients use the proxy's listening interface and keep site-supplied values 
   const template = poolClients({}, result);
   assert.match(template.verify_command, /http:\/\/"\$\{HOST_P0\}":1999/);
   assert.ok(template.benchmark_command.includes('--host "${HOST_P0}"'));
+  result.prefill.processes[0].serve_argv.push("--served-model-name=pool-api");
   const bound = poolClients({}, result, { "hosts.p0.address": "10.0.0.8" });
+  assert.equal(bound.model_id, "pool-api");
+  assert.ok(bound.verify_command.includes('"model": "pool-api"'));
+  assert.ok(bound.benchmark_command.includes("--model test/checkpoint "));
+  assert.ok(bound.benchmark_command.includes("--served-model-name pool-api"));
   assert.ok(bound.verify_command.includes("http://10.0.0.8:1999/"));
   const literal = poolClients({}, result, { "hosts.p0.address": "$OPERATOR_TEXT" });
   assert.ok(literal.benchmark_command.includes("--host '$OPERATOR_TEXT'"));

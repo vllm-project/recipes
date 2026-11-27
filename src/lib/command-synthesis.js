@@ -1956,7 +1956,7 @@ export function resolveOmniCommand(recipe, variantKey, task, hwProfile, hwProfil
     ? `${serveBinary} ${modelId}`
     : `${serveBinary} ${modelId} \\\n  ${lines.join(" \\\n  ")}`;
 
-  return { command, env, modelId };
+  return { command, env, modelId, argv: [...serveBinary.split(/\s+/), modelId, ...filtered] };
 }
 
 /**
