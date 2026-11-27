@@ -1,4 +1,6 @@
-import { renderJsonClient } from "./recipe-clients.js";
+import { optionValue, renderJsonClient } from "./recipe-clients.js";
+import { shellQuote } from "./command-synthesis.js";
+import { substitute } from "./cluster-endpoints.js";
 
 const POOLING_EXAMPLES = {
   embed: {
@@ -17,14 +19,6 @@ const POOLING_EXAMPLES = {
     dataset: "random-rerank",
   },
 };
-
-function optionValue(argv, flag) {
-  for (let i = argv.length - 1; i >= 0; i--) {
-    if (argv[i] === flag) return argv[i + 1];
-    if (argv[i].startsWith(`${flag}=`)) return argv[i].slice(flag.length + 1);
-  }
-  return undefined;
-}
 
 function poolerTask(argv) {
   const task = optionValue(argv, "--pooler-config.task");
@@ -56,11 +50,20 @@ function poolingExample(argv, modelId, conversion) {
   return null;
 }
 
-export function resolveClientCommands({ argv = [], tasks = [], modelId, host, port, client }) {
+export function resolveClientCommands({ argv = [], prefillArgv = [], tasks = [], modelId, host, port, endpoints, omniTask, client }) {
+  const alias = optionValue(argv, "--served-model-name") ?? optionValue(prefillArgv, "--served-model-name");
+  const requestModel = substitute(alias || modelId, endpoints);
   if (client) {
-    const declared = renderJsonClient({ client, modelId, host, port });
+    const declared = renderJsonClient({
+      client, modelId: substitute(modelId, endpoints), servedModelName: alias && requestModel, host, port,
+    });
     return { verifyCmd: declared.verify_command, benchCmd: declared.benchmark_command };
   }
+  // The benchmark loads its tokenizer from the checkpoint and sends the alias in API requests.
+  const modelArgs = [`--model ${shellQuote(substitute(modelId, endpoints))}`];
+  if (alias) modelArgs.push(`--served-model-name ${shellQuote(requestModel)}`);
+  const benchModelArgs = modelArgs.join(" \\\n  ");
+
   const runner = optionValue(argv, "--runner");
   const conversion = optionValue(argv, "--convert");
   const pooling = runner !== "generate" && (
@@ -68,18 +71,18 @@ export function resolveClientCommands({ argv = [], tasks = [], modelId, host, po
     || ["embed", "classify", "reward"].includes(conversion)
   );
 
-  if (pooling) {
+  if (pooling && !omniTask) {
     const example = poolingExample(argv, modelId, conversion);
     if (!example) return { verifyCmd: null, benchCmd: null };
 
     const { endpoint, body, backend, dataset } = example;
-    const payload = JSON.stringify({ model: modelId, ...body }, null, 2).replaceAll("'", "'\\''");
+    const payload = JSON.stringify({ model: requestModel, ...body }, null, 2).replaceAll("'", "'\\''");
     return {
       verifyCmd: `curl http://${host}:${port}${endpoint} \\
   -H "Content-Type: application/json" \\
   -d '${payload}'`,
       benchCmd: `vllm bench serve \\
-  --model ${modelId} \\
+  ${benchModelArgs} \\
   --host ${host} \\
   --port ${port} \\
   --backend ${backend} \\
@@ -92,15 +95,15 @@ export function resolveClientCommands({ argv = [], tasks = [], modelId, host, po
   }
 
   return {
-    verifyCmd: `curl http://${host}:${port}/v1/chat/completions \\
+    verifyCmd: omniTask?.example?.({ host, port, modelId: requestModel }) ?? `curl http://${host}:${port}/v1/chat/completions \\
   -H "Content-Type: application/json" \\
   -d '{
-    "model": "${modelId}",
+    "model": ${JSON.stringify(requestModel).replaceAll("'", "'\\''")},
     "messages": [{"role": "user", "content": "Hello"}],
     "max_tokens": 32
   }'`,
-    benchCmd: `vllm bench serve \\
-  --model ${modelId} \\
+    benchCmd: omniTask?.benchmark || `vllm bench serve \\
+  ${benchModelArgs} \\
   --host ${host} \\
   --port ${port} \\
   --dataset-name random \\

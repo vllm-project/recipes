@@ -141,6 +141,19 @@ function shellArgs(name, command) {
   return result.stdout.split("\0").slice(0, -1);
 }
 
+test("declared clients use the served alias in both the builder and exported commands", () => {
+  const argv = ["--served-model-name", "score-api"];
+  const output = renderRecipeClients(fixture, "alternate", { head_argv: argv });
+  const { verifyCmd, benchCmd } = resolveClientCommands({
+    argv, modelId: output.model_id, client: fixture.client, host: output.host, port: output.port,
+  });
+  assert.equal(output.verify_command, verifyCmd);
+  assert.equal(output.benchmark_command, benchCmd);
+  assert.ok(verifyCmd.includes('"model": "score-api"'));
+  assert.ok(benchCmd.includes("--model example/alternate-checkpoint"));
+  assert.ok(benchCmd.includes("--served-model-name score-api"));
+});
+
 test("real shell preserves Qwen data, apostrophes, newlines and literal dollars", { skip: !posixShell && "POSIX shell unavailable" }, () => {
   const recipe = fresh();
   const literal = "A document's $HEAD_IP and $(printf INJECTED)\nsecond line";
