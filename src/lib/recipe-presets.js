@@ -378,10 +378,8 @@ export function validatePresets(recipe, taxonomy, strategyIds, kvStoreIds = [], 
     }
     const isPd = p.strategy === "pd_cluster";
     if (p.roles && !isPd) errors.push(`${where}.roles: only a pd_cluster preset has roles`);
-    for (const field of ["head_args", "worker_args"]) {
-      if (p[field] !== undefined && !p.strategy?.startsWith("multi_node_")) {
-        errors.push(`${where}.${field}: specify a multi_node_* strategy for node-specific arguments`);
-      }
+    if (p.data_parallel_lb !== undefined && !["multi_node_tp_dp", "multi_node_dep"].includes(p.strategy)) {
+      errors.push(`${where}.data_parallel_lb: specify a multi_node_tp_dp or multi_node_dep strategy`);
     }
     if (p.default) {
       const slot = `${p.hardware}|${p.strategy || "*"}|${(p.variants || []).join(",") || "*"}`;

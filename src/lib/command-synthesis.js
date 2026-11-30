@@ -152,6 +152,20 @@ const nativeParallelFlags = {
 const nativeLongFlags = new Set([...Object.values(nativeParallelFlags), "--dcp-comm-backend"]);
 const pcpRoleFlags = new Set(["--port", "--kv-transfer-config", "--decode-context-parallel-size", "--dcp-comm-backend"]);
 const ascendPcpRoleFlags = new Set([...pcpRoleFlags, "--data-parallel-rpc-port"]);
+
+function parallelArgValues(args) {
+  const aliases = {
+    ...nativeParallelFlags,
+    "-dpl": "--data-parallel-size-local", "-dpn": "--data-parallel-rank", "-dpr": "--data-parallel-start-rank",
+    "-dph": "--data-parallel-hybrid-lb", "-dpe": "--data-parallel-external-lb", "-dpm": "--data-parallel-multi-port-external-lb",
+  };
+  return new Map(args.flatMap((token, i) => {
+    if (typeof token !== "string" || !/^--?\w/.test(token)) return [];
+    const [flag, ...value] = token.split("=");
+    return [[aliases[flag] || flag.replaceAll("_", "-"), value.length ? value.join("=") : args[i + 1]]];
+  }));
+}
+
 function normalizePcpArgs(args, flags) {
   return args.flatMap((arg) => {
     if (typeof arg !== "string" || !arg.startsWith("-")) return [arg];
@@ -1887,6 +1901,8 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
   const variant = recipe.variants?.[variantKey] || recipe.variants?.default || {};
   enabledFeatures = (enabledFeatures || []).filter((key) => isFeatureAllowedForVariant(variant, key));
   const strategy = strategies[strategyName] || {};
+  const internalMultiNodeDp = nodeCount > 1 && preset?.strategy === strategyName
+    && preset.data_parallel_lb === "internal" && ["multi_node_dep", "multi_node_tp_dp"].includes(strategyName);
   const hwProfile = taxonomy.hardware_profiles?.[hwProfileId] || {};
   const gen = normalizeGeneration(hwProfile.generation || hwProfile.gpu_generation);
   const gpuCount = typeof hwProfile.gpu_count === "number" ? hwProfile.gpu_count : 1;
@@ -2170,7 +2186,13 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
       args.push(...kept);
     }
     if (strategy.deploy_type !== "pd_cluster") {
-      if (strategy.vllm_args) args.push(...strategy.vllm_args);
+      if (strategy.vllm_args) {
+        // DEP declares hybrid LB in the catalog. Internal LB replaces this default.
+        const strategyArgs = internalMultiNodeDp
+          ? strategy.vllm_args.filter((arg) => arg !== "--data-parallel-hybrid-lb")
+          : strategy.vllm_args;
+        args.push(...strategyArgs);
+      }
     } else if (roleOverride) {
       if (strategy[roleOverride]?.vllm_args) args.push(...strategy[roleOverride].vllm_args);
       const transfer = pdConnector?.[roleOverride]?.config;
@@ -2355,10 +2377,6 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
       ? so?.[roleOverride]?.hardware_overrides?.[hwProfileId]
       : null;
     if (roleExactHo?.extra_args) args.push(...roleExactHo.extra_args);
-    if (isMulti && preset?.strategy === strategyName) {
-      const nodeArgs = nodeRole === "head" ? preset.head_args : preset.worker_args;
-      if (nodeArgs) args.push(...nodeArgs);
-    }
 
     // 6. Advanced tuning args (from UI's Advanced panel)
     if (advancedArgs && advancedArgs.length) args.push(...advancedArgs);
@@ -2462,6 +2480,21 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
       const localDp = Number.isInteger(raw) && raw > 0 ? raw : (strategy.parallelism === "tp_dp" ? 1 : gpuCount);
       out = out.map((arg) => arg === "{dp_size}" ? String(nodeCount * localDp)
         : arg === "{dp_start_rank}" ? String(mpRank * localDp) : arg);
+      if (internalMultiNodeDp) {
+        const flags = parallelArgValues(out);
+        const conflict = ["--data-parallel-hybrid-lb", "--data-parallel-external-lb", "--data-parallel-multi-port-external-lb",
+          "--data-parallel-rank"].find((flag) => flags.has(flag));
+        if (conflict) throw new RangeError(`${strategyName}: ${conflict} conflicts with data_parallel_lb: internal.`);
+        if (mpRank === 0 && (flags.has("--headless") || flags.has("--data-parallel-start-rank"))) {
+          throw new RangeError(`${strategyName}: the internal DP head must serve requests without --headless or --data-parallel-start-rank.`);
+        }
+        if (mpRank > 0) {
+          if (Number(flags.get("--data-parallel-start-rank")) !== mpRank * localDp) {
+            throw new RangeError(`${strategyName}: internal DP node ${mpRank} requires --data-parallel-start-rank ${mpRank * localDp}.`);
+          }
+          if (!flags.has("--headless")) out.push("--headless");
+        }
+      }
     }
     if (nativePcpDeclaration !== undefined || (strategyName === "multi_node_tp" && strategyTp !== undefined)) {
       let declaredTp = strategyTp;
@@ -2489,16 +2522,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
           || pdRoleValue(recipe, roleOverride, "pcp", hwProfile, hwProfileId) != null)) {
       // A late CLI override must not invalidate the topology advertised to
       // the connector/router. Set topology through role fields, not raw args.
-      const aliases = {
-        ...nativeParallelFlags,
-        "-dpl": "--data-parallel-size-local", "-dpn": "--data-parallel-rank", "-dpr": "--data-parallel-start-rank",
-        "-dph": "--data-parallel-hybrid-lb", "-dpe": "--data-parallel-external-lb", "-dpm": "--data-parallel-multi-port-external-lb",
-      };
-      const flags = new Map(out.flatMap((token, i) => {
-        if (typeof token !== "string" || !/^--?\w/.test(token)) return [];
-        const [flag, ...value] = token.split("=");
-        return [[aliases[flag] || flag.replaceAll("_", "-"), value.length ? value.join("=") : out[i + 1]]];
-      }));
+      const flags = parallelArgValues(out);
       const meta = roleMeta(roleOverride);
       const rankFlag = meta.parallelism === "dep" ? depRankFlag(meta) : null;
       const expected = { "--tensor-parallel-size": meta.tp, "--pipeline-parallel-size": meta.pp };
@@ -2752,8 +2776,25 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
   const serveHead = dynamo
     ? `${dynamo.launcher || "python3 -m dynamo.vllm"} --model ${modelId}`
     : `vllm serve ${modelId}`;
+  function finalServeArgs(args) {
+    const tokens = args.filter(Boolean);
+    if (!tokens.includes("--headless")) return dedupeArgs(tokens);
+    // --headless already selects zero API processes. Drop explicit counts,
+    // including aliases and --flag=value forms, after all role/transport edits.
+    const kept = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const arg = tokens[i];
+      if (!/^(?:--api[-_]server[-_]count|-asc)(?:=|$)/.test(arg)) {
+        kept.push(arg);
+        continue;
+      }
+      const value = tokens[i + 1];
+      if (!arg.includes("=") && value !== undefined && (!value.startsWith("-") || /^-\d+$/.test(value))) i++;
+    }
+    return dedupeArgs(kept);
+  }
   function formatCommand(args) {
-    const filtered = dedupeArgs(args.filter(Boolean));
+    const filtered = finalServeArgs(args);
     if (filtered.length === 0) return serveHead;
     // Pair each --flag with its immediate value on the same line so the output
     // reads like the human-written command in the recipe guide, not
@@ -2776,7 +2817,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
   // quoting, no line continuations) so JSON consumers can spawn vllm without
   // going through a shell. ["vllm", "serve", "<model>", ...flags].
   function formatArgv(args) {
-    const filtered = dedupeArgs(args.filter(Boolean));
+    const filtered = finalServeArgs(args);
     const head = dynamo
       ? [...(dynamo.launcher || "python3 -m dynamo.vllm").split(/\s+/), "--model", modelId]
       : ["vllm", "serve", modelId];
