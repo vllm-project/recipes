@@ -54,12 +54,14 @@ function migrate(recipe) {
       const ho = so.hardware_overrides?.[hw];
       if (ho?.extra_args) p.args = ho.extra_args;
       if (ho?.extra_env) p.env = ho.extra_env;
+      if (ho?.remove_env) p.remove_env = ho.remove_env;
       delete so.hardware_overrides?.[hw];
       for (const role of ["prefill", "decode"]) {
         const rho = so[role]?.hardware_overrides?.[hw];
         const r = {};
         if (rho?.extra_args) r.args = rho.extra_args;
         if (rho?.extra_env) r.env = rho.extra_env;
+        if (rho?.remove_env) r.remove_env = rho.remove_env;
         delete so[role]?.hardware_overrides?.[hw];
         for (const k of ["nodes", "parallelism"]) {
           const map = so[role]?.[k];
@@ -262,6 +264,45 @@ test("only multi-node DP presets declare internal data parallel load balancing",
     const candidate = { ...preset, strategy };
     assert.ok(errors(candidate).some((error) => error.includes("mp.data_parallel_lb")), String(strategy));
   }
+});
+
+test("PD presets and points can remove and restore inherited environment variables per role", () => {
+  const r = structuredClone(recipe);
+  r.model.base_env = { SHARED: "base", BOTH_ROLES: "base" };
+  r.strategy_overrides = {
+    pd_cluster: { hardware_overrides: { gb200: { extra_env: { FROM_HARDWARE: "hardware" }, remove_env: ["SHARED"] } } },
+  };
+  r.presets.pd = {
+    ...r.presets.pd, env: { SHARED: "preset" }, remove_env: ["FROM_HARDWARE"],
+    roles: { decode: { remove_env: ["SHARED"] } },
+    points: {
+      inherit: { label: "Inherit" },
+      restore: {
+        label: "Restore", env: { FROM_HARDWARE: "point" }, remove_env: ["SHARED"],
+        roles: { decode: { env: { SHARED: "decode point" }, remove_env: ["BOTH_ROLES"] } },
+      },
+    },
+  };
+  const renderPoint = (preset, point) => resolveCommand(r, "default", "pd_cluster", "gb200", [], strategies, taxonomy,
+    [], 1, null, {}, null, null, undefined, null, "http", null, preset, point);
+  const baseline = renderPoint(BASELINE);
+  assert.equal(baseline.prefill.env.FROM_HARDWARE, "hardware");
+  assert.ok(!Object.hasOwn(baseline.prefill.env, "SHARED"));
+
+  const inherited = renderPoint("pd", "inherit");
+  assert.equal(inherited.prefill.env.SHARED, "preset");
+  assert.ok(!Object.hasOwn(inherited.decode.env, "SHARED"));
+  for (const worker of [inherited.prefill, inherited.decode]) {
+    assert.ok(!Object.hasOwn(worker.env, "FROM_HARDWARE"));
+    assert.equal(worker.env.BOTH_ROLES, "base");
+  }
+
+  const restored = renderPoint("pd", "restore");
+  for (const worker of [restored.prefill, restored.decode]) assert.equal(worker.env.FROM_HARDWARE, "point");
+  assert.ok(!Object.hasOwn(restored.prefill.env, "SHARED"));
+  assert.equal(restored.prefill.env.BOTH_ROLES, "base");
+  assert.equal(restored.decode.env.SHARED, "decode point");
+  assert.ok(!Object.hasOwn(restored.decode.env, "BOTH_ROLES"));
 });
 
 test("a PD preset and its points supply an editable router port", () => {
