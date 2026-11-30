@@ -306,6 +306,53 @@ test("a PD preset and its points supply an editable router port", () => {
   assert.ok(errors.some((e) => e.includes("pd.points.alternate.router_port")));
 });
 
+test("shared-node PD points inherit placement and rederive widths when it changes", () => {
+  const preset = { shared_node: true, roles: { prefill: { tp: 2 }, decode: { parallelism: "dep", tp: 2 } },
+    points: { inherit: { default: true }, dedicated: { shared_node: false },
+      pinned: { shared_node: false, roles: { prefill: { tp: 4 } } } } };
+  const effective = (point) => effectivePreset(preset, point, () => "tep");
+  assert.equal(effective().shared_node, true);
+  assert.equal(effective().roles.prefill.tp, 2);
+  assert.equal(effective("dedicated").shared_node, false);
+  assert.equal(effective("dedicated").roles.prefill.tp, undefined);
+  assert.equal(effective("dedicated").roles.decode.tp, 2);
+  assert.equal(effective("pinned").roles.prefill.tp, 4);
+  delete preset.shared_node;
+  preset.points.dedicated.shared_node = true;
+  assert.equal(effective("dedicated").roles.prefill.tp, undefined);
+});
+
+test("shared_node validates preset and point hardware, scope and effective role counts", () => {
+  const preset = { label: "PD", hardware: "gb200", strategy: "pd_cluster", roles: { decode: { nodes: 2 } },
+    points: { shared: { label: "Shared", shared_node: true, roles: { decode: { nodes: 1 } } } } };
+  const presets = { pd: preset };
+  const schema = new Ajv({ strict: false }).compile(buildRecipeSchema({ taxonomy, strategies }).properties.presets);
+  assert.equal(schema(presets), true);
+  preset.points.shared.shared_node = "yes";
+  assert.equal(schema(presets), false);
+  preset.points.shared.shared_node = true;
+  preset.shared_node = 1;
+  assert.equal(schema(presets), false);
+  preset.shared_node = false;
+  const errors = (tax = taxonomy) => validatePresets({ ...recipe, presets }, tax, recipe.compatible_strategies);
+  assert.deepEqual(errors(), []);
+  delete preset.points.shared.roles;
+  assert.ok(errors().some((e) => e.includes("points.shared.roles.decode.nodes")));
+  preset.roles.decode.nodes = 1;
+  preset.shared_node = true;
+  preset.points.shared = { label: "Resize", roles: { prefill: { nodes: 2 } } };
+  assert.ok(errors().some((e) => e.includes("points.shared.roles.prefill.nodes")));
+  preset.points.shared.shared_node = false;
+  assert.deepEqual(errors(), []);
+  for (const gpu_count of [1, 3]) {
+    const tax = { ...taxonomy, hardware_profiles: { gb200: { gpu_count } } };
+    assert.ok(errors(tax).some((e) => e.includes("presets.pd.shared_node")));
+  }
+  preset.strategy = "single_node_tp";
+  assert.ok(errors().some((e) => e.includes("presets.pd.shared_node")));
+  assert.ok(errors().some((e) => e.includes("points.shared.shared_node")));
+});
+
 test("preset validation", () => {
   const errs = (presets) => validatePresets({ ...recipe, presets }, taxonomy, ["single_node_tp", "pd_cluster"]);
   assert.deepEqual(errs(recipe.presets), []);

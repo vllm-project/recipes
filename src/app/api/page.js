@@ -69,6 +69,9 @@ Recipes can override the implementation and settings through existing named pres
 PD renderings include \`prefill.node_commands[]\` and \`decode.node_commands[]\`, with every node's
 \`node_rank\`, \`command\`, \`argv\`, \`env\`, and Docker equivalents. Run each on its named node;
 the singular role \`command\` remains the node selected by \`prefill_rank\` / \`decode_rank\`.
+A PD rendering with \`shared_node: true\` uses one physical host (\`node_count: 1\`).
+Run both role commands on \`$PREFILL_NODE_1\`. Each role's \`devices\` array lists
+its local devices, and each role has one entry in \`node_commands[]\` at rank zero.
 
 ## Static files
 

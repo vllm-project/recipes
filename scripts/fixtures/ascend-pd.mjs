@@ -25,6 +25,26 @@ export function ascendPdRecipe() {
   };
 }
 
+export function sharedAscendPdRecipe(hardware = "ascend_910c") {
+  const recipe = ascendPdRecipe();
+  recipe.meta.hardware = { [hardware]: "supported" };
+  recipe.variants.default.supported_hardware = [hardware];
+  const preset = recipe.presets.ascend_pd;
+  preset.hardware = hardware;
+  preset.shared_node = true;
+  const { prefill, decode } = preset.roles;
+  delete prefill.nodes;
+  delete decode.nodes;
+  decode.tp = 2;
+  if (hardware === "ascend_950dt") {
+    Object.assign(prefill, { parallelism: "dep", tp: 2, pp: 1, data_parallel_lb: "internal",
+      args: ["--port", "8088", "--data-parallel-rpc-port", "13388"] });
+    Object.assign(decode, { data_parallel_lb: "internal",
+      args: ["--port", "8092", "--data-parallel-rpc-port", "13389"] });
+  }
+  return recipe;
+}
+
 export const ascendPdPools = (rank = 0) => ({
   prefill: { nodes: 4, parallelism: "tp", rank },
   decode: { nodes: 4, parallelism: "dep", rank },

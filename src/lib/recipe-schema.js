@@ -333,6 +333,7 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
         ] };
         const routerPort = { type: "integer", minimum: 1, maximum: 65535 };
         const point = obj({
+          shared_node: { type: "boolean" },
           router_port: routerPort,
           label: { type: "string" },
           concurrency: { type: "integer", minimum: 1 },
@@ -350,6 +351,7 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
           hardware: gpuId,
           strategy: strategyId,
           data_parallel_lb: { const: "internal" },
+          shared_node: { type: "boolean" },
           router_port: routerPort,
           variants: { type: "array", minItems: 1, items: { type: "string" } },
           workload: { type: "string" },

@@ -7,7 +7,7 @@ import { buildDockerArgv, buildDockerRun, computeDockerMeta, pdConnectorKey, pdC
 import { applyPresetArgOps, validatePresets } from "../src/lib/recipe-presets.js";
 import { pickPdNodes, renderCommand } from "../src/lib/recipe-render.js";
 import { contentDir } from "../src/lib/content-root.js";
-import { ascendPdPools, ascendPdRecipe } from "./fixtures/ascend-pd.mjs";
+import { ascendPdPools, ascendPdRecipe, sharedAscendPdRecipe } from "./fixtures/ascend-pd.mjs";
 
 // Recipes live in their source repos; read the assembled tree (run
 // build-recipes-api or assemble-content first).
@@ -439,10 +439,104 @@ test("Ascend DEP uses native external DP modes with every rank and endpoint", ()
 
 // Render the preset's own node counts and point, as the JSON API build does.
 function renderAscendPreset(fixture, point) {
-  const hw = "ascend_950dt";
+  const hw = fixture.presets.ascend_pd.hardware;
   const nodes = pickPdNodes(taxonomy.hardware_profiles[hw], fixture.variants.default, fixture, strategies, hw, "ascend_pd", point, "default");
   return renderCommand(fixture, "default", "pd_cluster", hw, 1, [], strategies, taxonomy, nodes, null, "ascend_pd", point, true);
 }
+
+test("shared A3 PD uses one host, two eight-NPU pools and four external decode endpoints", () => {
+  const r = renderAscendPreset(sharedAscendPdRecipe());
+  assert.equal(r.shared_node, true);
+  assert.equal(r.node_count, 1);
+  assert.equal(flag(r.prefill.argv, "--tensor-parallel-size"), "2");
+  assert.equal(flag(r.prefill.argv, "--pipeline-parallel-size"), "4");
+  assert.equal(flag(r.decode.argv, "--data-parallel-size-local"), "4");
+  assert.ok(r.decode.argv.includes("--data-parallel-multi-port-external-lb"));
+  assert.equal(flag(r.decode.argv, "--data-parallel-address"), "$PREFILL_NODE_1");
+  assert.deepEqual(r.router.argv.slice(r.router.argv.indexOf("--prefiller-hosts")), [
+    "--prefiller-hosts", "$PREFILL_NODE_1", "--prefiller-ports", "8001",
+    "--decoder-hosts", ...Array(4).fill("$PREFILL_NODE_1"), "--decoder-ports", "8002", "8003", "8004", "8005",
+  ]);
+  for (const [name, start] of [["prefill", 0], ["decode", 8]]) {
+    const role = r[name];
+    const devices = Array.from({ length: 8 }, (_, i) => start + i);
+    const mounts = devices.map((id) => `/dev/davinci${id}`);
+    assert.deepEqual(role.devices, devices);
+    assert.equal(role.env.ASCEND_RT_VISIBLE_DEVICES, devices.join(","));
+    assert.equal(role.env.HCCL_IF_IP, "$PREFILL_NODE_1");
+    assert.equal(role.node_commands.length, 1);
+    assert.deepEqual(role.docker_argv.filter((arg) => /^\/dev\/davinci\d+$/.test(arg)), mounts);
+    assert.deepEqual([...role.docker_command.matchAll(/--device (\/dev\/davinci\d+)\b/g)].map((m) => m[1]), mounts);
+    assert.deepEqual(kvCfg(r, name).kv_connector_extra_config, {
+      prefill: { dp_size: 1, tp_size: 2, pp_size: 4 }, decode: { dp_size: 4, tp_size: 2, pp_size: 1 },
+    });
+  }
+});
+
+test("shared 950DT internal DEP uses four devices and one HTTP endpoint per role", () => {
+  const r = renderAscendPreset(sharedAscendPdRecipe("ascend_950dt"));
+  for (const [name, ids, rpc] of [["prefill", "0,1,2,3", "13388"], ["decode", "4,5,6,7", "13389"]]) {
+    const role = r[name];
+    assert.equal(role.env.ASCEND_RT_VISIBLE_DEVICES, ids);
+    assert.equal(flag(role.argv, "--tensor-parallel-size"), "2");
+    assert.equal(flag(role.argv, "--data-parallel-size"), "2");
+    assert.equal(flag(role.argv, "--data-parallel-rpc-port"), rpc);
+    assert.doesNotMatch(role.command, /--data-parallel-([\w-]+-lb|start-rank)\b/);
+  }
+  assert.deepEqual(r.router.argv.slice(r.router.argv.indexOf("--prefiller-hosts")), [
+    "--prefiller-hosts", "$PREFILL_NODE_1", "--prefiller-ports", "8088",
+    "--decoder-hosts", "$PREFILL_NODE_1", "--decoder-ports", "8092",
+  ]);
+});
+
+test("shared Ascend PCP external DEP sizes local ranks from the prefill half", () => {
+  const fixture = sharedAscendPdRecipe();
+  Object.assign(fixture.presets.ascend_pd.roles.prefill, { parallelism: "dep", tp: 1, pcp: 4, pp: 1,
+    args: ["--port", "8100"] });
+  const { prefill, router } = renderAscendPreset(fixture);
+  assert.equal(flag(prefill.argv, "--prefill-context-parallel-size"), "4");
+  assert.equal(flag(prefill.argv, "--data-parallel-size-local"), "2");
+  assert.ok(prefill.docker_argv.includes("ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7"));
+  assert.ok(!prefill.docker_argv.includes("--env=ASCEND_RT_VISIBLE_DEVICES"));
+  const start = router.argv.indexOf("--prefiller-ports") + 1;
+  assert.deepEqual(router.argv.slice(start, start + 2), ["8100", "8101"]);
+});
+
+test("shared PD rejects overlapping rank ports and conflicting recipe device masks", () => {
+  const fixture = sharedAscendPdRecipe();
+  const { prefill, decode } = fixture.presets.ascend_pd.roles;
+  Object.assign(prefill, { parallelism: "dep", pp: 1, tp: 2, args: ["--port", "8110"] });
+  decode.args = ["--port", "8113"];
+  assert.throws(() => renderAscendPreset(fixture), /prefill HTTP.*8110.*8113.*decode HTTP.*8113.*overlap/i);
+  decode.args = ["--port", "8114"];
+  decode.env.ASCEND_RT_VISIBLE_DEVICES = "0,1,2,3,4,5,6,7";
+  assert.throws(() => renderAscendPreset(fixture), /decode.*ASCEND_RT_VISIBLE_DEVICES.*shared_node/);
+  decode.env.ASCEND_RT_VISIBLE_DEVICES = "8,9,10,11,12,13,14,15";
+  assert.doesNotThrow(() => renderAscendPreset(fixture));
+});
+
+test("a point can switch back to the ordinary dedicated-node rendering", () => {
+  const fixture = sharedAscendPdRecipe();
+  const preset = fixture.presets.ascend_pd;
+  preset.roles.prefill.nodes = 1;
+  preset.roles.decode.nodes = 1;
+  delete preset.shared_node;
+  const ordinary = renderAscendPreset(fixture);
+  assert.equal(Object.hasOwn(ordinary, "shared_node"), false);
+  assert.equal(Object.hasOwn(ordinary.decode, "devices"), false);
+  assert.equal(flag(ordinary.decode.argv, "--data-parallel-address"), "$DECODE_NODE_1");
+  preset.shared_node = true;
+  preset.points = { dedicated: { label: "Dedicated nodes", shared_node: false } };
+  assert.deepEqual(renderAscendPreset(fixture, "dedicated"), { ...ordinary, preset_point: "dedicated" });
+});
+
+test("a shared preset must satisfy both the physical host and per-pool device floors", () => {
+  const recipe = sharedAscendPdRecipe();
+  recipe.strategy_min_gpus = { pd_cluster: 32 };
+  assert.throws(() => renderAscendPreset(recipe), /shared_node has 16 devices.*pd_cluster requires 32/);
+  recipe.strategy_min_gpus = { dep: 16 };
+  assert.throws(() => renderAscendPreset(recipe), /decode: shared_node assigns 8 devices/);
+});
 
 test("Ascend internal DEP serves two local decode ranks at one endpoint", () => {
   const fixture = ascendPdRecipe();

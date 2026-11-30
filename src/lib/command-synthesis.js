@@ -1203,17 +1203,17 @@ const ASCEND_HOST_MOUNTS = [
 // Ascend has no `--gpus`-style flag: each NPU is its own `/dev/davinci<N>`
 // node, and `davinci_manager` plus `hisi_hdc` carry device management and the
 // host-device channel.
-function ascendDeviceNodes(deviceCount) {
+function ascendDeviceNodes(deviceCount, ids = Array.from({ length: deviceCount }, (_, i) => i)) {
   return [
-    ...Array.from({ length: deviceCount }, (_, i) => `/dev/davinci${i}`),
+    ...ids.map((id) => `/dev/davinci${id}`),
     "/dev/davinci_manager",
     "/dev/hisi_hdc",
   ];
 }
 
 // Four devices per line keeps a 16-NPU node readable without wrapping.
-function ascendDockerFlags(deviceCount) {
-  const devices = ascendDeviceNodes(deviceCount).map((node) => `--device ${node}`);
+function ascendDockerFlags(deviceCount, ids) {
+  const devices = ascendDeviceNodes(deviceCount, ids).map((node) => `--device ${node}`);
   const lines = [];
   for (let i = 0; i < devices.length; i += 4) {
     lines.push(devices.slice(i, i + 4).join(" "));
@@ -1222,9 +1222,9 @@ function ascendDockerFlags(deviceCount) {
   return lines.join(" \\\n  ");
 }
 
-function ascendDockerArgv(deviceCount) {
+function ascendDockerArgv(deviceCount, ids) {
   const argv = [];
-  for (const node of ascendDeviceNodes(deviceCount)) argv.push("--device", node);
+  for (const node of ascendDeviceNodes(deviceCount, ids)) argv.push("--device", node);
   for (const mount of ASCEND_HOST_MOUNTS) argv.push("-v", mount);
   return argv;
 }
@@ -1450,6 +1450,12 @@ export function computeDockerMeta(recipe, variant, hwProfile, hwId = null, taxon
   };
 }
 
+// Keep a shared PD role's Docker command and argv on the same physical NPUs.
+export function dockerMetaForDevices(meta, devices) {
+  if (!meta.isNpu || !devices) return meta;
+  return { ...meta, npuDeviceIds: devices, gpuFlags: ascendDockerFlags(meta.npuDeviceCount, devices) };
+}
+
 // argv form of the brand-specific GPU flags from computeDockerMeta. Mirrors
 // the shell-string above token-for-token so docker_command and docker_argv
 // stay consistent.
@@ -1467,7 +1473,7 @@ function dockerGpuArgv(meta) {
     return ["--device", "/dev/dri", "-v", "/dev/dri/by-path:/dev/dri/by-path", "--shm-size", "16g"];
   }
   if (meta.isNpu) {
-    return ascendDockerArgv(meta.npuDeviceCount);
+    return ascendDockerArgv(meta.npuDeviceCount, meta.npuDeviceIds);
   }
   if (meta.isIntel) {
     return ["--shm-size", "16g"];
@@ -1936,6 +1942,24 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
   const hwProfile = taxonomy.hardware_profiles?.[hwProfileId] || {};
   const gen = normalizeGeneration(hwProfile.generation || hwProfile.gpu_generation);
   const gpuCount = typeof hwProfile.gpu_count === "number" ? hwProfile.gpu_count : 1;
+  const sharedNode = strategy.deploy_type === "pd_cluster" && preset?.shared_node === true;
+  if (sharedNode) {
+    if (!Number.isInteger(gpuCount) || gpuCount < 2 || gpuCount % 2 !== 0) {
+      throw new RangeError("PD shared_node requires an even number of at least two devices on one host.");
+    }
+    if (!["Huawei", "NVIDIA", "AMD"].includes(hwProfile.brand)) {
+      throw new RangeError("PD shared_node requires hardware with a supported per-process device mask.");
+    }
+    const minDevices = minGpusForStrategy(recipe, strategyName, hwProfileId);
+    if (minDevices > gpuCount) {
+      throw new RangeError(`PD shared_node has ${gpuCount} devices on one host, but pd_cluster requires ${minDevices}.`);
+    }
+    nodeCount = 1;
+  }
+  const roleHost = (role, index = 1) => sharedNode ? "$PREFILL_NODE_1" : `$${role.toUpperCase()}_NODE_${index}`;
+  // Recipe args, connector JSON and environment values can embed the role host.
+  const sharedHost = (value) => typeof value === "string"
+    ? value.replace(/\$(?:PREFILL|DECODE)_NODE_\d+\b|\$\{(?:PREFILL|DECODE)_NODE_\d+\}/g, "$PREFILL_NODE_1") : value;
   const totalGpus = gpuCount * Math.max(1, nodeCount);
   const nativePcpDeclaration = nativeParallelSize(recipe, strategyName, "pcp", hwProfile, hwProfileId);
   const nativePcp = nativePcpDeclaration ?? 1;
@@ -2024,14 +2048,15 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
   const roleMeta = (role) => {
     const raw = pdNodes?.[role];
     const selected = typeof raw === "number" ? { nodes: raw } : raw || {};
-    const nodes = selected.nodes ?? (nodeCount > 1 ? 1 : 0);
+    const nodes = sharedNode ? 1 : selected.nodes ?? (nodeCount > 1 ? 1 : 0);
     const allowed = pdPoolModes(recipe);
     const declaredMode = pdRoleParallelism(recipe, strategy, role, hwProfile, hwProfileId);
     const requested = selected.parallelism || declaredMode;
     const parallelism = allowed.includes(requested) ? requested : allowed[0];
     const value = (key) => pdRoleValue(recipe, role, key, hwProfile, hwProfileId)
       ?? parallelSizeForHardware(strategy[role]?.[key], hwProfile, hwProfileId);
-    const poolGpus = nodes === 0 ? Math.floor(gpuCount / 2) : nodes * gpuCount;
+    const devicesPerNode = sharedNode ? gpuCount / 2 : gpuCount;
+    const poolGpus = nodes === 0 ? Math.floor(gpuCount / 2) : nodes * devicesPerNode;
     const pp = value("pp") ?? 1;
     const declaredPcp = value("pcp");
     const pcp = declaredPcp ?? 1;
@@ -2046,11 +2071,14 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
       if (matchesPreset) roleTp = presetRole.tp;
     } else if (parallelism === "dep") {
       roleTp = value("tp");
-    } else if (declaredPcp != null && parallelism === declaredMode && inheritsStrategyTp(role, parallelism, nodes)) {
+    } else if (!sharedNode && declaredPcp != null && parallelism === declaredMode && inheritsStrategyTp(role, parallelism, nodes)) {
       roleTp = value("tp");
     }
     const tp = roleTp ?? (parallelism === "dep" ? 1 : poolGpus / (pp * pcp));
     const fail = (message) => { throw new RangeError(`PD ${role}: ${message}`); };
+    if (sharedNode && nodesForStrategy(recipe, parallelism, devicesPerNode, hwProfileId) > 1) {
+      fail(`shared_node assigns ${devicesPerNode} devices, below the ${parallelism.toUpperCase()} strategy minimum.`);
+    }
     if (!Number.isInteger(nodes) || nodes < 0 || !Number.isInteger(tp) || tp < 1 || !Number.isInteger(pp) || pp < 1
         || !Number.isInteger(pcp) || pcp < 1) {
       fail("nodes, TP, PP and PCP must form a positive integer layout (nodes=0 denotes a shared node).");
@@ -2066,14 +2094,16 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
     }
     if (internalDp && nodes !== 1) fail("data_parallel_lb: internal requires one dedicated node. Use external for multiple nodes.");
     if (parallelism === "dep") {
-      if (pp !== 1 || tp * pcp > gpuCount || gpuCount % (tp * pcp)) fail("DEP requires PP1 and TP × PCP that divides the devices per node.");
+      if (pp !== 1 || tp * pcp > devicesPerNode || devicesPerNode % (tp * pcp)) fail("DEP requires PP1 and TP × PCP that divides the devices per node.");
       if (externalDp && (nodes < 1 || recipe.model?.architecture === "dense")) fail("external DEP requires a MoE model and dedicated role nodes.");
     }
-    const dpLocal = parallelism === "dep" ? gpuCount / (tp * pcp) : 0;
+    const dpLocal = parallelism === "dep" ? devicesPerNode / (tp * pcp) : 0;
     const dpSize = parallelism === "dep" ? Math.max(1, nodes) * dpLocal : 1;
-    const currentNode = Math.max(0, Math.min(Math.max(1, nodes) - 1, selected.rank ?? 0));
+    const currentNode = sharedNode ? 0 : Math.max(0, Math.min(Math.max(1, nodes) - 1, selected.rank ?? 0));
     if (pdHasPcp && !Number.isInteger(currentNode)) fail("PCP requires an integer node rank.");
-    return { nodes, parallelism, tp, pcp, pp, dpLocal, dpSize, poolGpus, currentNode, startRank: currentNode * dpLocal, internalDp };
+    const devices = sharedNode ? Array.from({ length: devicesPerNode }, (_, i) => role === "prefill" ? i : i + devicesPerNode) : null;
+    return { nodes, parallelism, tp, pcp, pp, dpLocal, dpSize, poolGpus, currentNode, startRank: currentNode * dpLocal, internalDp,
+      ...(devices && { devices }) };
   };
 
   // PD KV transfer connector: the pick when this hardware and router can run
@@ -2316,8 +2346,9 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
         // Internal LB keeps one HTTP entry, so no rank/LB-mode flag is emitted.
         const rankFlag = depRankFlag(meta);
         if (rankFlag) args.push(rankFlag, String(meta.startRank));
-        args.push("--data-parallel-address", "$" + roleKey.toUpperCase() + "_NODE_1");
-        args.push("--data-parallel-rpc-port", "$" + roleKey.toUpperCase() + "_DP_RPC_PORT");
+        args.push("--data-parallel-address", roleHost(roleKey));
+        const rpcPort = sharedNode ? (roleKey === "prefill" ? "13345" : "13346") : `$${roleKey.toUpperCase()}_DP_RPC_PORT`;
+        args.push("--data-parallel-rpc-port", rpcPort);
         if (!meta.internalDp && externalDp && meta.dpSize > 1) {
           args.push(meta.dpLocal > 1 ? "--data-parallel-multi-port-external-lb" : "--data-parallel-external-lb");
         } else if (!externalDp && !meta.internalDp && meta.nodes > 1) {
@@ -2333,7 +2364,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
         if (meta.nodes > 1) {
           args.push("--nnodes", String(meta.nodes));
           args.push("--node-rank", String(meta.currentNode));
-          args.push("--master-addr", "$" + roleKey.toUpperCase() + "_NODE_1");
+          args.push("--master-addr", roleHost(roleKey));
           if (meta.currentNode > 0) args.push("--headless");
         }
       }
@@ -2537,7 +2568,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
       }
       out = nativePcpArgs(out, nativePcpDeclaration, declaredTp, isMulti ? nodeCount : 1, mpRank, gpuCount);
     }
-    if (pdHasPcp && roleOverride) out = normalizePcpArgs(out, ascendPdPcp ? ascendPcpRoleFlags : pcpRoleFlags);
+    if ((pdHasPcp || sharedNode) && roleOverride) out = normalizePcpArgs(out, ascendPdPcp || sharedNode ? ascendPcpRoleFlags : pcpRoleFlags);
     // Check the final Ascend transfer config after normal catalog composition
     // and preset edits, without restricting the implementation name.
     if (ascend && roleOverride) {
@@ -2551,7 +2582,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
       }
     }
     if (roleOverride && strategy.deploy_type === "pd_cluster"
-        && (externalDp || nativePdPcp || preset?.roles?.[roleOverride]?.tp != null
+        && (sharedNode || externalDp || nativePdPcp || preset?.roles?.[roleOverride]?.tp != null
           || pdRoleValue(recipe, roleOverride, "pp", hwProfile, hwProfileId) != null
           || pdRoleValue(recipe, roleOverride, "pcp", hwProfile, hwProfileId) != null)) {
       // A late CLI override must not invalidate the topology advertised to
@@ -2560,7 +2591,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
       const meta = roleMeta(roleOverride);
       const rankFlag = meta.parallelism === "dep" ? depRankFlag(meta) : null;
       const expected = { "--tensor-parallel-size": meta.tp, "--pipeline-parallel-size": meta.pp };
-      if (pdHasPcp || pdRoleValue(recipe, roleOverride, "pcp", hwProfile, hwProfileId) != null) {
+      if (sharedNode || pdHasPcp || pdRoleValue(recipe, roleOverride, "pcp", hwProfile, hwProfileId) != null) {
         expected["--prefill-context-parallel-size"] = meta.pcp;
       }
       if (meta.parallelism === "dep") Object.assign(expected, {
@@ -2584,6 +2615,16 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
             || Number(flags.get("--node-rank") ?? 0) !== (dep ? 0 : meta.currentNode)
             || flags.has("--headless") !== (!dep && meta.currentNode > 0)) {
           throw new RangeError(`PD ${roleOverride}: native PCP launch flags conflict with the selected pool topology.`);
+        }
+      }
+      if (sharedNode) {
+        const dep = meta.parallelism === "dep";
+        const modes = ["--data-parallel-hybrid-lb", "--data-parallel-external-lb", "--data-parallel-multi-port-external-lb"];
+        if (Number(flags.get("--nnodes") ?? 1) !== 1 || Number(flags.get("--node-rank") ?? 0) !== 0 || flags.has("--headless")
+            || ((!dep || !externalDp) && modes.some((flag) => flags.has(flag)))
+            || ["--data-parallel-rank", "--data-parallel-start-rank"].some((flag) => flags.has(flag) && flag !== rankFlag)
+            || (!dep && (Number(flags.get("--data-parallel-size") ?? 1) !== 1 || Number(flags.get("--data-parallel-size-local") ?? 1) !== 1))) {
+          throw new RangeError(`PD ${roleOverride}: launch flags conflict with the shared_node pool topology.`);
         }
       }
       if (externalDp && meta.parallelism === "dep") {
@@ -2616,6 +2657,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
       const port = String(servedPort(out));
       out = out.map((t) => (typeof t === "string" ? t.replaceAll("{port}", port) : t));
     }
+    if (sharedNode) out = out.map(sharedHost);
     return dynamo ? dynamoParserArgs(dedupeArgs(out), dynamo, parserWarnings) : out;
   }
 
@@ -2661,7 +2703,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
     // With per-role `nodes` (new model):
     //   nodes >= 1 → this role owns whole node(s), list all local GPUs
     //   nodes === 0 (legacy co-located half) → split 0..N/2-1 / N/2..N-1
-    if (pool) {
+    if (pool && !sharedNode) {
       const rolePoolNodes = pool.nodes;
       if (rolePoolNodes >= 1) {
         // Dedicated node(s) — each node owns all its local GPUs. Same value
@@ -2799,6 +2841,18 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
     }
     // An explicit hub is authoritative even if an older recipe sets the env.
     Object.assign(env, hub?.env);
+    if (sharedNode && roleOverride) {
+      const mask = hwProfile.brand === "Huawei" ? "ASCEND_RT_VISIBLE_DEVICES" : "CUDA_VISIBLE_DEVICES";
+      const ids = roleMeta(roleOverride).devices.join(",");
+      const maskKeys = hwProfile.brand === "AMD" ? [mask, "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES"] : [mask];
+      for (const key of maskKeys) {
+        if (env[key] != null && String(env[key]) !== ids) {
+          throw new RangeError(`PD ${roleOverride}: ${key} conflicts with the shared_node device mask ${ids}.`);
+        }
+      }
+      env[mask] = ids;
+      for (const key of Object.keys(env)) env[key] = sharedHost(env[key]);
+    }
     return env;
   }
 
@@ -2900,22 +2954,23 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
     let decodeArgs = buildArgs("decode", null);
     if (nativePdPcp) validateNixlPcp(prefillArgs, decodeArgs, pMeta, dMeta);
     if (ascendPdPcp) validateAscendPcp(prefillArgs, decodeArgs, pMeta, dMeta);
-    const nativePort = (role, args, fallback) => {
-      if (!nativePdPcp) return fallback;
-      const port = Number(lastFlagValue(args, "--port") ?? 8000);
+    const workerPort = (role, args, fallback) => {
+      if (!nativePdPcp && !sharedNode) return fallback;
+      const port = Number(lastFlagValue(args, "--port") ?? (args.includes("--port") ? NaN : 8000));
       if (!Number.isInteger(port) || port < 1 || port > 65535) throw new RangeError(`PD ${role}: invalid HTTP port.`);
       return port;
     };
     const epCount = (meta) => (meta.parallelism === "dep" ? Math.max(1, meta.nodes || 1) : 1);
-    const prefillPort = nativePort("prefill", prefillArgs, 8001);
-    const decodePort = nativePort("decode", decodeArgs, 8002);
+    const prefillPort = workerPort("prefill", prefillArgs, 8001);
+    const decodePort = workerPort("decode", decodeArgs, 8002);
+    const localEndpoints = (meta) => !meta.internalDp && externalDp && meta.parallelism === "dep" ? meta.dpLocal : 1;
     const prefillEndpoints = Array.from(
       { length: epCount(pMeta) },
-      (_, i) => `    --prefill http://$PREFILL_NODE_${i + 1}:${prefillPort} \\`,
+      (_, i) => `    --prefill http://${roleHost("prefill", i + 1)}:${prefillPort} \\`,
     );
     const decodeEndpoints = Array.from(
       { length: epCount(dMeta) },
-      (_, i) => `    --decode http://$DECODE_NODE_${i + 1}:${decodePort} \\`,
+      (_, i) => `    --decode http://${roleHost("decode", i + 1)}:${decodePort} \\`,
     );
     // intra-node-data-parallel-size = max dp_local across the two pools for
     // DEP setups; 1 for pure-TP PD. Recipes can pin it via
@@ -2981,7 +3036,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
       "--pd-disaggregation",
       `--policy ${smg.policy || "round_robin"}`,
       ...(smgGrpc ? [
-        ...smgWorkers.map(({ role, port }) => `--${role} grpc://$${role.toUpperCase()}_NODE_1:${port}`),
+        ...smgWorkers.map(({ role, port }) => `--${role} grpc://${roleHost(role)}:${port}`),
         `--model-path ${shellQuote(modelId)}`,
         `--reasoning-parser ${enabledFeatures.includes("reasoning") ? grpcConfig.reasoning_parser : "passthrough"}`,
         `--tool-call-parser ${enabledFeatures.includes("tool_calling") ? grpcConfig.tool_call_parser : "passthrough"}`,
@@ -3002,7 +3057,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
         ...smgWorkers.map(({ role, port, kvRole }) => [
           'curl --fail-with-body -sS -X POST "http://$ROUTER_HOST:$ROUTER_PORT/workers" \\',
           '  -H "Content-Type: application/json" --data-binary @- <<JSON',
-          JSON.stringify({ url: `http://$${role.toUpperCase()}_NODE_1:${port}`, worker_type: role, runtime_type: "vllm", kv_connector: "NixlConnector", kv_role: kvRole }),
+          JSON.stringify({ url: `http://${roleHost(role)}:${port}`, worker_type: role, runtime_type: "vllm", kv_connector: "NixlConnector", kv_role: kvRole }),
           "JSON",
         ].join("\n")),
         'curl --fail --retry 60 --retry-delay 2 --retry-all-errors --max-time 5 "http://$ROUTER_HOST:$ROUTER_PORT/readiness"',
@@ -3033,12 +3088,12 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
         const final = dedupeArgs(args);
         const fallback = ascendPdPcp && final.includes("--port") ? NaN : 8000;
         const port = Number(lastFlagValue(final, "--port") ?? fallback);
-        const local = !meta.internalDp && externalDp && meta.parallelism === "dep" ? meta.dpLocal : 1;
+        const local = localEndpoints(meta);
         if (!Number.isInteger(port) || port < 1 || port + local - 1 > 65535) {
           throw new RangeError(`PD ${role}: HTTP ports must fit in 1..65535.`);
         }
         return Array.from({ length: meta.parallelism === "dep" ? Math.max(1, meta.nodes) : 1 }, (_, node) =>
-          Array.from({ length: local }, (_, rank) => ({ host: `$${role.toUpperCase()}_NODE_${node + 1}`, port: port + rank }))).flat();
+          Array.from({ length: local }, (_, rank) => ({ host: roleHost(role, node + 1), port: port + rank }))).flat();
       };
       const pEndpoints = endpoints("prefill", pMeta, prefillArgs);
       const dEndpoints = endpoints("decode", dMeta, decodeArgs);
@@ -3052,22 +3107,58 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
           dockerCommand: `docker run --rm --network host --entrypoint python ${shellQuote(image)} ${proxyArgs}`,
         }) };
     }
+    const prefillEnv = buildEnv("prefill");
+    const decodeEnv = buildEnv("decode");
+    if (sharedNode) {
+      const bindings = [];
+      const reserve = (label, start, count) => {
+        const end = start + count - 1;
+        if (!Number.isInteger(start) || start < 1 || end > 65535) {
+          throw new RangeError(`PD shared_node: ${label} ports must fit in 1..65535.`);
+        }
+        const other = bindings.find((entry) => entry.start <= end && start <= entry.end);
+        if (other) {
+          const fix = label === "decode HTTP" ? "Set roles.decode.args --port to a disjoint range." : "Set distinct ports for the two listeners.";
+          throw new RangeError(`PD shared_node: ${other.label} ports ${other.start}–${other.end} and ${label} ports ${start}–${end} overlap. ${fix}`);
+        }
+        bindings.push({ label, start, end });
+      };
+      // Dynamo workers register over their request plane; they have no HTTP listener.
+      if (!dynamo) {
+        reserve("prefill HTTP", prefillPort, localEndpoints(pMeta));
+        reserve("decode HTTP", decodePort, localEndpoints(dMeta));
+      }
+      for (const [role, meta, args, env] of [
+        ["prefill", pMeta, prefillArgs, prefillEnv], ["decode", dMeta, decodeArgs, decodeEnv],
+      ]) {
+        // NIXL adds the local DP index to the side-channel base port.
+        if (transferConnectorOf(args) === "NixlConnector") {
+          reserve(`${role} NIXL side-channel`, Number(env.VLLM_NIXL_SIDE_CHANNEL_PORT ?? 5600), meta.dpSize);
+        }
+        const rpc = lastFlagValue(args, "--data-parallel-rpc-port");
+        if (meta.parallelism === "dep" && rpc != null) {
+          reserve(`${role} DP RPC`, Number(rpc), 1);
+        }
+      }
+    }
     const workerDocker = ascend ? { ...pdConnector?.docker, ...ascend.docker } : pdConnector?.docker || null;
-    if (ascendPdPcp) workerDocker.flags = [...(workerDocker.flags || []), "--env=ASCEND_RT_VISIBLE_DEVICES"];
+    // Dedicated Ascend PCP inherits the host's mask. A shared worker receives its own half.
+    if (ascendPdPcp && !sharedNode) workerDocker.flags = [...(workerDocker.flags || []), "--env=ASCEND_RT_VISIBLE_DEVICES"];
     return {
       deployType,
       nodeCount,
+      ...(sharedNode && { sharedNode }),
       ...(pdMooncake ? { mooncake: pdMooncake } : {}),
       prefill: {
         command: formatCommand(prefillArgs),
         argv: formatArgv(prefillArgs),
-        env: buildEnv("prefill"),
+        env: prefillEnv,
         ...pMeta,
       },
       decode: {
         command: formatCommand(decodeArgs),
         argv: formatArgv(decodeArgs),
-        env: buildEnv("decode"),
+        env: decodeEnv,
         ...dMeta,
       },
       orchestrator: dynamo ? "dynamo" : smg ? "smg" : ascend ? "ascend-proxy" : "vllm-router",
@@ -3119,7 +3210,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
         install: dynamoInstallSteps({ install: resolveBrandInstall(pdConnector?.install) }),
         // NIXL advertises the node IP and listens on a side channel in addition
         // to HTTP. Publishing the HTTP port alone would isolate the workers.
-        docker: nativePdPcp ? { ...workerDocker, host_network: true } : workerDocker,
+        docker: nativePdPcp || sharedNode ? { ...workerDocker, host_network: true } : workerDocker,
       } : null,
       routerConfig: strategy.router || { policy: "round_robin" },
     };

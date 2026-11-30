@@ -15,7 +15,7 @@ import yaml from "js-yaml";
 import { getAllRecipes } from "../src/lib/recipes.js";
 import { loadStrategies } from "../src/lib/strategies.js";
 import { loadTaxonomy } from "../src/lib/taxonomy.js";
-import { renderCommand, resolveSelection, synthesizeInstall } from "../src/lib/recipe-render.js";
+import { pickPdNodes, renderCommand, resolveSelection, synthesizeInstall } from "../src/lib/recipe-render.js";
 import { selectionMarkdown } from "../src/lib/recipe-markdown.js";
 import { validateContextEntries } from "../src/lib/recipe-context.js";
 import { presetSelect, resolvePresetKey } from "../src/lib/recipe-presets.js";
@@ -68,6 +68,43 @@ test("Ascend PD URL overrides cannot bypass preset declarations or misreport the
   invalidTransfer.presets.ascend_pd.roles.decode.json_args["--kv-transfer-config"] = { MooncakeConnectorV2: { kv_connector: null } };
   assert.throws(() => renderCommand(invalidTransfer, "default", "pd_cluster", "ascend_950dt", 1, [], strategies, taxonomy,
     ascendPdPools(), null, "ascend_pd", undefined, true), /PD decode:.*--kv-transfer-config/);
+});
+
+test("a shared PD point locks old node and rank links to the topology published by the static API", () => {
+  const recipe = ascendPdRecipe();
+  const hw = "ascend_950dt";
+  const preset = recipe.presets.ascend_pd;
+  preset.points = {
+    dedicated: { default: true },
+    shared: { shared_node: true, roles: { prefill: { nodes: 1 }, decode: { nodes: 1 } } },
+  };
+  const query = new URLSearchParams({ hardware: hw, strategy: "pd_cluster", preset: "ascend_pd", point: "shared",
+    features: "none", nodes: "4", prefill_nodes: "3", decode_nodes: "2", prefill_rank: "2", decode_rank: "1" });
+  const resolved = resolveSelection(recipe, query, strategies, taxonomy);
+  const pools = pickPdNodes(taxonomy.hardware_profiles[hw], recipe.variants.default, recipe, strategies, hw, "ascend_pd", "shared", "default");
+  assert.deepEqual(pools, { prefill: 1, decode: 1 });
+  const staticRendering = renderCommand(recipe, "default", "pd_cluster", hw, 1, [], strategies, taxonomy,
+    pools, null, "ascend_pd", "shared", true);
+  assert.deepEqual(resolved.rendering, staticRendering);
+  assert.equal(resolved.rendering.shared_node, true);
+  assert.equal(resolved.rendering.node_count, 1);
+  assert.equal(resolved.selection.nodes, 1);
+  assert.deepEqual(Object.fromEntries(resolved.selection.adjusted.map(({ param, used }) => [param, used])), {
+    nodes: 1, prefill_nodes: 1, prefill_rank: 0, decode_nodes: 1, decode_rank: 0,
+  });
+  const page = "https://example.org/test/Ascend-PD";
+  const md = selectionMarkdown(recipe, resolved, { strategies, taxonomy, urls: { page, json: page + ".json" } });
+  assert.match(md, /same host, `\$PREFILL_NODE_1`/);
+  assert.doesNotMatch(md, /\$DECODE_NODE_1/);
+  for (const role of ["prefill", "decode"]) {
+    assert.ok(md.includes(staticRendering[role].command));
+    assert.ok(md.includes(staticRendering[role].docker_command));
+  }
+  query.set("point", "dedicated");
+  const dedicated = resolveSelection(recipe, query, strategies, taxonomy);
+  assert.equal(dedicated.rendering.shared_node, undefined);
+  assert.equal(dedicated.rendering.prefill.node_commands.length, 3);
+  assert.equal(dedicated.rendering.decode.currentNode, 1);
 });
 
 test("PD JSON and Markdown contain every node independently of the selected rank", () => {

@@ -129,6 +129,8 @@ export function effectivePreset(preset, pointKey, inheritedRoleMode) {
   if (!pt) return preset;
   const out = { ...mergeDelta(preset, pt), point: key };
   if (pt.router_port !== undefined) out.router_port = pt.router_port;
+  if (pt.shared_node !== undefined) out.shared_node = pt.shared_node;
+  const changesSharing = Boolean(out.shared_node) !== Boolean(preset.shared_node);
   out.select = pt.select ? deepMerge(preset.select || {}, pt.select) : preset.select;
   // A point's image fields layer over the preset's (a point may pin only a
   // different Dynamo commit and keep the preset's vLLM image).
@@ -139,12 +141,12 @@ export function effectivePreset(preset, pointKey, inheritedRoleMode) {
       const baseRole = preset.roles?.[role];
       const pointRole = pt.roles?.[role];
       const merged = mergeDelta(baseRole, pointRole);
-      if (baseRole?.tp != null && pointRole && pointRole.tp === undefined) {
+      if (baseRole?.tp != null && pointRole?.tp === undefined) {
         // TP/TEP widths qualify a particular pool; DEP widths apply per rank.
         const mode = baseRole.parallelism ?? inheritedRoleMode?.(role);
-        const changesMode = mode && pointRole.parallelism && pointRole.parallelism !== mode;
-        const resizesPool = (mode === "tp" || mode === "tep") && baseRole.nodes != null
-          && pointRole.nodes != null && pointRole.nodes !== baseRole.nodes;
+        const changesMode = mode && pointRole?.parallelism && pointRole.parallelism !== mode;
+        const changesNodes = baseRole.nodes != null && pointRole?.nodes != null && pointRole.nodes !== baseRole.nodes;
+        const resizesPool = (mode === "tp" || mode === "tep") && (changesSharing || changesNodes);
         if (changesMode || resizesPool) {
           delete merged.tp;
           merged.parallelism ??= mode;
@@ -436,6 +438,20 @@ export function validatePresets(recipe, taxonomy, strategyIds, kvStoreIds = [], 
       }
       if (d?.select?.nodes !== undefined && !String(p.strategy || "").startsWith("multi_node_")) {
         errors.push(`${at}.select.nodes: only a multi_node_* preset sets the node count`);
+      }
+      if (d?.shared_node !== undefined && !isPd) {
+        errors.push(`${at}.shared_node: only a pd_cluster preset can declare a shared node`);
+      }
+      if (isPd && (d.shared_node ?? p.shared_node) === true) {
+        if (d.shared_node === true && gpus != null && (!Number.isInteger(gpus) || gpus < 2 || gpus % 2)) {
+          errors.push(`${at}.shared_node: ${p.hardware} needs an even number of at least two devices`);
+        }
+        for (const role of ROLES) {
+          const nodes = d.roles?.[role]?.nodes ?? p.roles?.[role]?.nodes;
+          if (nodes != null && nodes !== 1) {
+            errors.push(`${at}.roles.${role}.nodes: shared_node requires one node per role (got ${nodes})`);
+          }
+        }
       }
       if (d?.router_port !== undefined && !isPd) errors.push(`${at}.router_port: only a pd_cluster preset sets the router port`);
     };
