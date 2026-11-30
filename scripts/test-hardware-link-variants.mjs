@@ -47,10 +47,10 @@ const recipe = {
   },
 };
 
-test("generic BF16 default yields to exact NPU FP16 and BF16 variants", () => {
-  assert.equal(pickLinkedVariant(recipe, null, "example_npu_fp16", profiles), "ascend_fp16");
-  assert.equal(pickLinkedVariant(recipe, null, "ascend_910b", profiles), "ascend_bf16");
-  assert.equal(pickLinkedVariant(recipe, null, "example_npu_bf16", profiles), "ascend_bf16");
+test("runnable default survives exact NPU variants", () => {
+  assert.equal(pickLinkedVariant(recipe, null, "example_npu_fp16", profiles), "default");
+  assert.equal(pickLinkedVariant(recipe, null, "ascend_910b", profiles), "default");
+  assert.equal(pickLinkedVariant(recipe, null, "example_npu_bf16", profiles), "default");
 });
 
 test("explicit variant selection is never silently replaced", () => {
@@ -87,4 +87,15 @@ test("author default_variant may override automatic exact-hardware selection", (
 test("a generic BF16 model without an exact hardware variant stays on default", () => {
   const generic = { ...recipe, variants: { default: recipe.variants.default } };
   assert.equal(pickLinkedVariant(generic, null, "example_npu_fp16", profiles), "default");
+});
+
+test("incompatible default prefers exact hardware match", () => {
+  const incompatible = { ...recipe, variants: { ...recipe.variants, default: { ...recipe.variants.default, supported_hardware: ["h100"] } } };
+  assert.equal(pickLinkedVariant(incompatible, null, "example_npu_fp16", profiles), "ascend_fp16");
+});
+
+test("Ascend overlay recommendation wins while explicit default is retained", () => {
+  const recommended = { ...recipe, meta: { ...recipe.meta, default_variant: { ascend_910b: "ascend_bf16" } } };
+  assert.equal(pickLinkedVariant(recommended, null, "ascend_910b", profiles), "ascend_bf16");
+  assert.equal(pickLinkedVariant(recommended, "default", "ascend_910b", profiles), "default");
 });

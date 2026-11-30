@@ -28,6 +28,7 @@ pnpm test:schema                        # Recipes + templates match the schema; 
 pnpm test:guide-html                    # Guide Markdown renders no raw HTML or unsafe URLs (source-PR previews render guides unreviewed)
 pnpm test:presets                      # Tuned presets: migrating exact-GPU blocks renders identically, baseline opt-out, validation, overlay scope
 pnpm test:context                       # notes / troubleshooting: `when` matching, labels, validation, schema
+pnpm test:hardware-links                # Hardware-only link variant selection
 pnpm test:hardware                      # Hardware profile rules: Rubin's image and Docker-only install, precision, generation overrides
 pnpm test:pd-connectors                 # PD KV transfer connectors: config/env/router per connector, fallbacks, tiers, json_args addressing
 pnpm test:pcp                           # Native vLLM PCP layouts, NIXL PD, DCP choices and exported commands

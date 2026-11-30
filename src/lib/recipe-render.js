@@ -479,8 +479,7 @@ export function buildVariantRendering(recipe, variantKey, hwId, strategies, taxo
 
   const hwProfile = taxonomy.hardware_profiles?.[hwId] || {};
   const scalable = isHardwareScalable(hwProfile);
-  // Parent JSON hardware links behave like page links: choose an exact
-  // hardware-specific precision even if the generic default also fits.
+  // Parent JSON hardware links follow the same variant choice as page links.
   // Promoted checkpoint endpoints must retain their explicit variant.
   if (allowVariantFallback) {
     const linkedVariant = pickLinkedVariant(recipe, null, hwId, taxonomy.hardware_profiles);

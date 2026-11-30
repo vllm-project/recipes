@@ -336,6 +336,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
   const omniTasks = useMemo(() => resolveOmniTasks(recipe), [recipe]);
 
   // ── State ──
+  const variantChosen = useRef(Boolean(searchParams.get("variant")));
   const [variant, setVariant] = useState(() => pickLinkedVariant(
     recipe, searchParams.get("variant"), searchParams.get("hardware"), taxonomy.hardware_profiles
   ));
@@ -1418,6 +1419,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
   };
 
   const selectVariant = (key, presetKey) => {
+    variantChosen.current = true;
     setVariant(key);
     // Swap hardware when precision or an explicit variant allowlist requires
     // it. VRAM alone is not a blocker because scalable profiles can add nodes.
@@ -1511,7 +1513,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
     let activeVariant = currentVariant;
     // Folded into the single syncUrl below to avoid losing other query params.
     let variantUpdate;
-    const linkedVariant = !searchParams.get("variant") && variant === "default"
+    const linkedVariant = !variantChosen.current && !searchParams.get("variant") && variant === "default"
       ? pickLinkedVariant(recipe, null, id, taxonomy.hardware_profiles)
       : null;
     const needsFallback = !variantRunsOnHardware(newProfile, currentVariant, id);

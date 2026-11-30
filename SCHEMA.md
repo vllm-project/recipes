@@ -679,3 +679,5 @@ curl -sL "https://huggingface.co/<org>/<repo>/resolve/main/model.safetensors.ind
 ```
 
 So `vram_minimum_gb = ceil(real_checkpoint_GB × 1.2)` (Qwen3.6-27B-NVFP4 → `ceil(21.9 × 1.2) = 27`). The bytes-per-param table stays correct for *uniform* quants (plain int4/awq/gptq/fp8, and full-model FP4).
+
+A hardware-only page or parent JSON API link honors a compatible `meta.default_variant` recommendation even when the default variant runs there. Without a recommendation, it retains a runnable default, then prefers an exact hardware match and falls back to a compatible variant. An explicit variant remains selected. Promoted checkpoint endpoints retain their checkpoint identity.
