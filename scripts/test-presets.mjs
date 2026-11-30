@@ -353,6 +353,58 @@ test("shared_node validates preset and point hardware, scope and effective role 
   assert.ok(errors().some((e) => e.includes("points.shared.shared_node")));
 });
 
+test("dedicated PD points replace device lists and retain TP only for the same capacity or a DEP replica", () => {
+  const preset = { roles: {
+    prefill: { tp: 4, devices: [3, 0, 5, 2] },
+    decode: { parallelism: "dep", tp: 2, devices: [0, 1, 2, 3] },
+  }, points: {
+    inherit: {},
+    remap: { roles: { prefill: { devices: [7, 5, 3, 1] } } },
+    smaller: { roles: { prefill: { devices: [2, 0] }, decode: { devices: [0, 2] } } },
+    pinned: { roles: { prefill: { devices: [1, 0], tp: 2 } } },
+    shared: { shared_node: true },
+  } };
+  const effective = (key) => effectivePreset(preset, key, () => "tep", 8).roles;
+  assert.deepEqual(effective("inherit").prefill.devices, [3, 0, 5, 2]);
+  assert.deepEqual(effective("remap").prefill, { devices: [7, 5, 3, 1], tp: 4 });
+  assert.deepEqual(effective("smaller").prefill, { devices: [2, 0], parallelism: "tep" });
+  assert.deepEqual(effective("smaller").decode, { devices: [0, 2], parallelism: "dep", tp: 2 });
+  assert.equal(effective("pinned").prefill.tp, 2);
+  assert.equal(effective("shared").prefill.devices, undefined);
+  assert.equal(effective("shared").decode.devices, undefined);
+  assert.deepEqual(effective("inherit").prefill.devices, [3, 0, 5, 2]);
+  delete preset.roles.prefill.devices;
+  assert.equal(effective("remap").prefill.tp, undefined);
+  preset.points.remap.roles.prefill.devices = [0, 1, 2, 3, 4, 5, 6, 7];
+  assert.equal(effective("remap").prefill.tp, 4);
+});
+
+test("role device IDs are unique, in range, and authored only in dedicated PD layouts", () => {
+  const preset = { label: "PD", hardware: "gb200", strategy: "pd_cluster", roles: { decode: { devices: [3, 1] } },
+    points: { shared: { label: "Shared", shared_node: true } } };
+  const presets = { pd: preset };
+  const schema = new Ajv({ strict: false }).compile(buildRecipeSchema({ taxonomy, strategies }).properties.presets);
+  const errors = () => validatePresets({ ...recipe, presets }, taxonomy, ["pd_cluster"]);
+  assert.equal(schema(presets), true);
+  assert.deepEqual(errors(), []);
+  for (const devices of [[], [0, 0], [-1], [1.5], ["0"], "1,2"]) {
+    preset.roles.decode.devices = devices;
+    assert.equal(schema(presets), false);
+  }
+  preset.roles.decode.devices = [taxonomy.hardware_profiles.gb200.gpu_count];
+  assert.ok(errors().some((error) => error.includes("presets.pd.roles.decode.devices")));
+  preset.roles.decode.devices = [1, 3];
+  preset.points.shared.roles = { decode: { devices: [1, 2] } };
+  assert.ok(errors().some((error) => error.includes("points.shared.roles.decode.devices")));
+  preset.shared_node = true;
+  delete preset.points.shared.shared_node;
+  assert.equal(errors().filter((error) => error.includes("shared_node assigns")).length, 2);
+  delete preset.roles;
+  preset.points.shared.shared_node = false;
+  assert.deepEqual(errors(), []);
+  assert.deepEqual(effectivePreset(preset, "shared").roles.decode.devices, [1, 2]);
+});
+
 test("preset validation", () => {
   const errs = (presets) => validatePresets({ ...recipe, presets }, taxonomy, ["single_node_tp", "pd_cluster"]);
   assert.deepEqual(errs(recipe.presets), []);

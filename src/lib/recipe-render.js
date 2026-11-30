@@ -4,7 +4,7 @@
 // same thing wherever it is read.
 
 import { checkpointLink } from "./checkpoint-link.js";
-import { BASELINE, effectivePreset, presetPoints, presetSelect, resolvePresetKey, withPreset } from "./recipe-presets.js";
+import { effectivePreset, presetPoints, presetSelect, resolvePresetKey, withPreset } from "./recipe-presets.js";
 import { ADVANCED_OPTIONS } from "./advanced-options.js";
 import { SELECTION_PARAMS } from "./selection-params.js";
 import { selectPdDecode } from "./pd-decode-selection.js";
@@ -47,6 +47,7 @@ import {
   variantRunsOnHardware,
   pdFitsSingleNode,
   pdRoleNodes,
+  pdPoolDefaultNodes,
   pdRoleValue,
   pdRoleParallelism,
   resolveCommand,
@@ -168,25 +169,27 @@ export function pickPdNodes(hwProfile, variant, baseRecipe, strategies, hwId, pr
   const eff = effectivePreset(baseRecipe.presets?.[presetKey], pointPick);
   if (eff?.shared_node) return { prefill: 1, decode: 1 };
   const recipe = withPreset(baseRecipe, presetKey, hwId, "pd_cluster", { variantKey, effectivePreset: eff });
-  // Authored node counts are part of the topology for a PCP deployment and
-  // for roles with explicit PP. Other pools retain VRAM-based sizing.
+  // Authored node counts are part of a PCP, PP or device-selected deployment.
   const roles = ["prefill", "decode"];
+  const hasDevices = roles.some((r) => eff?.roles?.[r]?.devices != null);
   const usesPcp = pdRoleValue(recipe, "prefill", "pcp", hwProfile, hwId) > 1;
   const declared = Object.fromEntries(roles.map((r) => [r,
-    usesPcp || pdRoleValue(recipe, r, "pp", hwProfile, hwId) != null ? pdRoleNodes(recipe, r, hwProfile, hwId) : undefined,
+    usesPcp || hasDevices || pdRoleValue(recipe, r, "pp", hwProfile, hwId) != null ? pdRoleNodes(recipe, r, hwProfile, hwId) : undefined,
   ]));
   const presetSizesPools = roles.some((r) => eff?.roles?.[r]?.nodes != null);
   const sizesPools = roles.some((r) => declared[r] != null);
-  if (!usesPcp && !sizesPools && !presetSizesPools && pdFitsSingleNode(hwProfile, variant, hwId)) return null;
+  if (!usesPcp && !hasDevices && !sizesPools && !presetSizesPools && pdFitsSingleNode(hwProfile, variant, hwId)) return null;
   const nodeVram = typeof hwProfile?.vram_gb === "number" ? hwProfile.vram_gb : 0;
   const modelVram = variantVramMinimumGb(variant, hwId);
-  if (!usesPcp && !sizesPools && (nodeVram <= 0 || modelVram <= 0)) return null;
+  if (!usesPcp && !hasDevices && !sizesPools && (nodeVram <= 0 || modelVram <= 0)) return null;
   const nodesPerRole = nodeVram > 0 && modelVram > 0 ? Math.ceil(modelVram / nodeVram) : 1;
   if (nodesPerRole > 4 && roles.some((r) => declared[r] == null)) return "skip";
   const floored = (role) => {
     const par = pdRoleParallelism(recipe, strategies?.pd_cluster, role, hwProfile, hwId);
-    const nodes = declared[role] ?? Math.max(nodesPerRole, pdRoleNodes(recipe, role, hwProfile, hwId) ?? 0);
-    return Math.max(nodes, nodesForStrategy(recipe, par, hwProfile.gpu_count, hwId));
+    const devices = eff?.roles?.[role]?.devices;
+    const nodes = hasDevices ? pdPoolDefaultNodes(recipe, role, hwProfile, hwId, variant, devices)
+      : declared[role] ?? Math.max(nodesPerRole, pdRoleNodes(recipe, role, hwProfile, hwId) ?? 0);
+    return Math.max(nodes, nodesForStrategy(recipe, par, devices?.length ?? hwProfile.gpu_count, hwId));
   };
   return { prefill: floored("prefill"), decode: floored("decode") };
 }
@@ -355,7 +358,7 @@ export function renderCommand(recipe, variantKey, strategy, hwId, nodeCount, fea
     const docker = result.kvConnector?.docker;
     const renderNode = (role, node) => {
       const { command, argv, env } = node;
-      const port = result.sharedNode ? null : (role === "prefill" ? 8001 : 8002);
+      const port = result.prefill.devices || result.decode.devices ? null : (role === "prefill" ? 8001 : 8002);
       return { command, argv, env, ...dockerize(command, argv, env, dockerMetaForDevices(dockerMeta, node.devices), port, docker) };
     };
     const renderRole = (role) => {
@@ -775,6 +778,7 @@ export function resolveSelection(recipe, query, strategies, taxonomy) {
   // with the pd_cluster preset in effect mounted.
   let pdNodes = null;
   let sharedNode = false;
+  let selectedDeviceRoles;
   let pcpDeployment = null;
   let decodeOptions;
   if (strategy === "pd_cluster") {
@@ -782,24 +786,22 @@ export function resolveSelection(recipe, query, strategies, taxonomy) {
     const eff = effectivePreset(recipe.presets?.[pdPresetKey], pointPick);
     const pdRecipe = withPreset(recipe, pdPresetKey, hwId, strategy, { variantKey, effectivePreset: eff });
     sharedNode = eff?.shared_node === true;
+    selectedDeviceRoles = ["prefill", "decode"].filter((r) => eff?.roles?.[r]?.devices != null);
     if (sharedNode) nodeCount = 1;
     pcpDeployment = pdPcpDeployment(pdRecipe, hwProfile, hwId, eff?.select);
-    const nodeVram = hwProfile.vram_gb || 0;
-    const modelVram = variantVramMinimumGb(variant, hwId);
-    const minNodes = modelVram > 0 && nodeVram > 0 ? Math.max(1, Math.ceil(modelVram / nodeVram)) : 1;
     const poolModes = pdPoolModes(recipe);
-    const available = poolModes.filter((m) => sharedNode
-      ? nodesForStrategy(recipe, m, perNode / 2, hwId) <= 1
-      : isStrategyReachable(recipe, m, "multi_node", perNode, hwId));
     const role = (r) => {
+      const devices = eff?.roles?.[r]?.devices;
+      const devicesPerNode = sharedNode ? perNode / 2 : devices?.length ?? perNode;
+      const available = poolModes.filter((m) => isStrategyReachable(recipe, m, sharedNode ? "single_node" : "multi_node", devicesPerNode, hwId));
       const defPar = pdRoleParallelism(pdRecipe, strategies.pd_cluster, r, hwProfile, hwId);
       const reqPar = get(`${r}_mode`);
       const par0 = reqPar && poolModes.includes(reqPar) ? reqPar : (poolModes.includes(defPar) ? defPar : poolModes[0]);
-      const fallback = sharedNode && available.includes(defPar) ? defPar : (available[0] || "tp");
+      const fallback = (sharedNode || selectedDeviceRoles.length) && available.includes(defPar) ? defPar : (available[0] || "tp");
       const parallelism = (r === "prefill" && pcpDeployment?.prefillMode) || (available.includes(par0) ? par0 : fallback);
       const reqNodes = parseIntParam(get(`${r}_nodes`));
-      const nodes0 = reqNodes > 0 ? reqNodes : (pdRoleNodes(pdRecipe, r, hwProfile, hwId) ?? minNodes);
-      const nodesFor = (mode) => sharedNode ? 1 : Math.max(nodes0, nodesForStrategy(recipe, mode, perNode, hwId));
+      const nodes0 = reqNodes > 0 ? reqNodes : pdPoolDefaultNodes(pdRecipe, r, hwProfile, hwId, variant, devices);
+      const nodesFor = (mode) => sharedNode ? 1 : Math.max(nodes0, nodesForStrategy(recipe, mode, devicesPerNode, hwId));
       if (r === "decode" && pcpDeployment?.router === "ascend") {
         decodeOptions = { modes: available, defaultMode: defPar, nodesFor };
       }
@@ -866,6 +868,11 @@ export function resolveSelection(recipe, query, strategies, taxonomy) {
     note("prefill_mode", get("prefill_mode"), pdNodes.prefill.parallelism, "not supported by the selected Prefill layout");
     for (const role of ["prefill", "decode"]) {
       note(`${role}_nodes`, get(`${role}_nodes`), pdNodes[role].nodes, "outside the dedicated pool layout");
+    }
+  } else {
+    for (const role of selectedDeviceRoles ?? []) {
+      note(`${role}_nodes`, get(`${role}_nodes`), pdNodes[role].nodes, "the selected devices per node must cover the pool's GPU minimum");
+      note(`${role}_mode`, get(`${role}_mode`), pdNodes[role].parallelism, "not supported by the selected devices per node");
     }
   }
   note("kv_offload", kvReq || applied.unavailableKvOffload, applied.kvOffload || "off", pcpDeployment

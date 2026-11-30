@@ -107,6 +107,49 @@ test("a shared PD point locks old node and rank links to the topology published 
   assert.equal(dedicated.rendering.decode.currentNode, 1);
 });
 
+test("a dedicated PD point exports its device selection for each node in JSON and Markdown", () => {
+  const recipe = ascendPdRecipe();
+  const hw = recipe.presets.ascend_pd.hardware;
+  recipe.presets.ascend_pd.points = {
+    subset: { label: "Reserved devices", roles: { decode: { devices: [7, 5, 3, 1], tp: 2, nodes: 2 } } },
+  };
+  const query = new URLSearchParams({ hardware: hw, strategy: "pd_cluster", preset: "ascend_pd", point: "subset", features: "none" });
+  const pools = pickPdNodes(taxonomy.hardware_profiles[hw], recipe.variants.default, recipe, strategies, hw, "ascend_pd", "subset", "default");
+  const fromFile = renderCommand(recipe, "default", "pd_cluster", hw, 1, [], strategies, taxonomy,
+    pools, null, "ascend_pd", "subset", true);
+  assert.deepEqual(resolveSelection(recipe, query, strategies, taxonomy).rendering, fromFile);
+  assert.deepEqual(fromFile.decode.devices, [7, 5, 3, 1]);
+  assert.equal(fromFile.prefill.devices, undefined);
+  query.set("decode_rank", "1");
+  const selected = resolveSelection(recipe, query, strategies, taxonomy);
+  assert.equal(selected.rendering.decode.currentNode, 1);
+  assert.deepEqual(selected.rendering.decode.node_commands, fromFile.decode.node_commands);
+  const page = "https://example.org/test/Ascend-PD";
+  const md = selectionMarkdown(recipe, selected, { strategies, taxonomy, urls: { page, json: page + ".json" } });
+  for (const node of fromFile.decode.node_commands) assert.ok(md.includes(node.docker_command));
+  assert.match(md, /7,\s*5,\s*3,\s*1/);
+  assert.ok(md.includes("$DECODE_NODE_2"));
+});
+
+test("dedicated pool node defaults use the devices and capacity selected for each role", () => {
+  const recipe = ascendPdRecipe();
+  const preset = recipe.presets.ascend_pd;
+  const hw = preset.hardware;
+  const profile = taxonomy.hardware_profiles[hw];
+  const variant = recipe.variants.default;
+  variant.vram_minimum_gb = profile.vram_gb / 2;
+  preset.roles.prefill = { parallelism: "tp", devices: [7, 3] };
+  preset.roles.decode = { parallelism: "dep", tp: 2, devices: [0, 2, 4, 6] };
+  const query = new URLSearchParams({ hardware: hw, strategy: "pd_cluster", preset: "ascend_pd", features: "none" });
+  for (const [floors, expected] of [[{}, { prefill: 2, decode: 1 }], [{ tp: 8, dep: 12 }, { prefill: 4, decode: 3 }]]) {
+    recipe.strategy_min_gpus = floors;
+    const nodes = pickPdNodes(profile, variant, recipe, strategies, hw, "ascend_pd", undefined, "default");
+    assert.deepEqual(nodes, expected);
+    const published = renderCommand(recipe, "default", "pd_cluster", hw, 1, [], strategies, taxonomy, nodes, null, "ascend_pd", undefined, true);
+    assert.deepEqual(resolveSelection(recipe, query, strategies, taxonomy).rendering, published);
+  }
+});
+
 test("PD JSON and Markdown contain every node independently of the selected rank", () => {
   const recipe = ascendPdRecipe();
   for (const role of ["prefill", "decode"]) recipe.presets.ascend_pd.roles[role].nodes = 8;

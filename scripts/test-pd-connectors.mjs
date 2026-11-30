@@ -538,6 +538,80 @@ test("a shared preset must satisfy both the physical host and per-pool device fl
   assert.throws(() => renderAscendPreset(recipe), /decode: shared_node assigns 8 devices/);
 });
 
+test("dedicated PD repeats each role's ordered device selection on its own hosts", () => {
+  const fixture = ascendPdRecipe();
+  const { prefill, decode } = fixture.presets.ascend_pd.roles;
+  Object.assign(prefill, { nodes: 2, pp: 2, devices: [6, 2], args: ["--port", "8123"] });
+  Object.assign(decode, { nodes: 2, tp: 2, devices: [6, 2, 5, 7], args: ["--port", "8123"] });
+  const r = renderAscendPreset(fixture);
+  assert.equal(r.shared_node, undefined);
+  assert.equal(r.prefill.tp, 2);
+  assert.equal(r.prefill.poolGpus, 4);
+  assert.equal(r.decode.poolGpus, 8);
+  assert.equal(r.decode.dpLocal, 2);
+  assert.equal(r.decode.dpSize, 4);
+  assert.equal(flag(r.decode.node_commands[1].argv, "--data-parallel-start-rank"), "2");
+  assert.deepEqual(kvCfg(r, "decode").kv_connector_extra_config, {
+    prefill: { dp_size: 1, tp_size: 2, pp_size: 2 }, decode: { dp_size: 4, tp_size: 2, pp_size: 1 },
+  });
+  assert.deepEqual(r.router.argv.slice(r.router.argv.indexOf("--prefiller-hosts")), [
+    "--prefiller-hosts", "$PREFILL_NODE_1", "--prefiller-ports", "8123",
+    "--decoder-hosts", "$DECODE_NODE_1", "$DECODE_NODE_1", "$DECODE_NODE_2", "$DECODE_NODE_2",
+    "--decoder-ports", "8123", "8124", "8123", "8124",
+  ]);
+  for (const name of ["prefill", "decode"]) {
+    const ids = fixture.presets.ascend_pd.roles[name].devices;
+    const role = r[name];
+    assert.deepEqual(role.devices, ids);
+    assert.equal(role.node_commands.length, 2);
+    for (const node of [role, ...role.node_commands]) {
+      assert.equal(node.env.ASCEND_RT_VISIBLE_DEVICES, ids.join(","));
+      assert.deepEqual(node.docker_argv.filter(arg => /^\/dev\/davinci\d+$/.test(arg)), ids.map(id => `/dev/davinci${id}`));
+      assert.deepEqual([...node.docker_command.matchAll(/--device \/dev\/davinci(\d+)\b/g)].map(match => Number(match[1])), ids);
+    }
+  }
+});
+
+test("a device list can scope just one dedicated role and rejects contradictory masks or widths", () => {
+  const fixture = ascendPdRecipe();
+  const baseline = renderAscendPreset(fixture);
+  const preset = fixture.presets.ascend_pd;
+  preset.shared_node = false;
+  preset.roles.decode.devices = [7, 5, 3, 1];
+  const r = renderAscendPreset(fixture);
+  assert.equal(r.prefill.devices, undefined);
+  assert.equal(r.prefill.tp, baseline.prefill.tp);
+  assert.deepEqual(r.prefill.env, baseline.prefill.env);
+  assert.equal(r.prefill.docker_argv.filter(arg => /^\/dev\/davinci\d+$/.test(arg)).length, 8);
+  assert.equal(r.decode.dpLocal, 1);
+  preset.roles.decode.env.ASCEND_RT_VISIBLE_DEVICES = "0,1,2,3";
+  assert.throws(() => renderAscendPreset(fixture), /ASCEND_RT_VISIBLE_DEVICES/);
+  delete preset.roles.decode.env.ASCEND_RT_VISIBLE_DEVICES;
+  preset.roles.decode.devices = [7, 5, 3];
+  assert.throws(() => renderAscendPreset(fixture), /PD decode/i);
+});
+
+test("dedicated GPU pools preserve device order and reject competing ROCm masks", () => {
+  for (const hw of ["h100", "mi300x"]) {
+    const fixture = ascendPdRecipe();
+    fixture.meta.hardware = { [hw]: "supported" };
+    fixture.variants.default.supported_hardware = [hw];
+    const preset = fixture.presets.ascend_pd;
+    Object.assign(preset, { hardware: hw, select: { pd_router: "vllm", pd_connector: "nixl" } });
+    Object.assign(preset.roles.prefill, { nodes: 1, pp: 1, devices: [5, 1] });
+    const r = renderAscendPreset(fixture);
+    assert.equal(r.prefill.tp, 2);
+    assert.equal(r.prefill.env.CUDA_VISIBLE_DEVICES, "5,1");
+    if (hw === "mi300x") {
+      for (const key of ["HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES"]) {
+        preset.roles.prefill.env[key] = "1,5";
+        assert.throws(() => renderAscendPreset(fixture), new RegExp(key));
+        delete preset.roles.prefill.env[key];
+      }
+    }
+  }
+});
+
 test("Ascend internal DEP serves two local decode ranks at one endpoint", () => {
   const fixture = ascendPdRecipe();
   const preset = fixture.presets.ascend_pd;

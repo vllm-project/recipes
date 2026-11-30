@@ -85,6 +85,7 @@ function serveSection(r) {
       out.push("", `### ${role === "prefill" ? "Prefill" : "Decode"}`, "", r.shared_node
         ? `Local devices: ${p.devices.join(", ")}.`
         : "Run each command on its named node. Ranks differ; do not repeat one command on every node.");
+      if (!r.shared_node && p.devices) out.push("", `Devices on each ${role} node: ${p.devices.join(", ")}.`);
       if (r.prefill.pcp > 1) {
         const ranks = p.parallelism === "dep" ? ` (${p.dpLocal} local ranks per node)` : "";
         out.push("", `TP ${p.tp} · PCP ${p.pcp} · DP ${p.dpSize}${ranks}.`);

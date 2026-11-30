@@ -723,6 +723,39 @@ dedicated nodes. When a point switches between shared and dedicated nodes,
 TP/TEP derives its width from the new allocation unless the point supplies
 `tp`. DEP retains the TP width of each replica.
 
+### Select devices on dedicated PD nodes
+
+When each role has its own hosts, a preset or point may set
+`roles.<role>.devices` to an ordered list of local device IDs. Each node in
+that role uses the same list. A role without a list uses its node's full
+device count. For example, this preset uses four of the 16 NPUs on each of
+two A3 hosts:
+
+```yaml
+presets:
+  a3_dedicated_pd:
+    label: Four NPUs per role
+    hardware: ascend_910c
+    strategy: pd_cluster
+    shared_node: false
+    select: { pd_router: ascend, pd_connector: mooncake_ascend }
+    roles:
+      prefill: { nodes: 1, devices: [0, 2, 4, 6], parallelism: tp }
+      decode: { nodes: 1, devices: [0, 2, 4, 6], parallelism: dep, tp: 2 }
+```
+
+Prefill uses TP4 on its host. Decode runs two TP2 replicas on its own host.
+The IDs may overlap across hosts. Each list must contain at least one ID,
+with unique integers from zero through the hardware's device count minus one.
+NVIDIA, AMD and Huawei profiles support per-role device masks. On Ascend the
+worker Docker commands also mount the selected NPUs.
+
+A point inherits each role's list and can replace it with its own list.
+Changing the number of devices rederives TP/TEP unless the point supplies
+`tp`. DEP retains its per-replica TP width. A point that switches to
+`shared_node: true` drops inherited lists and uses the shared-node halves.
+Specify device IDs only on dedicated presets or points.
+
 ### Router ports in PD presets
 
 Set `router_port` on a `pd_cluster` preset to choose its client-facing port

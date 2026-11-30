@@ -72,6 +72,8 @@ the singular role \`command\` remains the node selected by \`prefill_rank\` / \`
 A PD rendering with \`shared_node: true\` uses one physical host (\`node_count: 1\`).
 Run both role commands on \`$PREFILL_NODE_1\`. Each role's \`devices\` array lists
 its local devices, and each role has one entry in \`node_commands[]\` at rank zero.
+A dedicated role can also publish a \`devices\` array when its preset selects
+specific devices. The IDs apply in order on every node in that role's pool.
 
 ## Static files
 

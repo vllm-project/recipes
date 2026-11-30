@@ -501,6 +501,16 @@ export function pdRoleNodes(recipe, role, hwProfile, hwProfileId) {
   return typeof n === "number" ? n : undefined;
 }
 
+// Size a dedicated role with the VRAM available on its selected devices.
+// An authored node count takes precedence over this estimate.
+export function pdPoolDefaultNodes(recipe, role, hwProfile, hwId, variant, devices) {
+  const nodes = pdRoleNodes(recipe, role, hwProfile, hwId);
+  if (nodes != null) return nodes;
+  const fraction = devices?.length && hwProfile?.gpu_count ? devices.length / hwProfile.gpu_count : 1;
+  const nodeVram = (hwProfile?.vram_gb || 0) * fraction;
+  return nodeVram > 0 ? Math.max(1, Math.ceil(variantVramMinimumGb(variant, hwId) / nodeVram)) : 1;
+}
+
 /**
  * The PD strategy's KV transfer connector key (strategies/pd_cluster.yaml
  * `connectors`): the requested one when it exists, else the `default: true`
@@ -1450,10 +1460,16 @@ export function computeDockerMeta(recipe, variant, hwProfile, hwId = null, taxon
   };
 }
 
-// Keep a shared PD role's Docker command and argv on the same physical NPUs.
+// Keep a PD role's Docker command and argv on its assigned physical NPUs.
 export function dockerMetaForDevices(meta, devices) {
   if (!meta.isNpu || !devices) return meta;
   return { ...meta, npuDeviceIds: devices, gpuFlags: ascendDockerFlags(meta.npuDeviceCount, devices) };
+}
+
+// Ascend PCP normally inherits the host's mask. A worker with assigned NPUs
+// passes its own mask in the container environment instead.
+function dockerWorkerFlags(meta, flags) {
+  return meta.npuDeviceIds ? flags.filter((flag) => flag !== "--env=ASCEND_RT_VISIBLE_DEVICES") : flags;
 }
 
 // argv form of the brand-specific GPU flags from computeDockerMeta. Mirrors
@@ -1531,7 +1547,8 @@ function servedPort(tokens, fallback = 8000) {
 // `extraFlags` are runtime flags a component needs on top of the GPU ones
 // (a PD KV connector's RDMA device and locked-memory limit).
 export function buildDockerRun(options) {
-  const { command, env, image, gpuFlags, port = null, isNpu = false, isPpu = false, cmdPrefix = null, setupCommand = null, hostNetwork = false, extraFlags = [], shmSize = "16g", cacheMount = "~/.cache/huggingface:/root/.cache/huggingface" } = options;
+  const { command, env, image, gpuFlags, port = null, isNpu = false, isPpu = false, cmdPrefix = null, setupCommand = null, hostNetwork = false, shmSize = "16g", cacheMount = "~/.cache/huggingface:/root/.cache/huggingface" } = options;
+  const extraFlags = dockerWorkerFlags(options, options.extraFlags || []);
   const envFlags = Object.entries(env || {})
     .map(([k, v]) => isEnvPassthrough(k, v) ? `-e ${k}` : `-e ${k}=${v}`)
     .join(" \\\n  ");
@@ -1594,7 +1611,7 @@ export function buildDockerArgv({ argv, env, meta, port = null, hostNetwork = fa
     "docker", "run",
     ...dockerGpuArgv(meta),
     ...runtimeFlags,
-    ...extraFlags,
+    ...dockerWorkerFlags(meta, extraFlags),
     "-v", meta.cacheMount || "~/.cache/huggingface:/root/.cache/huggingface",
     ...mountFlags,
     ...envFlags,
@@ -1907,7 +1924,7 @@ export function resolveCommand(...params) {
     return presetRole?.tp == null && (presetRole?.parallelism ?? mode) === mode
       && inheritedRoleMode(role) === mode && (strategyNodes == null || strategyNodes === nodes);
   };
-  const eff = raw ? effectivePreset(raw, params[18], inheritedRoleMode) : null;
+  const eff = raw ? effectivePreset(raw, params[18], inheritedRoleMode, hwProfile?.gpu_count) : null;
   params[0] = withPreset(recipe, presetKey, hwProfileId, strategyName, { variantKey, effectivePreset: eff });
   const result = resolveCommandImpl(dcpOut, ...params.slice(0, 17), params[19] ?? null, eff, inheritsStrategyTp);
   if (result && typeof result === "object" && !Array.isArray(result)) {
@@ -1943,12 +1960,15 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
   const gen = normalizeGeneration(hwProfile.generation || hwProfile.gpu_generation);
   const gpuCount = typeof hwProfile.gpu_count === "number" ? hwProfile.gpu_count : 1;
   const sharedNode = strategy.deploy_type === "pd_cluster" && preset?.shared_node === true;
+  const hasDeviceList = strategy.deploy_type === "pd_cluster"
+    && ["prefill", "decode"].some((role) => preset?.roles?.[role]?.devices !== undefined);
+  if (sharedNode && hasDeviceList) throw new RangeError("PD shared_node assigns both device lists; omit roles.<role>.devices.");
+  if ((sharedNode || hasDeviceList) && !["Huawei", "NVIDIA", "AMD"].includes(hwProfile.brand)) {
+    throw new RangeError(`PD ${sharedNode ? "shared_node" : "devices"} requires hardware with a supported per-process device mask.`);
+  }
   if (sharedNode) {
     if (!Number.isInteger(gpuCount) || gpuCount < 2 || gpuCount % 2 !== 0) {
       throw new RangeError("PD shared_node requires an even number of at least two devices on one host.");
-    }
-    if (!["Huawei", "NVIDIA", "AMD"].includes(hwProfile.brand)) {
-      throw new RangeError("PD shared_node requires hardware with a supported per-process device mask.");
     }
     const minDevices = minGpusForStrategy(recipe, strategyName, hwProfileId);
     if (minDevices > gpuCount) {
@@ -2048,19 +2068,28 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
   const roleMeta = (role) => {
     const raw = pdNodes?.[role];
     const selected = typeof raw === "number" ? { nodes: raw } : raw || {};
-    const nodes = sharedNode ? 1 : selected.nodes ?? (nodeCount > 1 ? 1 : 0);
+    const presetRole = preset?.roles?.[role];
+    const fail = (message) => { throw new RangeError(`PD ${role}: ${message}`); };
+    const declaredDevices = presetRole?.devices;
+    const nodes = sharedNode ? 1 : selected.nodes ?? (hasDeviceList
+      ? pdPoolDefaultNodes(recipe, role, hwProfile, hwProfileId, variant, declaredDevices) : (nodeCount > 1 ? 1 : 0));
+    if (hasDeviceList && nodes < 1) fail("devices requires dedicated role nodes (nodes >= 1).");
+    if (declaredDevices !== undefined && (!Array.isArray(declaredDevices) || !declaredDevices.length
+        || !Number.isInteger(hwProfile.gpu_count) || declaredDevices.some((id) => !Number.isInteger(id) || id < 0 || id >= gpuCount)
+        || new Set(declaredDevices).size !== declaredDevices.length)) {
+      fail(`devices must be a non-empty list of unique integer IDs from 0 to ${gpuCount - 1}.`);
+    }
     const allowed = pdPoolModes(recipe);
     const declaredMode = pdRoleParallelism(recipe, strategy, role, hwProfile, hwProfileId);
     const requested = selected.parallelism || declaredMode;
     const parallelism = allowed.includes(requested) ? requested : allowed[0];
     const value = (key) => pdRoleValue(recipe, role, key, hwProfile, hwProfileId)
       ?? parallelSizeForHardware(strategy[role]?.[key], hwProfile, hwProfileId);
-    const devicesPerNode = sharedNode ? gpuCount / 2 : gpuCount;
+    const devicesPerNode = sharedNode ? gpuCount / 2 : (declaredDevices?.length ?? gpuCount);
     const poolGpus = nodes === 0 ? Math.floor(gpuCount / 2) : nodes * devicesPerNode;
     const pp = value("pp") ?? 1;
     const declaredPcp = value("pcp");
     const pcp = declaredPcp ?? 1;
-    const presetRole = preset?.roles?.[role];
     // TP declared for a preset's effective mode is authoritative. Older PD
     // strategy role widths size DEP ranks only; preserve those TP/TEP pools
     // unless the author declares a new structured context-parallel layout.
@@ -2071,13 +2100,15 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
       if (matchesPreset) roleTp = presetRole.tp;
     } else if (parallelism === "dep") {
       roleTp = value("tp");
-    } else if (!sharedNode && declaredPcp != null && parallelism === declaredMode && inheritsStrategyTp(role, parallelism, nodes)) {
+    } else if (!sharedNode && devicesPerNode === gpuCount && declaredPcp != null && parallelism === declaredMode && inheritsStrategyTp(role, parallelism, nodes)) {
       roleTp = value("tp");
     }
     const tp = roleTp ?? (parallelism === "dep" ? 1 : poolGpus / (pp * pcp));
-    const fail = (message) => { throw new RangeError(`PD ${role}: ${message}`); };
     if (sharedNode && nodesForStrategy(recipe, parallelism, devicesPerNode, hwProfileId) > 1) {
       fail(`shared_node assigns ${devicesPerNode} devices, below the ${parallelism.toUpperCase()} strategy minimum.`);
+    }
+    if (declaredDevices && nodesForStrategy(recipe, parallelism, devicesPerNode, hwProfileId) > nodes) {
+      fail(`the selected ${poolGpus} devices are below the ${parallelism.toUpperCase()} strategy minimum.`);
     }
     if (!Number.isInteger(nodes) || nodes < 0 || !Number.isInteger(tp) || tp < 1 || !Number.isInteger(pp) || pp < 1
         || !Number.isInteger(pcp) || pcp < 1) {
@@ -2101,7 +2132,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
     const dpSize = parallelism === "dep" ? Math.max(1, nodes) * dpLocal : 1;
     const currentNode = sharedNode ? 0 : Math.max(0, Math.min(Math.max(1, nodes) - 1, selected.rank ?? 0));
     if (pdHasPcp && !Number.isInteger(currentNode)) fail("PCP requires an integer node rank.");
-    const devices = sharedNode ? Array.from({ length: devicesPerNode }, (_, i) => role === "prefill" ? i : i + devicesPerNode) : null;
+    const devices = sharedNode ? Array.from({ length: devicesPerNode }, (_, i) => role === "prefill" ? i : i + devicesPerNode) : declaredDevices;
     return { nodes, parallelism, tp, pcp, pp, dpLocal, dpSize, poolGpus, currentNode, startRank: currentNode * dpLocal, internalDp,
       ...(devices && { devices }) };
   };
@@ -2568,7 +2599,8 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
       }
       out = nativePcpArgs(out, nativePcpDeclaration, declaredTp, isMulti ? nodeCount : 1, mpRank, gpuCount);
     }
-    if ((pdHasPcp || sharedNode) && roleOverride) out = normalizePcpArgs(out, ascendPdPcp || sharedNode ? ascendPcpRoleFlags : pcpRoleFlags);
+    const assignedDevices = roleOverride && (sharedNode || preset?.roles?.[roleOverride]?.devices !== undefined);
+    if ((pdHasPcp || sharedNode || hasDeviceList) && roleOverride) out = normalizePcpArgs(out, ascendPdPcp || assignedDevices ? ascendPcpRoleFlags : pcpRoleFlags);
     // Check the final Ascend transfer config after normal catalog composition
     // and preset edits, without restricting the implementation name.
     if (ascend && roleOverride) {
@@ -2582,7 +2614,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
       }
     }
     if (roleOverride && strategy.deploy_type === "pd_cluster"
-        && (sharedNode || externalDp || nativePdPcp || preset?.roles?.[roleOverride]?.tp != null
+        && (assignedDevices || externalDp || nativePdPcp || preset?.roles?.[roleOverride]?.tp != null
           || pdRoleValue(recipe, roleOverride, "pp", hwProfile, hwProfileId) != null
           || pdRoleValue(recipe, roleOverride, "pcp", hwProfile, hwProfileId) != null)) {
       // A late CLI override must not invalidate the topology advertised to
@@ -2591,7 +2623,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
       const meta = roleMeta(roleOverride);
       const rankFlag = meta.parallelism === "dep" ? depRankFlag(meta) : null;
       const expected = { "--tensor-parallel-size": meta.tp, "--pipeline-parallel-size": meta.pp };
-      if (sharedNode || pdHasPcp || pdRoleValue(recipe, roleOverride, "pcp", hwProfile, hwProfileId) != null) {
+      if (assignedDevices || pdHasPcp || pdRoleValue(recipe, roleOverride, "pcp", hwProfile, hwProfileId) != null) {
         expected["--prefill-context-parallel-size"] = meta.pcp;
       }
       if (meta.parallelism === "dep") Object.assign(expected, {
@@ -2617,14 +2649,18 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
           throw new RangeError(`PD ${roleOverride}: native PCP launch flags conflict with the selected pool topology.`);
         }
       }
-      if (sharedNode) {
+      if (assignedDevices) {
         const dep = meta.parallelism === "dep";
-        const modes = ["--data-parallel-hybrid-lb", "--data-parallel-external-lb", "--data-parallel-multi-port-external-lb"];
-        if (Number(flags.get("--nnodes") ?? 1) !== 1 || Number(flags.get("--node-rank") ?? 0) !== 0 || flags.has("--headless")
-            || ((!dep || !externalDp) && modes.some((flag) => flags.has(flag)))
+        const hybrid = dep && !externalDp && meta.nodes > 1;
+        const externalModes = ["--data-parallel-external-lb", "--data-parallel-multi-port-external-lb"];
+        if (Number(flags.get("--nnodes") ?? 1) !== (dep ? 1 : meta.nodes)
+            || Number(flags.get("--node-rank") ?? 0) !== (dep ? 0 : meta.currentNode)
+            || flags.has("--headless") !== (!dep && meta.currentNode > 0)
+            || flags.has("--data-parallel-hybrid-lb") !== hybrid
+            || ((!dep || !externalDp) && externalModes.some((flag) => flags.has(flag)))
             || ["--data-parallel-rank", "--data-parallel-start-rank"].some((flag) => flags.has(flag) && flag !== rankFlag)
             || (!dep && (Number(flags.get("--data-parallel-size") ?? 1) !== 1 || Number(flags.get("--data-parallel-size-local") ?? 1) !== 1))) {
-          throw new RangeError(`PD ${roleOverride}: launch flags conflict with the shared_node pool topology.`);
+          throw new RangeError(`PD ${roleOverride}: launch flags conflict with the ${sharedNode ? "shared_node" : "selected device"} pool topology.`);
         }
       }
       if (externalDp && meta.parallelism === "dep") {
@@ -2699,21 +2735,18 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
       Object.assign(env, kvStoreStrat.vllm?.env || {});
     }
 
-    // PD: pin GPUs per role via CUDA_VISIBLE_DEVICES.
-    // With per-role `nodes` (new model):
-    //   nodes >= 1 → this role owns whole node(s), list all local GPUs
-    //   nodes === 0 (legacy co-located half) → split 0..N/2-1 / N/2..N-1
+    // Default visibility on dedicated nodes and in the legacy co-located
+    // layout. Assigned device lists are checked after the final env layer.
     if (pool && !sharedNode) {
-      const rolePoolNodes = pool.nodes;
+      const { nodes: rolePoolNodes, devices } = pool;
       if (rolePoolNodes >= 1) {
-        // Dedicated node(s) — each node owns all its local GPUs. Same value
-        // is correct whether the pool is DEP (vllm spawns local ranks) or TP.
-        const visible = Array.from({ length: gpuCount }, (_, i) => i).join(",");
-        if (hwProfile.brand === "Huawei") {
-          // The runtime's multi-port supervisor honors the host's ordered mask
-          // or uses its own default. A recipe can still supply an explicit mask.
-          if (!ascendPdPcp) env.ASCEND_RT_VISIBLE_DEVICES ??= visible;
-        } else env.CUDA_VISIBLE_DEVICES = visible;
+        if (!devices) {
+          const visible = Array.from({ length: gpuCount }, (_, i) => i).join(",");
+          if (hwProfile.brand === "Huawei") {
+            // Ascend PCP normally inherits the host's ordered mask.
+            if (!ascendPdPcp) env.ASCEND_RT_VISIBLE_DEVICES ??= visible;
+          } else env.CUDA_VISIBLE_DEVICES = visible;
+        }
         // Cross-node NCCL/GLOO for this role only kicks in when the role
         // spans 2+ nodes. Single-node roles use NIXL for cross-role transfer
         // and don't need socket-iface hints.
@@ -2841,17 +2874,19 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
     }
     // An explicit hub is authoritative even if an older recipe sets the env.
     Object.assign(env, hub?.env);
-    if (sharedNode && roleOverride) {
+    if (roleOverride && (sharedNode || preset?.roles?.[roleOverride]?.devices !== undefined)) {
       const mask = hwProfile.brand === "Huawei" ? "ASCEND_RT_VISIBLE_DEVICES" : "CUDA_VISIBLE_DEVICES";
       const ids = roleMeta(roleOverride).devices.join(",");
       const maskKeys = hwProfile.brand === "AMD" ? [mask, "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES"] : [mask];
       for (const key of maskKeys) {
         if (env[key] != null && String(env[key]) !== ids) {
-          throw new RangeError(`PD ${roleOverride}: ${key} conflicts with the shared_node device mask ${ids}.`);
+          throw new RangeError(`PD ${roleOverride}: ${key} conflicts with the ${sharedNode ? "shared_node" : "declared"} device mask ${ids}.`);
         }
       }
       env[mask] = ids;
-      for (const key of Object.keys(env)) env[key] = sharedHost(env[key]);
+      if (sharedNode) {
+        for (const key of Object.keys(env)) env[key] = sharedHost(env[key]);
+      }
     }
     return env;
   }
@@ -2914,6 +2949,9 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
   if (deployType === "pd_cluster") {
     const pMeta = roleMeta("prefill");
     const dMeta = roleMeta("decode");
+    if (hasDeviceList && pMeta.poolGpus + dMeta.poolGpus < minGpusForStrategy(recipe, strategyName, hwProfileId)) {
+      throw new RangeError(`PD: the ${pMeta.poolGpus + dMeta.poolGpus} selected devices are below the pd_cluster strategy minimum.`);
+    }
     // A recipe or preset layer may write a role's whole --kv-transfer-config
     // (MiniMax-M3.1-Flash on MI355X composes NIXL with CPU offload by hand).
     // Ascend routes HTTP endpoints independently of the connector implementation.
@@ -2955,7 +2993,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
     if (nativePdPcp) validateNixlPcp(prefillArgs, decodeArgs, pMeta, dMeta);
     if (ascendPdPcp) validateAscendPcp(prefillArgs, decodeArgs, pMeta, dMeta);
     const workerPort = (role, args, fallback) => {
-      if (!nativePdPcp && !sharedNode) return fallback;
+      if (!nativePdPcp && !sharedNode && !hasDeviceList) return fallback;
       const port = Number(lastFlagValue(args, "--port") ?? (args.includes("--port") ? NaN : 8000));
       if (!Number.isInteger(port) || port < 1 || port > 65535) throw new RangeError(`PD ${role}: invalid HTTP port.`);
       return port;
