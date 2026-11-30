@@ -13,9 +13,11 @@ import { supportsAscendUb } from "./command-synthesis.js";
 
 const strings = { type: "array", items: { type: "string" } };
 const envValue = { type: ["string", "number", "boolean"] };
+const envName = { type: "string", pattern: "^[A-Za-z_][A-Za-z0-9_]*$" };
+const removeEnv = { type: "array", items: envName };
 const envMap = {
   type: "object",
-  propertyNames: { pattern: "^[A-Za-z_][A-Za-z0-9_]*$" },
+  propertyNames: envName,
   additionalProperties: envValue,
 };
 const date = { type: "string", pattern: "^\\d{4}-\\d{2}-\\d{2}$" };
@@ -67,17 +69,23 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
   const status = { enum: ["verified", "supported", "unsupported"] };
   const dcpSizes = { type: "array", items: { type: "integer", minimum: 2 }, uniqueItems: true };
   const intOrHwMap = { anyOf: [{ type: "integer", minimum: 1 }, keyed(hwKey, { type: "integer", minimum: 1 })] };
-  const argsEnv = obj({ args: strings, env: envMap });
-  const extraArgsEnv = (more = {}) => obj({ extra_args: strings, extra_env: envMap, ...more });
+  const argsEnv = obj({ args: strings, env: envMap, remove_env: removeEnv });
+  const extraArgsEnv = (more = {}) => obj({ extra_args: strings, extra_env: envMap, remove_env: removeEnv, ...more });
+  // Feature and mode selectors use hardwareKeyedValue, which skips arch keys.
+  const featureOverrides = {
+    ...keyed(hwKey, argsEnv),
+    allOf: [{ patternProperties: { "^arch:": { properties: { remove_env: false } } } }],
+  };
 
   const mode = obj({
     label: { type: "string" },
     description: { type: "string" },
     args: strings,
     env: envMap,
+    remove_env: removeEnv,
     variants: strings,
     hardware: keyed(hwKey, { enum: ["unsupported", "supported"] }),
-    hardware_overrides: keyed(hwKey, argsEnv),
+    hardware_overrides: featureOverrides,
   });
 
   const feature = obj({
@@ -85,9 +93,10 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
     label: { type: "string" },
     args: strings,
     env: envMap,
+    remove_env: removeEnv,
     strategies: { type: "array", items: strategyId },
     hardware: keyed(hwKey, { enum: ["unsupported", "supported"] }),
-    hardware_overrides: keyed(hwKey, argsEnv),
+    hardware_overrides: featureOverrides,
     default_mode: { type: "string" },
     modes: { type: "object", additionalProperties: mode },
     companion: obj({ label: { type: "string" }, description: { type: "string" }, command: { type: "string" } }, { required: ["label", "command"] }),
@@ -127,6 +136,7 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
     supported_frontends: { type: "array", items: { enum: frontends } },
     extra_args: strings,
     extra_env: envMap,
+    remove_env: removeEnv,
     docker_image: { type: "string" },
     min_vllm_version: { type: "string" },
     nightly_required: { type: "boolean" },
@@ -178,6 +188,7 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
     pcp: intOrHwMap,
     vllm_args: strings,
     env: envMap,
+    remove_env: removeEnv,
     parallel_flag: { type: "string" },
     // Read only for the selected GPU's own id (presets mount here too).
     hardware_overrides: keyed(gpuId, extraArgsEnv()),
@@ -188,6 +199,7 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
     extra_args: strings,
     extra_env: envMap,
     env: envMap,
+    remove_env: removeEnv,
     vllm_args: strings,
     hardware_overrides: keyed(hwKey, extraArgsEnv()),
     prefill: pdRole,
@@ -328,7 +340,7 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
       // optionally one strategy. Keys are lowercase ids; `baseline` is reserved.
       presets: (() => {
         const jsonArgs = keyed({ pattern: "^--" }, { type: "object" }, "edits to JSON-valued flags: keys to set, null deletes");
-        const delta = { args: strings, env: envMap, remove_args: { type: "array", items: { type: "string", pattern: "^--" } }, json_args: jsonArgs };
+        const delta = { args: strings, env: envMap, remove_env: removeEnv, remove_args: { type: "array", items: { type: "string", pattern: "^--" } }, json_args: jsonArgs };
         const id = { type: "string", pattern: "^[a-z][a-z0-9_]*$" };
         const ids = { type: "array", minItems: 1, uniqueItems: true, items: id };
         const port = { type: "integer", minimum: 1, maximum: 65535 };

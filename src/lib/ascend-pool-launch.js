@@ -1,6 +1,7 @@
 import { layerwisePush, poolConnector, reservePoolConnector } from "./ascend-pool-connectors.js";
 import { ascendDeviceNodes, ascendDockerFlags, ascendHostMounts } from "./ascend-docker.js";
 import { isEnvPassthrough } from "./env-format.js";
+import { applyEnvLayer } from "./recipe-env.js";
 import { createMemcacheConfig, memoryConfigCheck, newDramCheck, checkMemcacheEndpoints } from "./ascend-memcache-config.js";
 import { supportsDcpSize } from "./instance-topology.js";
 // A process starts one command in a prepared container. Multiple commands
@@ -429,12 +430,7 @@ export function validateAscendPoolLaunch(preset, hardware, architecture) {
     fail("unset_env must contain unique environment names");
   const essential = new Set(["PYTHONHASHSEED", "ASCEND_RT_VISIBLE_DEVICES", "HCCL_IF_IP", "VLLM_HOST_IP",
     selection.kv_offload === "ascend_store_mooncake" ? "MOONCAKE_CONFIG_PATH" : "MMC_LOCAL_CONFIG_PATH",
-    ...hosts.map(poolHostVariable)]);
-  const layers = [preset, ...roles.flatMap((role) => [preset.roles?.[role], ...(preset.roles?.[role]?.processes || [])])];
-  for (const value of [layout.model_path, ...layers.flatMap((layer) => [...(layer?.args || []), ...Object.values(layer?.env || {})])]) {
-    for (const name of requiredVariables(value)) essential.add(name);
-  }
-  for (const name of unset) if (essential.has(name)) fail("unset_env conflicts with required variable " + name);
+    ...hosts.map(poolHostVariable), ...requiredVariables(layout.model_path)]);
   const proxyFlags = new Set();
   const proxyArgs = proxy.args || [];
   if (!Array.isArray(proxyArgs)) fail("proxy.args must be a list");
@@ -532,6 +528,10 @@ export function validateAscendPoolLaunch(preset, hardware, architecture) {
     for (const worker of cfg.processes) {
       const layers = [preset, cfg, worker];
       const args = layers.flatMap((entry) => entry.args || []);
+      const env = explicitPoolEnv(preset, cfg, worker);
+      for (const field of [...args, ...Object.values(env)]) {
+        for (const name of requiredVariables(field)) essential.add(name);
+      }
       reserveControlPorts(ports, role, worker, topology[role], args);
       const value = cliValue(args, "--kv-transfer-config");
       // Defaults and JSON patch operations depend on the assembled catalog.
@@ -544,11 +544,11 @@ export function validateAscendPoolLaunch(preset, hardware, architecture) {
       let input;
       try { input = JSON.parse(value); }
       catch { fail(worker.id + ": invalid --kv-transfer-config JSON"); }
-      const env = Object.assign({}, ...layers.map((entry) => entry.env));
       const config = poolConnector(backends[selection.kv_offload], role, worker, input, topology, protocols, storeWorkers);
       checkListeners(ports, ipc, config, worker, topology[role], env);
     }
   }
+  for (const name of unset) if (essential.has(name)) fail("unset_env conflicts with required variable " + name);
   if (!unresolvedConnector && !storeWorkers.size) fail("a pool launch requires at least one process with AscendStoreConnector");
   // If every connector depends on defaults or JSON edits, only the final
   // worker argv can establish the live protocol. Still validate the proxy.
@@ -747,15 +747,23 @@ ${memoryConfigCheck(storage)}for filename in dict.fromkeys(sys.argv[1:]):
   return "python3 - " + unique(paths).map((p) => template(p, bindings, true)).join(" ") + " <<'PY'\n" + guard + "PY";
 }
 
+function explicitPoolEnv(preset, role, worker) {
+  const env = applyEnvLayer({}, preset);
+  applyEnvLayer(env, role);
+  return Object.assign(env, worker.env);
+}
+
 function processEnv(preset, role, worker, env, unset) {
   const local = "$" + poolHostVariable(worker.host);
   const perRoleHosts = unique(preset.roles[role].processes.map((i) => i.host));
   const values = { ...env };
-  for (const key of unset) {
-    // A role may set a clean hardware-specific value after the shared unset.
-    const explicit = worker.env?.[key] ?? preset.roles[role].env?.[key] ?? preset.env?.[key];
-    if (explicit == null) delete values[key];
-    else values[key] = explicit;
+  if (unset.length) {
+    // Re-export explicit settings after the shared unset, respecting later removals.
+    const explicit = explicitPoolEnv(preset, preset.roles[role], worker);
+    for (const key of unset) {
+      if (explicit[key] == null) delete values[key];
+      else if (Object.hasOwn(values, key)) values[key] = explicit[key];
+    }
   }
   for (const key of ["HCCL_IF_IP", "VLLM_HOST_IP"]) {
     if (values[key] == null || /^\$\{?(?:(?:PREFILL|DECODE)_NODE_\d+|HOST_IP)\}?$/.test(values[key]))

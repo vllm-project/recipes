@@ -63,6 +63,47 @@ test("hub is a known variant-level value", () => {
   assert.ok(errorsFor((r) => { r.model.hub = "modelscope"; }).length);
 });
 
+test("remove_env takes a list of environment variable names at each override layer", () => {
+  const delta = { remove_env: ["VLLM_SSM_CONV_STATE_LAYOUT", "_MixedCase2"] };
+  const layer = { ...delta, hardware_overrides: { ascend_910b: delta } };
+  assert.deepEqual(errorsFor((r) => {
+    Object.assign(r.variants.default, layer);
+    r.hardware_overrides = layer.hardware_overrides;
+    r.strategy_overrides.pd_cluster = { ...layer, prefill: layer };
+    Object.assign(r.features.tool_calling, layer, { modes: { on: layer } });
+    const point = { label: "Small", ...delta, roles: { decode: delta } };
+    r.presets = { tuned: { ...point, hardware: "ascend_910b", strategy: "pd_cluster", points: { small: point } } };
+  }), []);
+  for (const invalid of ["KEY", { KEY: true }, [42], ["1BAD"], ["KEY=value"], [""]]) {
+    const errors = errorsFor((r) => { r.variants.default.hardware_overrides = { ascend_910b: { remove_env: invalid } }; });
+    assert.ok(errors.length, JSON.stringify(invalid));
+  }
+});
+
+test("remove_env hardware selectors follow each renderer lookup", () => {
+  const delta = { remove_env: ["SHARED"] };
+  const on = (...keys) => Object.fromEntries(keys.map((k) => [k, delta]));
+  const families = on("arch:sm90", "npu", "huawei", "default", "ascend_910b");
+  assert.deepEqual(errorsFor((r) => {
+    r.hardware_overrides = families;
+    r.variants.default.hardware_overrides = families;
+    r.strategy_overrides.pd_cluster = { hardware_overrides: families, prefill: { hardware_overrides: on("ascend_910b") } };
+    const featureSelectors = on("npu", "huawei", "default", "ascend_910b");
+    r.features.tool_calling.hardware_overrides = featureSelectors;
+    r.features.tool_calling.modes = { on: { hardware_overrides: featureSelectors } };
+  }), []);
+  const roleErrors = errorsFor((r) => { r.strategy_overrides.pd_cluster = { prefill: { hardware_overrides: on("npu") } }; });
+  assert.ok(roleErrors.some((error) => error.keyword === "propertyNames" && error.params.propertyName === "npu"));
+  const arch = on("arch:sm90");
+  const featureErrors = errorsFor((r) => {
+    r.features.tool_calling.hardware_overrides = arch;
+    r.features.tool_calling.modes = { on: { hardware_overrides: arch } };
+  });
+  for (const field of ["hardware_overrides", "modes/on/hardware_overrides"]) {
+    assert.ok(featureErrors.some((error) => error.instancePath === `/features/tool_calling/${field}/arch:sm90/remove_env`));
+  }
+});
+
 test("vocabulary and status values are checked", () => {
   assert.ok(errorsFor((r) => { r.variants.default.supported_frontends = ["go"]; }).length);
   assert.ok(errorsFor((r) => { r.meta.hardware.h999 = "verified"; }).length);

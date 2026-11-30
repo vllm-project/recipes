@@ -129,6 +129,21 @@ test("overlay may set PD role load balancing for in-scope hardware", () => {
   assert.equal(errs(overlay("h200")).length, 1);
 });
 
+test("a variant overlay may remove inherited env only for its own hardware", () => {
+  const core = { model: { base_env: { SHARED: "1" } }, variants: { default: { precision: "bf16" } } };
+  const delta = { remove_env: ["SHARED"] };
+  const overlayFor = (hardware) => ({ variants: { default: { hardware_overrides: { [hardware]: delta } } } });
+  const overlay = overlayFor("ascend_910b");
+  const opts = { ctx, source };
+  const { recipe, errors } = applyOverlay(core, overlay, opts);
+  assert.deepEqual(errors, []);
+  const split = splitOverlay(recipe, opts);
+  assert.deepEqual(split.core, core);
+  assert.deepEqual(split.overlay, overlay);
+  assert.equal(applyOverlay(core, overlayFor("h200"), opts).errors.length, 1);
+  assert.equal(applyOverlay(core, { variants: { default: delta } }, opts).errors.length, 1);
+});
+
 test("overlay is add-only", () => {
   const once = applyOverlay(core0, { meta: { hardware: { ascend_910c: "verified" } } }, { ctx, source }).recipe;
   assert.equal(applyOverlay(once, { meta: { hardware: { ascend_910c: "unsupported" } } }, { ctx, source }).errors.length, 1);
