@@ -23,6 +23,7 @@
     "test:presets": "node --test scripts/test-presets.mjs",
     "test:context": "node --test scripts/test-context.mjs",
     "test:client-commands": "node --test scripts/test-client-commands.mjs",
+    "test:clients": "node --test scripts/test-recipe-clients.mjs",
     "test:hardware": "node --test scripts/test-hardware.mjs",
     "test:hardware-links": "node --test scripts/test-hardware-link-variants.mjs",
     "test:render": "node --test scripts/test-render-parity.mjs",
