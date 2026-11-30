@@ -1034,6 +1034,32 @@ export function pickFittingVariant(recipe, hwProfile, hwId = null) {
   return fitting[0][0];
 }
 
+// Hardware links honor author recommendations and retain a runnable default.
+// Explicit checkpoint URLs retain their requested identity.
+export function pickLinkedVariant(recipe, requestedVariant, hwId, profiles) {
+  const key = recipe.variants?.[requestedVariant] ? requestedVariant : "default";
+  const profile = profiles?.[hwId];
+  if (requestedVariant || !profile
+    || (profile.restricted && !(hwId in (recipe.meta?.hardware || {})))
+    || !isHardwareSupported(recipe, hwId)) return key;
+
+  // Respect the recipe author's per-hardware recommendation when provided.
+  const preferred = hardwareKeyedValue(recipe.meta?.default_variant, profile, hwId);
+  if (preferred && recipe.variants?.[preferred]
+    && variantRunsOnHardware(profile, recipe.variants[preferred], hwId)) return preferred;
+
+  const current = recipe.variants?.[key] || {};
+  if (variantRunsOnHardware(profile, current, hwId)) return key;
+  // When the default cannot run, prefer an exact hardware match.
+  if (!current.supported_hardware?.includes(hwId)) {
+    const exact = Object.entries(recipe.variants || {}).find(([, candidate]) =>
+      candidate.supported_hardware?.includes(hwId)
+      && variantRunsOnHardware(profile, candidate, hwId));
+    if (exact) return exact[0];
+  }
+  return pickFittingVariant(recipe, profile, hwId) || key;
+}
+
 /**
  * Which variant a preset renders under when it doesn't name one itself.
  * `presets.<key>.variants` is empty for most presets: the author qualified the
