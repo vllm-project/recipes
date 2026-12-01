@@ -66,8 +66,8 @@ const presetApplies = (p, hwId, strategyName, variantKey) =>
  * constrains nothing here.
  */
 export const presetPinsLane = (p, hwId, variantKey) =>
-  p?.hardware === hwId
-  && (!p.variants?.length || variantKey == null || p.variants.includes(variantKey));
+  !!(p && p.hardware === hwId
+  && (!p.variants?.length || variantKey == null || p.variants.includes(variantKey)));
 
 /** Presets that apply to this hardware + strategy (+ variant), strategy-specific first. */
 export function matchingPresets(recipe, hwId, strategyName, variantKey) {
@@ -104,9 +104,9 @@ export function resolvePresetKey(recipe, hwId, strategyName, pick, variantKey) {
  */
 export function defaultPresetForHardware(recipe, hwId, strategyName = null) {
   const all = Object.entries(recipe?.presets || {})
-    .filter(([, p]) => p?.hardware === hwId && p.default)
-    .filter(([, p]) => !strategyName || !p.strategy || p.strategy === strategyName);
-  const chosen = all.find(([, p]) => p.strategy) ?? all[0];
+    .filter(([, p]) => p?.hardware === hwId && p?.default)
+    .filter(([, p]) => !strategyName || !p?.strategy || p?.strategy === strategyName);
+  const chosen = all.find(([, p]) => p?.strategy) ?? all[0];
   return chosen ? { key: chosen[0], ...chosen[1] } : null;
 }
 
