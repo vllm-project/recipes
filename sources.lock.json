@@ -17,12 +17,12 @@
       "resolved_at": "2026-12-01T12:18:42.364Z"
     },
     "vllm-ascend": {
-      "repo": "vllm-project/vllm-ascend",
-      "ref": "main",
+      "repo": "troubadourHUI/vllm-ascend",
+      "ref": "preview/ascend-910b-default-1299",
       "path": "recipes",
-      "sha": "16a052054acfb3a51bdf010a3aedca3dcf51c869",
-      "tree_sha": "0f6384fefebfc2b6cf00f051988cbf6842a7c6f1",
-      "resolved_at": "2026-12-01T12:44:36.471Z"
+      "sha": "c9c377e010e3a1c20dc16ccfa87a7bbef6c940db",
+      "tree_sha": "3671b981c2e3d755506ef42109cd816a27b92502",
+      "resolved_at": "2026-12-01T14:55:00.000Z"
     },
     "vllm-metal": {
       "repo": "vllm-project/vllm-metal",

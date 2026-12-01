@@ -47,8 +47,10 @@ channels:
     # Ascend content of the vLLM recipes, merged into them (add-only, Huawei
     # hardware keys only), plus recipes that run only on Ascend.
     vllm-ascend:
-      repo: vllm-project/vllm-ascend
-      ref: main
+      # Preview only: pinned at a personal fork branch that carries the single
+      # `default: true` line demoed by vllm-project/recipes#1299.
+      repo: troubadourHUI/vllm-ascend
+      ref: preview/ascend-910b-default-1299
       path: recipes
       role: overlay
       scope: { brands: [Huawei] }
