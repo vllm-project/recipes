@@ -381,3 +381,24 @@ test("restating a structured PD role mode in a preset or point preserves its str
   query.set("point", "changed");
   assert.equal(value(prefill().argv, "--tensor-parallel-size"), "2");
 });
+
+test("ModelScope PCP presets render with one router adjustment", () => {
+  const r = recipe();
+  r.variants.default.hub = "modelscope";
+  for (const router of ["vllm", "dynamo", "smg"]) {
+    const query = new URLSearchParams({ hardware: "gb300", strategy: "pd_cluster", preset: key, pd_router: router });
+    const { rendering, selection } = resolveSelection(r, query, strategies, taxonomy);
+    assert.equal(rendering.pd_router, "vllm");
+    assert.equal(rendering.prefill.pcp, 4);
+    assert.deepEqual(selection.adjusted.filter(({ param }) => param === "pd_router"), router === "vllm" ? [] : [{
+      param: "pd_router", requested: router, used: "vllm", reason: "incompatible with the selected PCP deployment",
+    }]);
+    for (const role of ["prefill", "decode"]) {
+      for (const node of rendering[role].node_commands) {
+        assert.equal(node.env.VLLM_USE_MODELSCOPE, "True");
+        assert.ok(node.docker_argv.includes(taxonomy.model_hubs.modelscope.cache));
+        assert.ok(node.docker_command.includes(taxonomy.model_hubs.modelscope.cache));
+      }
+    }
+  }
+});

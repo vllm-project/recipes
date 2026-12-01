@@ -6,8 +6,9 @@ import { track } from "@vercel/analytics";
 import { useSearchParams } from "next/navigation";
 import { replaceQuery } from "@/lib/url-state";
 import { Copy, Check, Terminal, Gauge, Sparkles, ChevronDown, Package, Info, Zap, Globe, Wrench, Brain, ExternalLink } from "lucide-react";
-import { HuggingFaceIcon } from "@/components/icons/PlatformLogos";
-import { maxVersion, resolveInstall, nvidiaNightlyPipInstall, isFeatureAllowedForVariant, restoreVariantDefaults, FEATURE_MUTEX, hardwareInstall, hwPipOverride, multiNodeFloor, resolveCommand, recommendStrategy, isPrecisionCompatible, isHardwareSupported, isVariantHardwareSupported, fitsSingleNode, isHardwareScalable, isKvStoreBrandSupported, variantRunsOnHardware, variantVramMinimumGb, pickFittingVariant, pickLinkedVariant, pickDefaultHardware, resolveSingleNodeTp, lastIntFlag, computeDockerMeta, cu129DockerImage, LAST_CU129_RELEASE, buildDockerRun, resolveOmniCommand, pdPoolModes, pdPcpDeployment, pdRoleNodes, pdRoleParallelism, defaultModeFor, isModeSupported, isModeAllowedForVariant, resolveModeKey, isFeatureAllowedForStrategy, isFeatureSupportedOnHardware, isKvOffloadAllowedForStrategy, isKvOffloadSupportedForRecipe, isKvOffloadBrandSupported, isKvOffloadInstallable, isPipInstallAvailable, kvOffloadInstallSteps, resolveKvOffloadOption, strategyAllowsKvOffload, MAX_NODES, nodesForStrategy, isStrategyReachable, isStrategySupportedOnHardware, effectiveCompatibleStrategies, needsMultiNode, multiNodeUnavailable, resolveFrontend, isFrontendSupported, isDynamoSupportedOnHardware, smgUnsupportedReason, pdConnectorUnavailableReason, ascendPdUnavailableReason } from "@/lib/command-synthesis";
+import { checkpointLink } from "@/lib/checkpoint-link";
+import { HuggingFaceIcon, ModelScopeIcon } from "@/components/icons/PlatformLogos";
+import { hubPipInstall, maxVersion, resolveInstall, nvidiaNightlyPipInstall, isFeatureAllowedForVariant, restoreVariantDefaults, FEATURE_MUTEX, hardwareInstall, hwPipOverride, multiNodeFloor, resolveCommand, recommendStrategy, isPrecisionCompatible, isHardwareSupported, isVariantHardwareSupported, fitsSingleNode, isHardwareScalable, isKvStoreBrandSupported, variantRunsOnHardware, variantVramMinimumGb, pickFittingVariant, pickLinkedVariant, pickDefaultHardware, resolveSingleNodeTp, lastIntFlag, computeDockerMeta, cu129DockerImage, LAST_CU129_RELEASE, buildDockerRun, resolveOmniCommand, pdPoolModes, pdPcpDeployment, pdRoleNodes, pdRoleParallelism, defaultModeFor, isModeSupported, isModeAllowedForVariant, resolveModeKey, isFeatureAllowedForStrategy, isFeatureSupportedOnHardware, isKvOffloadAllowedForStrategy, isKvOffloadSupportedForRecipe, isKvOffloadBrandSupported, isKvOffloadInstallable, isPipInstallAvailable, kvOffloadInstallSteps, resolveKvOffloadOption, strategyAllowsKvOffload, MAX_NODES, nodesForStrategy, isStrategyReachable, isStrategySupportedOnHardware, effectiveCompatibleStrategies, needsMultiNode, multiNodeUnavailable, resolveFrontend, isFrontendSupported, isDynamoSupportedOnHardware, smgUnsupportedReason, pdConnectorUnavailableReason, ascendPdUnavailableReason } from "@/lib/command-synthesis";
 import { resolveOmniTasks, resolveOmniTaskForHardware } from "@/lib/omni-tasks";
 import { presetPoints, presetSelect, resolvePresetKey, withPreset } from "@/lib/recipe-presets";
 import { selectPdDecode } from "@/lib/pd-decode-selection";
@@ -870,12 +871,8 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
     isFeatureAllowedForVariant(currentVariant, key)
   );
 
-  // The HF repo this variant serves — the variant's own checkpoint when it
-  // overrides `model_id` (nvidia/*-NVFP4, deepseek-ai/*-0813), otherwise the
-  // recipe's base model. Distinct from `modelId` below, which falls back to the
-  // literal "model" placeholder for command text; a URL needs a real repo or
-  // nothing at all.
-  const variantModelId = currentVariant.model_id || recipe.model?.model_id || null;
+  const hub = taxonomy.model_hubs?.[currentVariant.hub];
+  const variantLink = checkpointLink(recipe, currentVariant, taxonomy);
 
   // All hardware profiles grouped by brand, sorted by architectural generation
   // within brand (oldest → newest; matches the semianalysis GPU timeline).
@@ -1676,14 +1673,14 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
   // (DEP start-rank vs TP node-rank), so reset that pool's rank to 0.
   // Dynamo is brand-gated (strategy YAML `dynamo.brands`); on other hardware
   // the row shows vLLM Router active and synthesis ignores the pick.
-  const dynamoOk = isDynamoSupportedOnHardware(strategies.pd_cluster?.dynamo, hwProfile);
+  const dynamoOk = !hub?.unsupported_routers?.dynamo && isDynamoSupportedOnHardware(strategies.pd_cluster?.dynamo, hwProfile);
   const ascendVisible = hwProfile.brand === "Huawei";
   const pcpRouterReason = pcpDeployment && `The selected PCP layout uses ${strategies.pd_cluster?.[workerRouter]?.display_name || "vLLM Router"}.`;
-  const ascendReason = ascendPdUnavailableReason(strategies[activeServingStrategy], hwProfile, pdSelect, "pd_router");
+  const ascendReason = hub?.unsupported_routers?.ascend || ascendPdUnavailableReason(strategies[activeServingStrategy], hwProfile, pdSelect, "pd_router");
   const ascendConnectorReason = ascendPdUnavailableReason(strategies[activeServingStrategy], hwProfile, pdSelect, "pd_connector");
-  const smgReason = smgUnsupportedReason(recipe, strategies.pd_cluster, {
+  const smgReason = hub?.unsupported_routers?.smg || smgUnsupportedReason(recipe, strategies.pd_cluster, {
     prefill: { parallelism: effPdPrefillPar }, decode: { parallelism: effPdDecodePar },
-  }, activeKvOffload);
+  }, activeKvOffload, pdTransport, hwProfile, hwId);
   const effPdRouter = result.pdRouter || (result.orchestrator === "smg" ? "smg" : result.orchestrator === "dynamo" ? "dynamo" : "vllm");
   const isSmgGrpc = result.orchestrator === "smg" && result.transport === "grpc";
   const selectPdRouter = (value) => {
@@ -1976,7 +1973,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
   const clientHost = endpoints[clientHostKey] || "localhost";
   const clientPortStr = endpoints[clientPortKey] || clientPort;
 
-  const { verifyCmd, benchCmd } = resolveClientCommands({
+  const { verifyCmd, benchCmd: clientBenchCmd } = resolveClientCommands({
     client: recipe.client,
     argv: result.argv ?? result.headArgv ?? result.decode?.argv ?? result.vllm?.argv,
     tasks: recipe.meta?.tasks,
@@ -1984,6 +1981,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
     host: clientHost,
     port: clientPortStr,
   });
+  const benchCmd = clientBenchCmd && `${Object.entries(hub?.env || {}).map(([key, value]) => `${key}=${value} `).join("")}${clientBenchCmd}`;
 
   // Apply cluster-endpoint substitution to all rendered command/env strings.
   // Detection runs on the *un*substituted commands so the panel can list
@@ -2159,8 +2157,10 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
         deps.push({ command: result.router.dockerInstall, note: "SMG — pull on the router host", install_modes: ["docker"] });
       }
     }
+    const hubInstall = hubPipInstall(recipe, currentVariant, hwProfile, hwId, taxonomy);
+    if (hubInstall) deps.push({ ...hubInstall, install_modes: ["pip"] });
     return deps;
-  }, [recipe.dependencies, hwProfile?.brand, kvOffloadOptions, activeKvOffload, isKvStoreActive, strategies, result.orchestrator, result.dynamoInstall, result.router?.install, result.router?.dockerInstall, result.workerInstall, result.kvConnector?.install]);
+  }, [kvOffloadOptions, activeKvOffload, isKvStoreActive, strategies, result.orchestrator, result.dynamoInstall, result.router?.install, result.router?.dockerInstall, result.workerInstall, result.kvConnector?.install, currentVariant, taxonomy, recipe, hwProfile, hwId]);
 
   // Status caption for the command block header.
   // Only `verified` is a positive signal worth surfacing; anything else
@@ -2238,7 +2238,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
     [currentVariant, presetImage, hwId]
   );
   const dockerMeta = useMemo(() => {
-    const meta = computeDockerMeta(recipe, imageVariant, hwProfile, hwId);
+    const meta = computeDockerMeta(recipe, imageVariant, hwProfile, hwId, taxonomy);
     if (!meta.image || meta.brandKey !== "nvidia") return meta;
 
     // Explicit CUDA map (e.g. `{cu129: ..., cu130: ...}`) — pick the matching
@@ -2259,7 +2259,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
       return { ...meta, image: cu129Image, cu129Image };
     }
     return { ...meta, cu129Image };
-  }, [recipe, imageVariant, hwProfile, hwId, dockerCudaVariant, altCudaSuffix, installMinVersion]);
+  }, [recipe, imageVariant, hwProfile, hwId, taxonomy, dockerCudaVariant, altCudaSuffix, installMinVersion]);
 
   // `installMode` carries the user's tab choice; `effectiveInstallMode` folds
   // in constraints that would hide a tab entirely (pip: recipe opt-out or TPU
@@ -2859,24 +2859,34 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
                 Rendered for every variant, including ones that inherit
                 `model.model_id`: a line that appears for some pills and vanishes
                 for others is harder to learn than one that's always there. */}
-            {(currentVariant?.description || variantModelId) && (
+            {(currentVariant?.description || variantLink) && (
               <div className="mt-2 space-y-1">
                 {currentVariant?.description && (
                   <p className="text-[11px] text-muted-foreground leading-snug">
                     {currentVariant.description}
                   </p>
                 )}
-                {variantModelId && (
+                {variantLink && (
                   <a
-                    href={`https://huggingface.co/${variantModelId}`}
+                    href={variantLink.href}
                     target="_blank"
                     rel="noopener noreferrer"
                     className="inline-flex items-center gap-1.5 text-[11px] font-mono text-muted-foreground hover:text-vllm-blue transition-colors"
                   >
-                    <HuggingFaceIcon className="w-3 h-3" />
-                    {variantModelId}
+                    {variantLink.hub === "huggingface"
+                      ? <HuggingFaceIcon className="w-3 h-3" />
+                      : variantLink.hub === "modelscope"
+                        ? <ModelScopeIcon className="w-3 h-3" />
+                        : <Globe className="w-3 h-3" />}
+                    {variantLink.hub !== "huggingface" && `${variantLink.provider}: `}
+                    {variantLink.modelId}
                     <ExternalLink size={9} />
                   </a>
+                )}
+                {hub?.note && (
+                  <p className="text-[11px] text-muted-foreground leading-snug">
+                    {hub.note}
+                  </p>
                 )}
               </div>
             )}
@@ -3041,7 +3051,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
                   onClick={() => dynamoOk && selectPdRouter("dynamo")}
                   title={pcpRouterReason || (dynamoOk
                     ? strategies.pd_cluster.dynamo.description
-                    : `Dynamo isn't available on ${hwProfile.display_name || hwId} — it needs ${(strategies.pd_cluster.dynamo.brands || []).join(" / ")} hardware.`)}
+                    : hub?.unsupported_routers?.dynamo || `Dynamo isn't available on ${hwProfile.display_name || hwId} — it needs ${(strategies.pd_cluster.dynamo.brands || []).join(" / ")} hardware.`)}
                 >
                   <span className="font-semibold">{strategies.pd_cluster.dynamo.display_name || "Dynamo"}</span>
                 </Pill>}
