@@ -10,7 +10,7 @@ import { checkpointLink } from "@/lib/checkpoint-link";
 import { HuggingFaceIcon, ModelScopeIcon } from "@/components/icons/PlatformLogos";
 import { hubPipInstall, maxVersion, resolveInstall, nvidiaNightlyPipInstall, isFeatureAllowedForVariant, restoreVariantDefaults, FEATURE_MUTEX, hardwareInstall, hwPipOverride, multiNodeFloor, resolveCommand, recommendStrategy, isPrecisionCompatible, isHardwareSupported, isVariantHardwareSupported, fitsSingleNode, isHardwareScalable, isKvStoreBrandSupported, variantRunsOnHardware, variantVramMinimumGb, pickFittingVariant, pickLinkedVariant, pickDefaultHardware, resolveSingleNodeTp, lastIntFlag, computeDockerMeta, cu129DockerImage, LAST_CU129_RELEASE, buildDockerRun, resolveOmniCommand, pdPoolModes, pdPcpDeployment, pdRoleNodes, pdRoleParallelism, defaultModeFor, isModeSupported, isModeAllowedForVariant, resolveModeKey, isFeatureAllowedForStrategy, isFeatureSupportedOnHardware, isKvOffloadAllowedForStrategy, isKvOffloadSupportedForRecipe, isKvOffloadBrandSupported, isKvOffloadInstallable, isPipInstallAvailable, kvOffloadInstallSteps, resolveKvOffloadOption, strategyAllowsKvOffload, MAX_NODES, nodesForStrategy, isStrategyReachable, isStrategySupportedOnHardware, effectiveCompatibleStrategies, needsMultiNode, multiNodeUnavailable, resolveFrontend, isFrontendSupported, isDynamoSupportedOnHardware, smgUnsupportedReason, pdConnectorUnavailableReason, ascendPdUnavailableReason } from "@/lib/command-synthesis";
 import { resolveOmniTasks, resolveOmniTaskForHardware } from "@/lib/omni-tasks";
-import { presetPoints, presetSelect, resolvePresetKey, withPreset } from "@/lib/recipe-presets";
+import { defaultPresetForHardware, presetPinsLane, presetPoints, presetSelect, resolvePresetKey, withPreset } from "@/lib/recipe-presets";
 import { selectPdDecode } from "@/lib/pd-decode-selection";
 import ShellCode from "@/components/recipes/ShellCode";
 import { publishSelection, onPresetRequest } from "@/lib/selection-store";
@@ -469,6 +469,42 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
         const topo = sp.get("kv_offload");
         if (strategies[topo]?.deploy_type === "kv_store_lb") {
           setParam("kv_instances", savedInstances === (strategies[topo].default_instances || 2) ? "" : String(savedInstances));
+        }
+      }
+    }
+    // A preset is the author saying "on this hardware this checkpoint *is* the
+    // lane", including the variant it pins — and without adopting it the preset
+    // can never apply: `presetApplies` gates a preset on the variant already
+    // agreeing, so one pinning `variants: [ascend_w4a8]` is unreachable from
+    // the plain `default` variant and the page drops to Baseline, losing the
+    // lane's PD wiring. Adopted only when the reader named no `?variant=`, and
+    // only for the preset this page opens on: an explicit `?preset=`, else —
+    // when they also named no `?strategy=` — the hardware's default preset.
+    // Must run before the variant-fitting fixups below, which check the
+    // variant that will actually be used. Gated the same way as the hardware
+    // pill below: a reader who pinned a variant — in the URL or by clicking one
+    // (`variantChosen`) — keeps it.
+    if (!variantChosen.current && !searchParams.get("variant") && variant === "default") {
+      const namedPreset = searchParams.get("preset");
+      const opening = namedPreset && recipe.presets?.[namedPreset]
+        ? { key: namedPreset, ...recipe.presets[namedPreset] }
+        : (!searchParams.get("strategy") ? defaultPresetForHardware(recipe, resolvedHwId) : null);
+      // A `?preset=` naming another hardware isn't this page's lane — don't let
+      // it drag its pinned variant across before the preset is dropped.
+      const ownsHw = !opening?.hardware || opening.hardware === resolvedHwId;
+      if (ownsHw && opening?.variants?.length && resolvedHw) {
+        const v = opening.variants.find((k) => recipe.variants?.[k]
+          && isPrecisionCompatible(resolvedHw, recipe.variants[k])
+          && isVariantHardwareSupported(recipe.variants[k], resolvedHwId, resolvedHw));
+        if (v && v !== variant) {
+          setVariant(v);
+          setParam("variant", v);
+          // Features default off the variant, so re-derive them for it.
+          if (!searchParams.has("features")) {
+            const nextFeatures = defaultFeaturesFor(resolvedHwId, v);
+            setFeatures(nextFeatures);
+            setParam("features", featuresToUrl(nextFeatures, resolvedHwId, v));
+          }
         }
       }
     }
@@ -1504,19 +1540,34 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
       setKvInstances(null);
       setKvInstanceIdx(0);
     }
-    // On a hardware pill click, prefer its explicit variant over a generic
-    // default when the URL has not pinned a checkpoint. Also retain the
-    // existing fallback for genuinely incompatible hardware/VRAM.
+    // On a hardware pill click (a fresh landing — the strategy override was just
+    // cleared) the variant is chosen in three tiers, most specific first:
+    //
+    //   1. the new hardware's default preset, when it pins a variant that runs
+    //      here — that is the checkpoint *and* strategy its author qualified,
+    //      and without adopting the variant `presetApplies` can never match it,
+    //      so the page would fall back to Baseline;
+    //   2. `pickLinkedVariant`'s hardware-pinned recommendation
+    //      (`meta.default_variant` / exact `supported_hardware`);
+    //   3. the largest variant that fits the new hardware.
+    //
+    // All three only apply when the reader hasn't pinned a variant themselves
+    // — they named one in the URL, or clicked one (`variantChosen`).
     let activeVariant = currentVariant;
     // Folded into the single syncUrl below to avoid losing other query params.
     let variantUpdate;
-    const linkedVariant = !variantChosen.current && !searchParams.get("variant") && variant === "default"
+    const unpinned = !variantChosen.current && !searchParams.get("variant") && variant === "default";
+    const landingPreset = unpinned ? defaultPresetForHardware(recipe, id) : null;
+    const presetVariant = landingPreset?.variants?.find((k) => recipe.variants?.[k]
+      && variantRunsOnHardware(newProfile, recipe.variants[k], id));
+    const linkedVariant = unpinned
       ? pickLinkedVariant(recipe, null, id, taxonomy.hardware_profiles)
       : null;
-    const needsFallback = !variantRunsOnHardware(newProfile, currentVariant, id);
-    if (needsFallback || (linkedVariant && linkedVariant !== variant)) {
-      const fitting = linkedVariant && linkedVariant !== variant
-        ? linkedVariant : pickFittingVariant(recipe, newProfile, id);
+    const preferred = presetVariant && presetVariant !== variant ? presetVariant
+      : linkedVariant && linkedVariant !== variant ? linkedVariant
+      : null;
+    if (preferred || !variantRunsOnHardware(newProfile, currentVariant, id)) {
+      const fitting = preferred || pickFittingVariant(recipe, newProfile, id);
       if (fitting && fitting !== variant) {
         setVariant(fitting);
         variantUpdate = fitting;
@@ -1547,16 +1598,43 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
       || multiNodeUnavailable(recipe, strategies, newProfile, activeVariant, id));
     if (shouldBumpNodes) setNodeCount(bumpedNodes);
     if (shouldUnbumpNodes) setNodeCount(1);
+    // Follow the landing preset onto the strategy it pins, when this hardware
+    // and node count can run it (the call the reader implicitly asked for by
+    // clicking the card). Node pills only act on an explicit click, so the
+    // count has to arrive with the strategy.
+    //
+    // Only when the preset still pins the variant this page will actually
+    // render. A variant the preset doesn't pin — because it's unsupported here,
+    // and we fell to `pickFittingVariant` above — must not inherit half the
+    // lane (its strategy) while keeping a different variant, which is a
+    // combination the author never qualified.
+    const presetStrategy = landingPreset?.strategy
+      && presetPinsLane(landingPreset, id, variantUpdate || variant)
+      && effectiveCompatibleStrategies(recipe).includes(landingPreset.strategy)
+      && isStrategySupportedOnHardware(recipe, landingPreset.strategy, newProfile, id)
+      ? landingPreset.strategy
+      : "";
+    let settledNodes = shouldUnbumpNodes ? 1 : shouldBumpNodes ? bumpedNodes : nodeCount;
+    if (presetStrategy) {
+      // `nodesNeededFor` reads the *old* hwId's state, so the GPUs per node come
+      // from the profile being switched to.
+      const needed = nodesForStrategy(recipe, presetStrategy, newProfile.gpu_count || 8, id);
+      if (needed > settledNodes) settledNodes = needed;
+      setStrategyOverride(presetStrategy);
+      setNodeCount(settledNodes);
+    }
     const nextPreset = id === hwId ? resolvePresetKey(recipe, id, activeStrategy, null, variantUpdate || variant) : null;
     const presetFeatures = presetSelect(recipe, nextPreset)?.features;
     next = restoreVariantDefaults(next, currentVariant, defaultFeaturesFor(id, variantUpdate || variant), presetFeatures);
     setFeatures(next);
     syncUrl({
       hardware: id,
-      strategy: "",
+      strategy: presetStrategy || "",
       preset: "",
       point: "",
-      nodes: shouldBumpNodes ? String(bumpedNodes) : shouldUnbumpNodes ? "" : undefined,
+      nodes: presetStrategy
+        ? (settledNodes > 1 ? String(settledNodes) : "")
+        : shouldBumpNodes ? String(bumpedNodes) : shouldUnbumpNodes ? "" : undefined,
       features: featuresToUrl(next, id, variantUpdate || variant, presetFeatures),
       ...(nextModes !== featureModes ? { fmode: featureModesToUrl(nextModes, variant) } : {}),
       ...(variantUpdate ? { variant: variantUpdate } : {}),
@@ -1566,8 +1644,8 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
     // Mirror the new state to per-recipe storage so a hardware switch
     // doesn't leave stale strategy/nodes/features cached for this recipe.
     saveRecipeState(recipe.hf_id, {
-      strategy: undefined,
-      nodes: shouldBumpNodes ? bumpedNodes : shouldUnbumpNodes ? 1 : nodeCount,
+      strategy: presetStrategy || undefined,
+      nodes: settledNodes,
       features: next,
       ...(nextModes !== featureModes ? { featureModes: nextModes } : {}),
       ...(kvOffloadOk ? {} : { kvOffload: undefined, kvInstances: undefined }),
