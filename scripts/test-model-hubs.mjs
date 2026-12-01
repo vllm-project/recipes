@@ -22,6 +22,11 @@ test("ModelScope settings follow the variant across workers and Docker forms", (
   }
   const hf = resolveCommand(recipe, "default", "single_node_tp", "h200", [], strategies, taxonomy);
   assert.equal(hf.env.VLLM_USE_MODELSCOPE, undefined);
+  const legacy = structuredClone(recipe);
+  legacy.model.base_env = { VLLM_USE_MODELSCOPE: "True" };
+  assert.equal(resolveCommand(legacy, "default", "single_node_tp", "h200", [], strategies, taxonomy).env.VLLM_USE_MODELSCOPE, "True");
+  legacy.variants.default.hub = "huggingface";
+  assert.equal(resolveCommand(legacy, "default", "single_node_tp", "h200", [], strategies, taxonomy).env.VLLM_USE_MODELSCOPE, "False");
   const meta = computeDockerMeta(recipe, recipe.variants.ms, taxonomy.hardware_profiles.h200, "h200", taxonomy);
   const env = { VLLM_USE_MODELSCOPE: "True" };
   assert.match(buildDockerRun({ command: "vllm serve org/ms", env, ...meta }), /\.cache\/modelscope/);

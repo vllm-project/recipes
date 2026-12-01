@@ -14,6 +14,7 @@ model_hubs:
     env: { VLLM_USE_MODELSCOPE: "False" }
   modelscope:
     label: ModelScope
+    process_wide: true
     note: ModelScope is process-wide and also applies to external draft models and tokenizers.
     unsupported_routers:
       dynamo: Dynamo tokenizer loading from ModelScope has not been verified.
@@ -267,6 +268,18 @@ hardware_profiles:
 
   # Exact two-card consumer profiles. Kept restricted so they only appear for
   # recipes with an end-to-end validated multi-GPU deployment.
+  rtx_3090_2x:
+    brand: NVIDIA
+    generation: ampere
+    compute_arch: sm86
+    display_name: "RTX 3090"
+    description: "NVIDIA RTX 3090 · 2× RTX 3090 GPU · 24 GB VRAM/GPU · PCIe, no NVLink"
+    gpu_count: 2
+    vram_gb: 48
+    multi_node: false
+    scalable: false
+    restricted: true
+
   rtx_4090_2x:
     brand: NVIDIA
     generation: ada
@@ -470,6 +483,17 @@ hardware_profiles:
   # `restricted: true` keeps it out of the picker unless a recipe explicitly
   # lists it in `meta.hardware` — Ascend support ships in vllm-ascend and is
   # only declared on validated recipes.
+  ascend_310p3:
+    brand: Huawei
+    generation: npu
+    display_name: "Ascend 310P3"
+    description: "Atlas 300I DUO · one logical Ascend 310P3 NPU · 48 GB DDR · vLLM-Ascend backend"
+    gpu_count: 1
+    vram_gb: 48
+    multi_node: false
+    scalable: false
+    restricted: true
+
   ascend_950pr:
     brand: Huawei
     generation: npu
@@ -509,6 +533,39 @@ hardware_profiles:
     gpu_count: 8
     vram_gb: 512
     multi_node: false
+    restricted: true
+
+  ascend_910b4_1_4x:
+    brand: Huawei
+    generation: npu
+    display_name: "Ascend 910B4-1 4x"
+    description: "Huawei Ascend 910B4-1 · 4× NPU allocation · 64 GB HBM each · vLLM Ascend backend"
+    gpu_count: 4
+    vram_gb: 256
+    multi_node: false
+    scalable: false
+    restricted: true
+
+  ascend_910b3:
+    brand: Huawei
+    generation: npu
+    display_name: "Ascend 910B3 (A2)"
+    description: "Huawei Ascend 910B3 · 1× NPU · 64 GB HBM · Atlas 800I A2 · vLLM Ascend backend"
+    gpu_count: 1
+    vram_gb: 64
+    multi_node: false
+    scalable: false
+    restricted: true
+
+  ascend_910b4:
+    brand: Huawei
+    generation: npu
+    display_name: "Ascend 910B4 (A2)"
+    description: "Huawei Ascend 910B4 · 1× NPU · 32 GB HBM · Atlas 800I A2 · vLLM Ascend backend"
+    gpu_count: 1
+    vram_gb: 32
+    multi_node: false
+    scalable: false
     restricted: true
 
   # 8-card Atlas A5 nodes. Distinct from `ascend_950pr` (1×128 GB, MiniMax-H3).

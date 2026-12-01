@@ -8,6 +8,8 @@
 // Cross-field rules (mode references, hardware semantics, frontends) stay in
 // the build script's validators. SCHEMA.md documents every field.
 
+import { CLIENT_ENDPOINT_PATTERN, CLIENT_RESERVED_BENCHMARK_ARG_PATTERN } from "./recipe-clients.js";
+
 const strings = { type: "array", items: { type: "string" } };
 const envValue = { type: ["string", "number", "boolean"] };
 const envMap = {
@@ -93,6 +95,12 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
   const installTab = { anyOf: [{ type: "boolean" }, { type: "null" }, obj({ command: { type: "string" }, note: { type: "string" } })] };
   const install = obj({ pip: installTab, docker: installTab });
 
+  // Docker IPC opt-in is read from an exact NPU profile of the selected variant.
+  const npuIpcOverrides = {
+    properties: Object.fromEntries(profileIds.filter((id) => profiles[id].generation === "npu").map((id) => [id, true])),
+    additionalProperties: { properties: { docker_ipc: false } },
+  };
+
   const variant = obj({
     precision: { type: "string", description: "bf16 | fp16 | fp8 | int8 | awq | gptq | int4 | nvfp4 | fp4 | mxfp4 | mxfp8 | …" },
     vram_minimum_gb: { type: "number", minimum: 0 },
@@ -116,23 +124,32 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
     // Generation keys carry extra_args/extra_env; exact GPU ids may also pin an
     // image, a GPU-resident VRAM budget, or state the install paths: hide pip or
     // Docker, or give this GPU its own pip command.
-    hardware_overrides: keyed(hwKey, extraArgsEnv({
-      vram_minimum_gb: { type: "number", minimum: 0 },
-      docker_image: { type: "string" },
-      docker_serve_command: { type: "string" },
-      install: obj({
-        pip: { anyOf: [{ type: "boolean" }, obj({ command: { type: "string" }, note: { type: "string" } }, { required: ["command"] })] },
-        docker: { type: "boolean" },
-      }),
-    })),
+    hardware_overrides: {
+      ...keyed(hwKey, extraArgsEnv({
+        vram_minimum_gb: { type: "number", minimum: 0 },
+        docker_image: { type: "string" },
+        docker_ipc: { const: "host" },
+        docker_shm_size: { type: "string", pattern: "^[0-9]+(?:\\.[0-9]+)?[bkmgBKMG]?$" },
+        docker_serve_command: { type: "string" },
+        install: obj({
+          pip: { anyOf: [{ type: "boolean" }, obj({ command: { type: "string" }, note: { type: "string" } }, { required: ["command"] })] },
+          docker: { type: "boolean" },
+        }),
+      })),
+      allOf: [npuIpcOverrides],
+    },
   }, { required: ["precision", "vram_minimum_gb"] });
 
   const pdMode = { enum: ["tp", "tep", "dep"] };
+  const pdDpLb = { enum: ["internal", "external"] };
   const pdRole = obj({
     nodes: intOrHwMap,
     parallelism: { anyOf: [pdMode, keyed(hwKey, pdMode)] },
+    // Ascend DEP only: one HTTP entry on one node, or one entry per local rank.
+    data_parallel_lb: { anyOf: [pdDpLb, keyed(hwKey, pdDpLb)] },
     tp: intOrHwMap,
     pp: intOrHwMap,
+    pcp: intOrHwMap,
     vllm_args: strings,
     env: envMap,
     parallel_flag: { type: "string" },
@@ -181,6 +198,9 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
     type: "object",
     required: ["meta", "model", "variants", "compatible_strategies", "guide"],
     additionalProperties: false,
+    // Omni already owns its task-specific request/benchmark declarations.
+    if: { properties: { meta: { properties: { tasks: { contains: { const: "omni" } } } } } },
+    then: { not: { required: ["client"] } },
     properties: {
       meta: obj({
         title: { type: "string" },
@@ -222,6 +242,21 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
         patternProperties: { [`^(${frontends.join("|")})_frontend$`]: { const: "unsupported" } },
       },
 
+      client: obj({
+        endpoint: { type: "string", pattern: CLIENT_ENDPOINT_PATTERN },
+        request_body: {
+          type: "object",
+          minProperties: 1,
+          propertyNames: { not: { const: "model" } },
+          additionalProperties: true,
+        },
+        benchmark: obj({
+          backend: { type: "string", minLength: 1 },
+          dataset_name: { type: "string", minLength: 1 },
+          args: { type: "array", items: { type: "string", not: { pattern: CLIENT_RESERVED_BENCHMARK_ARG_PATTERN } } },
+        }, { required: ["backend", "dataset_name"] }),
+      }, { required: ["endpoint", "request_body", "benchmark"] }),
+
       dependencies: {
         type: "array",
         items: obj({
@@ -256,14 +291,20 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
       hardware_overrides: keyed(hwKey, extraArgsEnv({ install_note: { type: "string" } })),
       // looked up by exact profile id
       hardware_notes: keyed(gpuId, obj({ title: { type: "string" }, body: { type: "string" }, link: obj({ href: { type: "string" }, label: { type: "string" } }) }, { required: ["body"] })),
-      strategy_overrides: keyed(strategyId, strategyOverride),
+      strategy_overrides: {
+        ...keyed(strategyId, strategyOverride),
+        properties: Object.fromEntries(["single_node_tp", "multi_node_tp"].map((id) => [
+          id, obj({ ...strategyOverride.properties, pcp: intOrHwMap }),
+        ])),
+      },
       // Tuned presets (recipe-presets.js): a named delta for one exact GPU,
       // optionally one strategy. Keys are lowercase ids; `baseline` is reserved.
       presets: (() => {
         const jsonArgs = keyed({ pattern: "^--" }, { type: "object" }, "edits to JSON-valued flags: keys to set, null deletes");
         const delta = { args: strings, env: envMap, remove_args: { type: "array", items: { type: "string", pattern: "^--" } }, json_args: jsonArgs };
         const role = obj({ ...delta, nodes: { type: "integer", minimum: 1 }, parallelism: pdMode,
-          tp: { type: "integer", minimum: 1 }, pp: { type: "integer", minimum: 1 } });
+          data_parallel_lb: pdDpLb,
+          tp: { type: "integer", minimum: 1 }, pp: { type: "integer", minimum: 1 }, pcp: { type: "integer", minimum: 1 } });
         const roles = obj({ prefill: role, decode: role });
         const select = obj({
           nodes: { type: "integer", minimum: 1 },
@@ -278,13 +319,16 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
           { type: "string" },
           obj({ vllm: { type: "string" }, dynamo: { type: "string" }, pip: strings, model_revision: { type: "string" } }),
         ] };
+        const routerPort = { type: "integer", minimum: 1, maximum: 65535 };
         const point = obj({
+          router_port: routerPort,
           label: { type: "string" },
           concurrency: { type: "integer", minimum: 1 },
           description: { type: "string" },
           default: { type: "boolean" },
           ...delta,
           tp: { type: "integer", minimum: 1 },
+          pcp: { type: "integer", minimum: 1 },
           roles,
           select,
           image,
@@ -293,12 +337,14 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
           label: { type: "string" },
           hardware: gpuId,
           strategy: strategyId,
+          router_port: routerPort,
           variants: { type: "array", minItems: 1, items: { type: "string" } },
           workload: { type: "string" },
           description: { type: "string" },
           default: { type: "boolean" },
           ...delta,
           tp: { type: "integer", minimum: 1 },
+          pcp: { type: "integer", minimum: 1 },
           roles,
           select,
           image,

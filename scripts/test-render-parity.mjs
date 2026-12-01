@@ -19,7 +19,7 @@ import { renderCommand, resolveSelection, synthesizeInstall } from "../src/lib/r
 import { selectionMarkdown } from "../src/lib/recipe-markdown.js";
 import { validateContextEntries } from "../src/lib/recipe-context.js";
 import { presetSelect, resolvePresetKey } from "../src/lib/recipe-presets.js";
-import { computeDockerMeta, effectiveCompatibleStrategies, isHardwareScalable, isStrategySupportedOnHardware, multiNodeFloor, needsMultiNode, isFrontendSupported, resolveFrontend, resolveOmniCommand, restoreVariantDefaults, versionBelow } from "../src/lib/command-synthesis.js";
+import { computeDockerMeta, effectiveCompatibleStrategies, isHardwareScalable, isStrategySupportedOnHardware, multiNodeFloor, needsMultiNode, pickLinkedVariant, isFrontendSupported, resolveFrontend, resolveOmniCommand, restoreVariantDefaults, variantRunsOnHardware, versionBelow } from "../src/lib/command-synthesis.js";
 import { ascendPdPools, ascendPdRecipe } from "./fixtures/ascend-pd.mjs";
 
 const PUBLIC = process.env.RECIPES_PUBLIC_DIR ? path.resolve(process.env.RECIPES_PUBLIC_DIR) : path.join(process.cwd(), "public");
@@ -170,6 +170,20 @@ test("installation exports use the higher model or variant minimum", () => {
   }
 });
 
+test("default nightly pip instructions follow the vLLM wheel index", () => {
+  for (const [model, variant] of [
+    [{ nightly_required: true }, {}],
+    [{}, { nightly_required: true }],
+  ]) {
+    const { pip } = synthesizeInstall({ model }, variant);
+    assert.match(pip.command, /uv pip install -U vllm --torch-backend=auto/);
+    assert.match(pip.command, /--extra-index-url https:\/\/wheels\.vllm\.ai\/nightly$/);
+    // `--pre` would apply to every dependency, not just vllm.
+    assert.doesNotMatch(pip.command, /--pre\b|download\.pytorch\.org|unsafe-best-match/);
+    assert.match(pip.note, /CUDA 13\.2/);
+  }
+});
+
 test("Markdown respects pip availability and hardware-specific installers", () => {
   const recipe = {
     hf_id: "example/model", meta: { hardware: { ironwood: "supported", arc_pro_b60: "supported" } },
@@ -258,6 +272,77 @@ test("docker-disabled recipes omit containers across deployment layouts", () => 
   assert.match(router.command, /smg launch/);
   assert.ok(!Object.hasOwn(router, "dockerCommand"));
   assert.ok(!Object.hasOwn(router, "dockerInstall"));
+});
+
+test("an exact-GPU shm override reaches JSON and Markdown Docker exports", () => {
+  const hardware = "ascend_910b";
+  const recipe = {
+    hf_id: "example/model",
+    meta: { hardware: { [hardware]: "supported" } },
+    model: { model_id: "example/model" },
+    variants: { default: {
+      precision: "bf16", vram_minimum_gb: 1,
+      hardware_overrides: { [hardware]: { docker_image: "example/ascend:test", docker_shm_size: "320g" } },
+    } },
+    compatible_strategies: ["single_node_tp", "pd_cluster"],
+  };
+  const resolve = (params = {}) => resolveSelection(recipe, new URLSearchParams({ hardware, ...params }), strategies, taxonomy);
+  const shmSize = (argv) => argv[argv.lastIndexOf("--shm-size") + 1];
+  const resolved = resolve();
+  const rendering = resolved.rendering;
+  assert.match(rendering.docker_command, /--shm-size=320g/);
+  assert.doesNotMatch(rendering.docker_command, /--shm-size=16g/);
+  assert.equal(shmSize(rendering.docker_argv), "320g");
+  assert.equal(rendering.docker_argv.includes("16g"), false);
+  const markdown = selectionMarkdown(recipe, resolved, {
+    strategies, taxonomy,
+    urls: { page: "https://example.org/example/model", json: "https://example.org/example/model.json" },
+  });
+  assert.ok(markdown.includes(rendering.docker_command));
+
+  const pdResolved = resolve({ strategy: "pd_cluster", prefill_nodes: "1", decode_nodes: "1" });
+  for (const role of ["prefill", "decode"]) {
+    const pool = pdResolved.rendering[role];
+    assert.match(pool.docker_command, /--shm-size=320g/);
+    assert.doesNotMatch(pool.docker_command, /--shm-size=16g/);
+    assert.equal(shmSize(pool.docker_argv), "320g");
+  }
+  const pdMarkdown = selectionMarkdown(recipe, pdResolved, {
+    strategies, taxonomy,
+    urls: { page: "https://example.org/example/model", json: "https://example.org/example/model.json" },
+  });
+  assert.ok(pdMarkdown.includes(pdResolved.rendering.prefill.docker_command));
+  assert.ok(pdMarkdown.includes(pdResolved.rendering.decode.docker_command));
+
+  delete recipe.variants.default.hardware_overrides[hardware].docker_shm_size;
+  const fallback = resolve().rendering;
+  assert.match(fallback.docker_command, /--shm-size=16g/);
+  assert.equal(shmSize(fallback.docker_argv), "16g");
+});
+
+test("host IPC reaches every Ascend PD worker in JSON and Markdown", () => {
+  const recipe = ascendPdRecipe();
+  const query = new URLSearchParams({ hardware: "ascend_950dt", strategy: "pd_cluster", preset: "ascend_pd" });
+  const baseline = resolveSelection(recipe, query, strategies, taxonomy).rendering;
+  recipe.variants.default.hardware_overrides = { ascend_950dt: { docker_ipc: "host", docker_shm_size: "512g" } };
+  const resolved = resolveSelection(recipe, query, strategies, taxonomy);
+  const { rendering } = resolved;
+  const markdown = selectionMarkdown(recipe, resolved, {
+    strategies, taxonomy,
+    urls: { page: "https://example.org/test/Ascend-PD", json: "https://example.org/test/Ascend-PD.json" },
+  });
+  assert.equal(rendering.pd_router, "ascend");
+  assert.deepEqual(rendering.router, baseline.router);
+  for (const pool of [rendering.prefill, rendering.decode]) {
+    for (const node of [pool, ...pool.node_commands]) {
+      const ipcIndex = node.docker_argv.indexOf("--ipc=host");
+      assert.ok(ipcIndex > 0 && ipcIndex < node.docker_argv.indexOf(rendering.docker_image));
+      assert.ok(!node.docker_argv.includes("--shm-size"));
+      assert.match(node.docker_command, /--ipc=host\b/);
+      assert.doesNotMatch(node.docker_command, /--shm-size/);
+      assert.ok(markdown.includes(node.docker_command));
+    }
+  }
 });
 
 // Build-only annotations the static files add around a rendering.
@@ -361,18 +446,21 @@ test("the builder's multi-node start matches resolveSelection, so a shared link 
       if (Object.values(recipe.presets || {}).some((p) => p.hardware === hwId)) continue;
       if (hw.restricted && !recipe.meta?.hardware?.[hwId]) continue;
       if (recipe.meta?.hardware?.[hwId] === "unsupported" || !isHardwareScalable(hw)) continue;
-      for (const [variantKey, variant] of Object.entries(recipe.variants || {})) {
-        if (variantKey !== "default" || !needsMultiNode(recipe, strategies, hw, variant, hwId)) continue;
-        for (const requested of [null, ...offered.filter((s) => strategies[s]?.deploy_type === "multi_node")]) {
-          if (requested && !isStrategySupportedOnHardware(recipe, requested, hw, hwId)) continue;
-          const q = new URLSearchParams({ hardware: hwId, ...(requested ? { strategy: requested } : {}) });
-          const { selection } = resolveSelection(recipe, q, strategies, taxonomy);
-          if (selection.hardware !== hwId) continue;
-          checked++;
-          const start = multiNodeFloor(recipe, strategies, hw, hwId, requested);
-          if (selection.strategy !== "pd_cluster" && selection.nodes !== start) {
-            mismatches.push(`/${recipe.hf_id}?${q}: builder ${start}, resolveSelection ${selection.nodes}`);
-          }
+      // The builder initializes its variant from the hardware-only link before
+      // deciding whether it needs multiple nodes. Do not size the default
+      // checkpoint when the link selects a different, hardware-specific one.
+      const variantKey = pickLinkedVariant(recipe, null, hwId, taxonomy.hardware_profiles);
+      const variant = recipe.variants?.[variantKey];
+      if (!variant || !needsMultiNode(recipe, strategies, hw, variant, hwId)) continue;
+      for (const requested of [null, ...offered.filter((s) => strategies[s]?.deploy_type === "multi_node")]) {
+        if (requested && !isStrategySupportedOnHardware(recipe, requested, hw, hwId)) continue;
+        const q = new URLSearchParams({ hardware: hwId, ...(requested ? { strategy: requested } : {}) });
+        const { selection } = resolveSelection(recipe, q, strategies, taxonomy);
+        if (selection.hardware !== hwId) continue;
+        checked++;
+        const start = multiNodeFloor(recipe, strategies, hw, hwId, requested);
+        if (selection.variant !== variantKey || (selection.strategy !== "pd_cluster" && selection.nodes !== start)) {
+          mismatches.push(`/${recipe.hf_id}?${q}: builder ${variantKey}/${start}, resolveSelection ${selection.variant}/${selection.nodes}`);
         }
       }
     }
@@ -541,3 +629,35 @@ test("KV offload follows profile opt-in without depending on the backend name", 
   allowed.kv_offload.simple.brands = ["Example"];
   assert.equal(render(allowed).argv.includes("--kv-transfer-config"), true);
 });
+
+test("a published preset serves exactly the variant that runs on its hardware", () => {
+  const wrong = [];
+  let checked = 0;
+  for (const recipe of getAllRecipes()) {
+    for (const [key] of Object.entries(recipe.presets || {})) {
+      const rel = `${recipe.hf_id}/presets/${key}.json`;
+      // A preset is skipped for several reasons upstream (no variant runs on
+      // its hardware, every point was unreachable), so absence is not an error
+      // — but only what IS published is held to the rule below.
+      if (!fs.existsSync(path.join(PUBLIC, rel))) continue;
+      const published = readJson(rel);
+      const profile = taxonomy.hardware_profiles?.[published.hardware];
+      const variant = recipe.variants?.[published.variant];
+      if (!profile) continue;
+      checked++;
+      // Independent of how the build picked the variant: whatever it published
+      // must run on the hardware the file names. Serving a checkpoint the
+      // recipe's own `supported_hardware` / precision rule excludes points
+      // readers at a command that cannot start. The shared predicate is the one
+      // the builder and the build's variant fallback use, so this stays correct
+      // when the rule gains a term — it already carries `arch:` selectors in
+      // `supported_hardware`, `requires_variant_opt_in` and single-node fit,
+      // none of which a hand-written `includes()` sees.
+      const runs = variant && variantRunsOnHardware(profile, variant, published.hardware);
+      if (!runs) wrong.push(`/${rel} serves ${published.variant} on ${published.hardware}, where the recipe does not run it`);
+    }
+  }
+  assert.ok(checked > 0, "no published presets checked");
+  assert.deepEqual(wrong, [], wrong.join("\n  "));
+});
+

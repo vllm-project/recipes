@@ -7,6 +7,8 @@ import { checkpointLink } from "./checkpoint-link.js";
 import { BASELINE, effectivePreset, presetPoints, presetSelect, resolvePresetKey, withPreset } from "./recipe-presets.js";
 import { ADVANCED_OPTIONS } from "./advanced-options.js";
 import { SELECTION_PARAMS } from "./selection-params.js";
+import { selectPdDecode } from "./pd-decode-selection.js";
+import { renderRecipeClients } from "./recipe-clients.js";
 
 export { SELECTION_PARAMS };
 import { resolveOmniTasks, resolveOmniTaskForHardware } from "./omni-tasks.js";
@@ -20,10 +22,12 @@ import {
   needsMultiNode,
   multiNodeUnavailable,
   pdPoolModes,
+  pdPcpDeployment,
   resolveModeKey,
   resolveFrontend,
   hubPipInstall,
   resolveInstall,
+  nvidiaNightlyPipInstall,
   maxVersion,
   isFeatureAllowedForVariant,
   resolveOmniCommand,
@@ -39,6 +43,8 @@ import {
   isKvStoreBrandSupported,
   strategyAllowsKvOffload,
   pickFittingVariant,
+  pickLinkedVariant,
+  variantRunsOnHardware,
   pdFitsSingleNode,
   pdRoleNodes,
   pdRoleValue,
@@ -82,7 +88,7 @@ export function resolveDockerImage(recipe, baseCuda) {
 
 // Synthesize the canonical NVIDIA install commands (pip + docker) for a recipe
 // so JSON consumers see the same one-liners the site shows. Mirrors the logic
-// in InstallBlock; defaults to NVIDIA + cu130 (today's upstream baseline).
+// in InstallBlock for NVIDIA, with cu130 as the base Docker tag.
 // Per-recipe overrides at `model.install` follow the same semantics as the UI:
 //   pip: false              → omit the `pip` key
 //   pip: { command?, note?} → use overrides; missing fields fall back to defaults
@@ -100,14 +106,10 @@ export function synthesizeInstall(recipe, variant = {}, dockerMeta) {
   const out = {};
 
   if (pipCfg !== false) {
-    const defaultPipCmd = nightlyRequired
-      ? `uv venv\nsource .venv/bin/activate\nuv pip install -U vllm --pre \\\n  --extra-index-url https://wheels.vllm.ai/nightly/${baseCuda} \\\n  --extra-index-url https://download.pytorch.org/whl/${baseCuda} \\\n  --index-strategy unsafe-best-match`
-      : `uv venv\nsource .venv/bin/activate\nuv pip install -U vllm --torch-backend auto`;
-    const defaultPipNote = nightlyRequired
-      ? `vLLM ${v} isn't released yet — nightly required. Nightly wheels are CUDA 13 (cu130) only; the host needs an r580+ NVIDIA driver.`
-      : undefined;
+    const nightlyPip = nightlyRequired ? nvidiaNightlyPipInstall(v) : null;
+    const defaultPipCmd = nightlyPip?.command ?? `uv venv\nsource .venv/bin/activate\nuv pip install -U vllm --torch-backend auto`;
     const command = (pipCfg && pipCfg.command) || defaultPipCmd;
-    const note = (pipCfg && pipCfg.note) || defaultPipNote;
+    const note = (pipCfg && pipCfg.note) || nightlyPip?.note;
     out.pip = note ? { command, note } : { command };
   }
 
@@ -146,10 +148,7 @@ export function dockerize(command, argv, env, dockerMeta, port = null, docker = 
   const hostNetwork = !!docker?.host_network;
   const extraFlags = docker?.flags || [];
   return {
-    docker_command: buildDockerRun({
-      command, env, image: dockerMeta.image, gpuFlags: dockerMeta.gpuFlags, port,
-      isNpu: dockerMeta.isNpu, isPpu: dockerMeta.isPpu, cmdPrefix: dockerMeta.cmdPrefix, cacheMount: dockerMeta.cacheMount, hostNetwork, extraFlags,
-    }),
+    docker_command: buildDockerRun({ ...dockerMeta, command, env, port, hostNetwork, extraFlags }),
     docker_argv: buildDockerArgv({ argv, env, meta: dockerMeta, port, hostNetwork, extraFlags }),
   };
 }
@@ -166,19 +165,20 @@ export function pickPdNodes(hwProfile, variant, baseRecipe, strategies, hwId, pr
   // The pd_cluster preset this rendering bakes in may own the pools' topology.
   const presetKey = resolvePresetKey(baseRecipe, hwId, "pd_cluster", presetPick, variantKey);
   const recipe = withPreset(baseRecipe, presetKey, hwId, "pd_cluster", { variantKey, point: pointPick });
-  // Preserve legacy VRAM-based pool sizing. An explicit TP×PP layout opts
-  // into authored node counts, resolved for this hardware only.
+  // Authored node counts are part of the topology for a PCP deployment and
+  // for roles with explicit PP. Other pools retain VRAM-based sizing.
   const roles = ["prefill", "decode"];
+  const usesPcp = pdRoleValue(recipe, "prefill", "pcp", hwProfile, hwId) > 1;
   const declared = Object.fromEntries(roles.map((r) => [r,
-    pdRoleValue(recipe, r, "pp", hwProfile, hwId) != null ? pdRoleNodes(recipe, r, hwProfile, hwId) : undefined,
+    usesPcp || pdRoleValue(recipe, r, "pp", hwProfile, hwId) != null ? pdRoleNodes(recipe, r, hwProfile, hwId) : undefined,
   ]));
   const eff = presetKey !== BASELINE && baseRecipe.presets?.[presetKey] ? effectivePreset(baseRecipe.presets[presetKey], pointPick) : null;
   const presetSizesPools = roles.some((r) => eff?.roles?.[r]?.nodes != null);
   const sizesPools = roles.some((r) => declared[r] != null);
-  if (!sizesPools && !presetSizesPools && pdFitsSingleNode(hwProfile, variant, hwId)) return null;
+  if (!usesPcp && !sizesPools && !presetSizesPools && pdFitsSingleNode(hwProfile, variant, hwId)) return null;
   const nodeVram = typeof hwProfile?.vram_gb === "number" ? hwProfile.vram_gb : 0;
   const modelVram = variantVramMinimumGb(variant, hwId);
-  if (!sizesPools && (nodeVram <= 0 || modelVram <= 0)) return null;
+  if (!usesPcp && !sizesPools && (nodeVram <= 0 || modelVram <= 0)) return null;
   const nodesPerRole = nodeVram > 0 && modelVram > 0 ? Math.ceil(modelVram / nodeVram) : 1;
   if (nodesPerRole > 4 && roles.some((r) => declared[r] == null)) return "skip";
   const floored = (role) => {
@@ -207,7 +207,8 @@ export function renderCommand(recipe, variantKey, strategy, hwId, nodeCount, fea
   // builder choices — frontend, PD router, features, DCP, KV offload — which
   // the rendering applies the way the builder does.
   const baseVariant = recipe.variants?.[variantKey] || recipe.variants?.default || {};
-  const sel = presetSelect(recipe, resolvePresetKey(recipe, hwId, strategy, presetPick, variantKey), pointPick) || {};
+  const presetKey = resolvePresetKey(recipe, hwId, strategy, presetPick, variantKey);
+  const sel = presetSelect(recipe, presetKey, pointPick) || {};
   const linked = opts.linked || new Set();
   const pick = (param, selValue, optValue) => (linked.has(param) ? optValue : (selValue ?? optValue));
   let feats = [...features];
@@ -233,6 +234,15 @@ export function renderCommand(recipe, variantKey, strategy, hwId, nodeCount, fea
     dcp: pick("dcp", sel.dcp, opts.dcp) ?? null,
     pdConnector: pick("pd_connector", sel.pd_connector, opts.pdConnector) ?? null,
   };
+  // Preview the usable configuration after applying the preset's defaults.
+  // Strict builds still validate exactly what the author declared.
+  if (!strict && strategy === "pd_cluster" && applied.kvOffload) {
+    const pdRecipe = withPreset(recipe, presetKey, hwId, strategy, { variantKey, point: pointPick });
+    if (pdPcpDeployment(pdRecipe, taxonomy.hardware_profiles?.[hwId], hwId, sel)) {
+      applied.unavailableKvOffload = applied.kvOffload;
+      applied.kvOffload = null;
+    }
+  }
   if (opts.out) Object.assign(opts.out, applied);
   const synthesize = (pools = pdNodes) => resolveCommand(
     recipe, variantKey, strategy, hwId, feats, strategies, taxonomy, opts.advancedArgs || [], nodeCount, pools,
@@ -248,7 +258,10 @@ export function renderCommand(recipe, variantKey, strategy, hwId, nodeCount, fea
   };
   let result;
   try {
-    result = synthesize();
+    const selected = selectPdDecode(pdNodes, !strict && opts.decodeOptions, synthesize);
+    result = selected.result;
+    pdNodes = selected.pools;
+    if (selected.reason) Object.assign(applied, { pdNodes, decodeModeReason: selected.reason });
   } catch (e) {
     return failed(e);
   }
@@ -283,6 +296,7 @@ export function renderCommand(recipe, variantKey, strategy, hwId, nodeCount, fea
     : baseVariant;
   const dockerMeta = computeDockerMeta(recipe, variant, hwProfile, hwId, taxonomy);
   const env = result.env || {};
+  const clients = renderRecipeClients(recipe, variantKey, result);
 
   const hwPip = hwPipOverride(hardwareInstall(recipe, recipe.variants?.[variantKey], taxonomy.hardware_profiles?.[hwId], hwId));
   const link = checkpointLink(recipe, baseVariant, taxonomy);
@@ -294,6 +308,7 @@ export function renderCommand(recipe, variantKey, strategy, hwId, nodeCount, fea
     hub: baseVariant.hub || "huggingface",
     checkpoint_url: link?.href,
     ...(hubInstall ? { hub_install: hubInstall } : {}),
+    ...(result.pcp > 1 && { tp: result.tp, pcp: result.pcp }),
     node_count: nodeCount,
     deploy_type: result.deployType,
     // The tuned preset baked into this rendering (its default for this
@@ -305,6 +320,7 @@ export function renderCommand(recipe, variantKey, strategy, hwId, nodeCount, fea
     // A hardware-specific installer takes precedence over the variant's.
     ...(hwPip ? { install: { pip: hwPip } }
       : variant.install ? { install: synthesizeInstall(recipe, variant, dockerMeta) } : {}),
+    ...(clients ? { clients } : {}),
   };
   if (result.deployType === "multi_node") {
     const head = dockerize(result.headCommand, result.headArgv, env, dockerMeta);
@@ -344,6 +360,7 @@ export function renderCommand(recipe, variantKey, strategy, hwId, nodeCount, fea
       const current = result[role];
       // Layout/control state stays internal; this is the published contract.
       const fields = ["nodes", "parallelism", "tp", "pp", "dpLocal", "dpSize", "poolGpus", "currentNode", "startRank"];
+      if (result.prefill.pcp > 1) fields.push("pcp");
       const meta = Object.fromEntries(fields.filter((k) => current[k] !== undefined).map((k) => [k, current[k]]));
       const raw = pdNodes?.[role];
       const selection = typeof raw === "number" ? { nodes: raw } : (raw || {});
@@ -465,18 +482,24 @@ export function renderCommand(recipe, variantKey, strategy, hwId, nodeCount, fea
 // { recommended, alternatives: { <strategy>: <rendered> } } where the caller
 // writes each alternative to its own file and replaces it with a path link.
 // Null for omni recipes or unknown variants.
-export function buildVariantRendering(recipe, variantKey, hwId, strategies, taxonomy) {
+export function buildVariantRendering(recipe, variantKey, hwId, strategies, taxonomy, allowVariantFallback = false) {
   let variant = recipe.variants?.[variantKey];
   if (!variant) return null;
   if ((recipe.meta?.tasks || []).includes("omni")) return null;
 
   const hwProfile = taxonomy.hardware_profiles?.[hwId] || {};
   const scalable = isHardwareScalable(hwProfile);
-  // Non-scalable hardware (single-GPU workstation, e.g. DGX Station) can't
-  // shard an oversized variant — substitute the largest variant that fits, and
-  // skip multi-node strategies. Mirrors the command builder's UI behavior.
-  if (!scalable && !fitsSingleNode(hwProfile, variant, hwId)) {
-    const fitting = pickFittingVariant(recipe, hwProfile, hwId);
+  // Parent JSON hardware links follow the same variant choice as page links.
+  // Promoted checkpoint endpoints must retain their explicit variant.
+  if (allowVariantFallback) {
+    const linkedVariant = pickLinkedVariant(recipe, null, hwId, taxonomy.hardware_profiles);
+    if (recipe.variants?.[linkedVariant]) {
+      variantKey = linkedVariant;
+      variant = recipe.variants[linkedVariant];
+    }
+  }
+  if (!variantRunsOnHardware(hwProfile, variant, hwId)) {
+    const fitting = allowVariantFallback ? pickFittingVariant(recipe, hwProfile, hwId) : null;
     if (!fitting) return null;
     variantKey = fitting;
     variant = recipe.variants[fitting];
@@ -628,15 +651,16 @@ export function resolveSelection(recipe, query, strategies, taxonomy) {
   const linked = new Set(SELECTION_PARAMS.filter((k) => get(k) != null));
   const profiles = taxonomy.hardware_profiles || {};
 
-  let variantKey = recipe.variants?.[get("variant")] ? get("variant") : "default";
+  let variantKey = pickLinkedVariant(recipe, get("variant"), get("hardware"), profiles);
   let variant = recipe.variants?.[variantKey] || {};
-  const defaultHw = pickDefaultHardware(profiles, variant, recipe);
   const reqHw = get("hardware");
   const reqProfile = profiles[reqHw];
-  const hwAllowed = reqProfile
+  const requestedHardwareAvailable = reqProfile
     && (!reqProfile.restricted || reqHw in (recipe.meta?.hardware || {}))
+    && isHardwareSupported(recipe, reqHw);
+  const defaultHw = pickDefaultHardware(profiles, variant, recipe);
+  const hwAllowed = requestedHardwareAvailable
     && isPrecisionCompatible(reqProfile, variant)
-    && isHardwareSupported(recipe, reqHw)
     && isVariantHardwareSupported(variant, reqHw, reqProfile);
   const hwId = hwAllowed ? reqHw : defaultHw;
   const hwProfile = profiles[hwId] || {};
@@ -747,8 +771,12 @@ export function resolveSelection(recipe, query, strategies, taxonomy) {
   // PD pools: per-role nodes and parallelism, defaults read off the recipe
   // with the pd_cluster preset in effect mounted.
   let pdNodes = null;
+  let pcpDeployment = null;
+  let decodeOptions;
   if (strategy === "pd_cluster") {
-    const pdRecipe = withPreset(recipe, resolvePresetKey(recipe, hwId, "pd_cluster", presetPick ?? null, variantKey), hwId, "pd_cluster", { variantKey, point: pointPick ?? null });
+    const pdPresetKey = resolvePresetKey(recipe, hwId, strategy, presetPick ?? null, variantKey);
+    const pdRecipe = withPreset(recipe, pdPresetKey, hwId, strategy, { variantKey, point: pointPick ?? null });
+    pcpDeployment = pdPcpDeployment(pdRecipe, hwProfile, hwId, presetSelect(recipe, pdPresetKey, pointPick));
     const nodeVram = hwProfile.vram_gb || 0;
     const modelVram = variantVramMinimumGb(variant, hwId);
     const minNodes = modelVram > 0 && nodeVram > 0 ? Math.max(1, Math.ceil(modelVram / nodeVram)) : 1;
@@ -758,11 +786,15 @@ export function resolveSelection(recipe, query, strategies, taxonomy) {
       const defPar = pdRoleParallelism(pdRecipe, strategies.pd_cluster, r, hwProfile, hwId);
       const reqPar = get(`${r}_mode`);
       const par0 = reqPar && poolModes.includes(reqPar) ? reqPar : (poolModes.includes(defPar) ? defPar : poolModes[0]);
-      const parallelism = available.includes(par0) ? par0 : (available[0] || "tp");
+      const parallelism = (r === "prefill" && pcpDeployment?.prefillMode) || (available.includes(par0) ? par0 : (available[0] || "tp"));
       const reqNodes = parseIntParam(get(`${r}_nodes`));
       const nodes0 = reqNodes > 0 ? reqNodes : (pdRoleNodes(pdRecipe, r, hwProfile, hwId) ?? minNodes);
+      const nodesFor = (mode) => Math.max(nodes0, nodesForStrategy(recipe, mode, perNode, hwId));
+      if (r === "decode" && pcpDeployment?.router === "ascend") {
+        decodeOptions = { modes: available, defaultMode: defPar, nodesFor };
+      }
       const rank = parseIntParam(get(`${r}_rank`));
-      return { nodes: Math.max(nodes0, nodesForStrategy(recipe, parallelism, perNode, hwId)), rank: rank != null && rank >= 0 ? rank : 0, parallelism };
+      return { nodes: nodesFor(parallelism), rank: rank != null && rank >= 0 ? rank : 0, parallelism };
     };
     pdNodes = { prefill: role("prefill"), decode: role("decode") };
   }
@@ -788,8 +820,6 @@ export function resolveSelection(recipe, query, strategies, taxonomy) {
     ? "multi-node — add `nodes=2` (or more)"
     : "not offered for this hardware and node count");
   if (strategies[strategy]?.deploy_type === "multi_node") note("nodes", get("nodes"), nodeCount, "not a node count this hardware offers");
-  note("kv_offload", kvReq || null, kvOffload || "off", "not available for this hardware and strategy");
-
   const applied = {};
   const rendering = renderCommand(
     recipe, variantKey, strategy, hwId, nodeCount, features, strategies, taxonomy, pdNodes,
@@ -799,18 +829,37 @@ export function resolveSelection(recipe, query, strategies, taxonomy) {
       advancedArgs: advanced.flatMap((id) => advancedById[id].args || []),
       kvInstances: { count: kvInstances >= 1 && kvInstances <= 16 ? kvInstances : undefined, current: Math.max(0, parseIntParam(get("kv_instance")) ?? 0) },
       frontend,
-      pdRouter,
+      pdRouter: pcpDeployment?.router ?? pdRouter,
       pdTransport: recipe.model?.smg_grpc && get("pd_transport") === "grpc" ? "grpc" : "http",
       dcp: dcp >= 1 ? dcp : null,
-      pdConnector,
+      pdConnector: pcpDeployment?.connector ?? pdConnector,
+      decodeOptions,
       linked,
       out: applied,
     },
   );
+  if (applied.pdNodes) {
+    pdNodes = applied.pdNodes;
+    note("decode_mode", get("decode_mode"), pdNodes.decode.parallelism, applied.decodeModeReason);
+  }
+  if (pcpDeployment) {
+    note("prefill_mode", get("prefill_mode"), pdNodes.prefill.parallelism, "not supported by the selected Prefill layout");
+    for (const role of ["prefill", "decode"]) {
+      note(`${role}_nodes`, get(`${role}_nodes`), pdNodes[role].nodes, "outside the dedicated pool layout");
+    }
+  }
+  note("kv_offload", kvReq || applied.unavailableKvOffload, applied.kvOffload || "off", pcpDeployment
+    ? (pcpDeployment.router === "ascend" ? "not yet validated with Ascend PCP and direct Mooncake transfer" : "not yet validated with native PCP and NIXL")
+    : "not available for this hardware and strategy");
   note("frontend", get("frontend"), applied.frontend ?? frontend, "not supported by this recipe or variant");
   if (strategy === "pd_cluster" && rendering) note("pd_router", get("pd_router"), applied.pdRouter,
-    rendering.router_unavailable_reason || "not available for this hardware or configuration");
-  if (get("pd_connector") === "mooncake_ascend") note("pd_connector", "mooncake_ascend", applied.pdConnector, "requires an active Ascend PD preset and compatible router");
+    rendering.router_unavailable_reason || (pcpDeployment
+      ? "incompatible with the selected PCP deployment" : "not available for this hardware or configuration"));
+  if (pcpDeployment) {
+    note("pd_connector", get("pd_connector"), applied.pdConnector, "incompatible with the selected PCP deployment");
+  } else if (get("pd_connector") === "mooncake_ascend") {
+    note("pd_connector", "mooncake_ascend", applied.pdConnector, "requires an active Ascend PD preset and compatible router");
+  }
   note("features", get("features"), (applied.features ?? features).join(",") || "none", "not fully supported by this recipe or variant");
   return {
     omni: false,
