@@ -2944,7 +2944,6 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
             const here = (p) => !p.strategy || p.strategy === activeStrategy;
             const hereHasDefault = hwPresets.some((p) => p.default && here(p));
             const point = result?.preset?.point;
-            const img = result?.preset?.image;
             return (
               <ConfigRow label="Preset" nested hint="Tuned configurations qualified on this hardware. Picking one for another strategy switches the strategy. Baseline is the recipe's generic command.">
                 <PillGroup>
@@ -2964,29 +2963,13 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
                     Baseline
                   </Pill>
                 </PillGroup>
-                <p className="text-[11px] text-muted-foreground mt-2 leading-snug">
-                  {active ? (
-                    <>
-                      {active.workload && <span className="font-medium text-foreground/80">{active.workload}. </span>}
-                      {active.description}
-                      {active.source?.href && (
-                        <> <a href={active.source.href} className="text-vllm-blue hover:underline" target="_blank" rel="noreferrer">{active.source.label || "Source"}</a></>
-                      )}
-                      {active.runbook && (
-                        <> · <a href={`#preset-${active.key}`} className="text-vllm-blue hover:underline">Runbook</a></>
-                      )}
-                      {img && (img.vllm || img.dynamo || img.pip?.length || img.model_revision) && (
-                        <span className="mt-1 block font-mono text-[10px] text-muted-foreground/80">
-                          {[img.vllm && `image ${img.vllm}`, img.dynamo && `dynamo ${img.dynamo}`, ...(img.pip || []).map((x) => `pip ${x}`), img.model_revision && `model rev ${img.model_revision}`].filter(Boolean).join(" · ")}
-                        </span>
-                      )}
-                    </>
-                  ) : hereHasDefault ? (
-                    "Generic command without the tuned preset's settings. Not the configuration that was qualified on this hardware."
-                  ) : (
-                    `No preset for ${strategies[activeStrategy]?.display_name || activeStrategy} here; the presets above switch to the strategy they were qualified on.`
-                  )}
-                </p>
+                {!active && (
+                  <p className="text-[11px] text-muted-foreground mt-2 leading-snug">
+                    {hereHasDefault
+                      ? "Generic command without the tuned preset's settings. Not the configuration that was qualified on this hardware."
+                      : `No preset for ${strategies[activeStrategy]?.display_name || activeStrategy} here; the presets above switch to the strategy they were qualified on.`}
+                  </p>
+                )}
               </ConfigRow>
             );
           })()}
