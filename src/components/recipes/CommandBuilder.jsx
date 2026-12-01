@@ -1814,12 +1814,15 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
     pendingPreset.current = null;
   }, [presetScope]);
 
-  // Every preset for this hardware, in YAML order: the Preset row offers all
-  // of them, so presets on other strategies are discoverable. The order stays
-  // fixed across strategy switches so a clicked pill doesn't jump.
+  // Every preset for this hardware and variant, in YAML order: the Preset row
+  // offers all of them, so presets on other strategies are discoverable.
+  // Presets of another variant stay in the Presets tab. The order stays fixed
+  // across strategy switches so a clicked pill doesn't jump.
   const hwPresets = useMemo(
-    () => Object.entries(recipe.presets || {}).filter(([, p]) => p.hardware === hwId).map(([key, p]) => ({ key, ...p })),
-    [recipe, hwId]
+    () => Object.entries(recipe.presets || {})
+      .filter(([, p]) => p.hardware === hwId && (!p.variants?.length || p.variants.includes(variant)))
+      .map(([key, p]) => ({ key, ...p })),
+    [recipe, hwId, variant]
   );
 
   // `via`: "row" (Preset row), "card" (Presets tab), for analytics.
@@ -2938,7 +2941,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
           {hwPresets.length > 0 && (() => {
             const selected = result?.preset?.selected ?? "baseline";
             const active = hwPresets.find((p) => p.key === selected);
-            const here = (p) => (!p.strategy || p.strategy === activeStrategy) && (!p.variants?.length || p.variants.includes(variant));
+            const here = (p) => !p.strategy || p.strategy === activeStrategy;
             const hereHasDefault = hwPresets.some((p) => p.default && here(p));
             const point = result?.preset?.point;
             const img = result?.preset?.image;
@@ -2948,14 +2951,11 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
                   {hwPresets.map((p) => {
                     const elsewhere = p.strategy && p.strategy !== activeStrategy;
                     const sName = strategies[p.strategy]?.display_name || p.strategy;
-                    const otherVariant = p.variants?.length && !p.variants.includes(variant) ? p.variants[0] : null;
-                    const vName = otherVariant && (recipe.variants?.[otherVariant]?.label || recipe.variants?.[otherVariant]?.precision?.toUpperCase() || otherVariant);
-                    const tags = [elsewhere && (strategies[p.strategy]?.short_label || sName), vName].filter(Boolean);
                     return (
                       <Pill key={p.key} active={selected === p.key} pressed={selected === p.key} onClick={() => selectPreset(p.key)}
-                        title={[p.description || p.label, elsewhere && `Switches the strategy to ${sName}.`, vName && `Switches the variant to ${vName}.`].filter(Boolean).join("\n\n")}>
+                        title={[p.description || p.label, elsewhere && `Switches the strategy to ${sName}.`].filter(Boolean).join("\n\n")}>
                         {p.label}
-                        {tags.length > 0 && <span className="ml-1.5 text-[10px] font-normal text-muted-foreground">{tags.join(" · ")}</span>}
+                        {elsewhere && <span className="ml-1.5 text-[10px] font-normal text-muted-foreground">{strategies[p.strategy]?.short_label || sName}</span>}
                       </Pill>
                     );
                   })}
