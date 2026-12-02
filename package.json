@@ -13,6 +13,8 @@
     "content:update": "node scripts/sync-sources.mjs --update",
     "test:smg-pd": "node --test scripts/test-smg-pd.mjs",
     "test:pd-connectors": "node --test scripts/test-pd-connectors.mjs",
+    "test:ascend-pools": "node scripts/preview-ascend-pools.mjs test",
+    "preview:ascend-pools": "node scripts/preview-ascend-pools.mjs",
     "test:pcp": "node --test scripts/test-pcp-native.mjs scripts/test-pcp-native-pd.mjs scripts/test-pcp-ascend-pd.mjs scripts/test-dcp-selector.mjs",
     "test:ppu-platform": "node --test scripts/test-ppu-platform.mjs",
     "validate": "node --experimental-vm-modules hooks/validate.mjs",

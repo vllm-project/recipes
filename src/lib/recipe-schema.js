@@ -9,7 +9,6 @@
 // the build script's validators. SCHEMA.md documents every field.
 
 import { CLIENT_ENDPOINT_PATTERN, CLIENT_RESERVED_BENCHMARK_ARG_PATTERN } from "./recipe-clients.js";
-import { supportsAscendUb } from "./command-synthesis.js";
 
 const strings = { type: "array", items: { type: "string" } };
 const envValue = { type: ["string", "number", "boolean"] };
@@ -101,10 +100,6 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
     properties: Object.fromEntries(profileIds.filter((id) => profiles[id].generation === "npu").map((id) => [id, true])),
     additionalProperties: { properties: { docker_ipc: false } },
   };
-  const ubOverrides = {
-    properties: Object.fromEntries(profileIds.filter(supportsAscendUb).map((id) => [id, true])),
-    additionalProperties: { properties: { docker_ub: false } },
-  };
 
   // Synthesis reads these only from the selected GPU's own entry, never from a
   // generation, brand, arch or `default` key, where they would be ignored.
@@ -142,7 +137,6 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
           vram_minimum_gb: { type: "number", minimum: 0 },
           docker_image: { type: "string" },
           docker_ipc: { const: "host" },
-          docker_ub: { const: true },
           docker_shm_size: { type: "string", pattern: "^[0-9]+(?:\\.[0-9]+)?[bkmgBKMG]?$" },
           docker_serve_command: { type: "string" },
           install: obj({
@@ -161,7 +155,7 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
         },
         then: { required: ["docker_image"], properties: { docker_image: { minLength: 1 } } },
       }),
-      allOf: [npuIpcOverrides, exactOnlyOverrides, ubOverrides],
+      allOf: [npuIpcOverrides, exactOnlyOverrides],
     },
   }, { required: ["precision", "vram_minimum_gb"] });
 
@@ -170,9 +164,8 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
   const pdRole = obj({
     nodes: intOrHwMap,
     parallelism: { anyOf: [pdMode, keyed(hwKey, pdMode)] },
-    // Explicit DP on vLLM or Ascend Router, or inferred DEP on Ascend Router.
+    // Ascend DEP only: one HTTP entry on one node, or one entry per local rank.
     data_parallel_lb: { anyOf: [pdDpLb, keyed(hwKey, pdDpLb)] },
-    dp: intOrHwMap,
     tp: intOrHwMap,
     pp: intOrHwMap,
     pcp: intOrHwMap,
@@ -329,14 +322,36 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
       presets: (() => {
         const jsonArgs = keyed({ pattern: "^--" }, { type: "object" }, "edits to JSON-valued flags: keys to set, null deletes");
         const delta = { args: strings, env: envMap, remove_args: { type: "array", items: { type: "string", pattern: "^--" } }, json_args: jsonArgs };
-        const instance = obj({ ...delta, engine_id: { type: "string", pattern: "\\S" } });
-        const size = { type: "integer", minimum: 1 };
-        const widths = { dp: size, tp: size, pp: size, pcp: size };
+        const id = { type: "string", pattern: "^[a-z][a-z0-9_]*$" };
+        const ids = { type: "array", minItems: 1, uniqueItems: true, items: id };
+        const port = { type: "integer", minimum: 1, maximum: 65535 };
+        const instance = obj({
+          id, host: id,
+          devices: { type: "array", minItems: 1, uniqueItems: true, items: { type: "integer", minimum: 0 } },
+          dp_start: { type: "integer", minimum: 0 }, local_dp: { type: "integer", minimum: 1 },
+          http_port: port, kv_port: { anyOf: [port, { type: "string", pattern: "^[0-9]{1,5}$" }] },
+          lookup_id: { anyOf: [{ type: "integer", minimum: 0 }, { type: "string", pattern: "^[A-Za-z0-9_.-]+$" }] },
+        }, { required: ["id", "host", "devices", "dp_start", "local_dp", "http_port", "kv_port", "lookup_id"] });
+        const stage = obj({
+          start: ids,
+          wait: { anyOf: [
+            { const: "http_ready" },
+            obj({ http_ready: ids }, { required: ["http_ready"] }),
+            obj({ instance: id, log_contains: { type: "string", minLength: 1 } }, { required: ["instance", "log_contains"] }),
+          ] },
+        });
+        const pdLaunch = obj({
+          hosts: ids,
+          model_path: { type: "string", minLength: 1, description: "Prepared model location inside the serving container" },
+          unset_env: { type: "array", uniqueItems: true, items: { type: "string", pattern: "^[A-Za-z_][A-Za-z0-9_]*$" } },
+          proxy: obj({ host: id, args: strings }, { required: ["host"] }),
+          stages: { type: "array", minItems: 1, items: { ...stage, minProperties: 1 } },
+        }, { required: ["hosts", "proxy", "stages"] });
         const role = obj({ ...delta, nodes: { type: "integer", minimum: 1 }, parallelism: pdMode,
-          instances: { type: "array", minItems: 1, items: instance },
+          instances: { type: "array", minItems: 1, items: instance }, rank_arg: { enum: ["rank", "start_rank"] },
           data_parallel_lb: pdDpLb,
           devices: { type: "array", minItems: 1, uniqueItems: true, items: { type: "integer", minimum: 0 } },
-          ...widths });
+          tp: { type: "integer", minimum: 1 }, pp: { type: "integer", minimum: 1 }, pcp: { type: "integer", minimum: 1 } });
         const roles = obj({ prefill: role, decode: role });
         const select = obj({
           nodes: { type: "integer", minimum: 1 },
@@ -370,7 +385,8 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
           description: { type: "string" },
           default: { type: "boolean" },
           ...delta,
-          ...widths,
+          tp: { type: "integer", minimum: 1 },
+          pcp: { type: "integer", minimum: 1 },
           roles,
           select,
           image,
@@ -378,6 +394,7 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
         }, { required: ["label"] });
         return keyed({ pattern: "^[a-z0-9][a-z0-9_]*$" }, obj({
           label: { type: "string" },
+          pd_launch: pdLaunch,
           hardware: gpuId,
           strategy: strategyId,
           data_parallel_lb: { const: "internal" },
@@ -388,7 +405,8 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
           description: { type: "string" },
           default: { type: "boolean" },
           ...delta,
-          ...widths,
+          tp: { type: "integer", minimum: 1 },
+          pcp: { type: "integer", minimum: 1 },
           roles,
           select,
           image,

@@ -4,18 +4,16 @@
 // same thing wherever it is read.
 
 import { checkpointLink } from "./checkpoint-link.js";
-import { presetPoints, presetSelect, resolvePresetKey, withPreset } from "./recipe-presets.js";
+import { BASELINE, effectivePreset, isAscendPoolOption, poolPresetForSelection, presetPoints, presetSelect, resolvePresetKey, withPreset } from "./recipe-presets.js";
 import { ADVANCED_OPTIONS } from "./advanced-options.js";
-import { pdInstanceIndex, SELECTION_PARAMS } from "./selection-params.js";
+import { SELECTION_PARAMS } from "./selection-params.js";
 import { selectPdDecode } from "./pd-decode-selection.js";
-import { pdInstanceTransfer } from "./pd-instances.js";
-import { renderRecipeClients } from "./recipe-clients.js";
+import { poolClients, renderRecipeClients } from "./recipe-clients.js";
 
 export { SELECTION_PARAMS };
 import { resolveOmniTasks, resolveOmniTaskForHardware } from "./omni-tasks.js";
 import {
   MAX_NODES,
-  effectivePdPreset,
   pickDefaultHardware,
   listCompatibleHardware,
   isPrecisionCompatible,
@@ -25,8 +23,6 @@ import {
   multiNodeUnavailable,
   pdPoolModes,
   pdPcpDeployment,
-  pdLayoutRouters,
-  fixedPdRoleMode,
   resolveModeKey,
   resolveFrontend,
   hubPipInstall,
@@ -149,12 +145,12 @@ export function defaultFeaturesFor(recipe, hwId, variantKey = "default") {
 // Wrap a rendered (command, argv) pair in `docker run`. Returns
 // { docker_command, docker_argv } so each form has its docker counterpart.
 // `docker` is a PD KV connector's container needs ({ host_network, flags }).
-export function dockerize(command, argv, env, dockerMeta, port = null, docker = null, quoteEnv = false) {
+export function dockerize(command, argv, env, dockerMeta, port = null, docker = null) {
   if (dockerMeta.dockerEnabled === false) return { docker_command: null, docker_argv: null };
   const hostNetwork = !!docker?.host_network;
   const extraFlags = docker?.flags || [];
   return {
-    docker_command: buildDockerRun({ ...dockerMeta, command, env, port, hostNetwork, extraFlags, quoteEnv }),
+    docker_command: buildDockerRun({ ...dockerMeta, command, env, port, hostNetwork, extraFlags }),
     docker_argv: buildDockerArgv({ argv, env, meta: dockerMeta, port, hostNetwork, extraFlags }),
   };
 }
@@ -170,25 +166,22 @@ export function dockerize(command, argv, env, dockerMeta, port = null, docker = 
 export function pickPdNodes(hwProfile, variant, baseRecipe, strategies, hwId, presetPick = undefined, pointPick = undefined, variantKey = undefined) {
   // The pd_cluster preset this rendering bakes in may own the pools' topology.
   const presetKey = resolvePresetKey(baseRecipe, hwId, "pd_cluster", presetPick, variantKey);
-  const eff = effectivePdPreset(baseRecipe.presets?.[presetKey], pointPick, baseRecipe, strategies?.pd_cluster, hwProfile, hwId);
+  const eff = effectivePreset(baseRecipe.presets?.[presetKey], pointPick);
   if (eff?.shared_node) return { prefill: 1, decode: 1 };
   const recipe = withPreset(baseRecipe, presetKey, hwId, "pd_cluster", { variantKey, effectivePreset: eff });
-  // Preserve the authored node counts for fixed layouts and explicit pipeline parallelism.
+  // Authored node counts are part of a PCP, PP or device-selected deployment.
   const roles = ["prefill", "decode"];
   const hasDevices = roles.some((r) => eff?.roles?.[r]?.devices != null);
   const usesPcp = pdRoleValue(recipe, "prefill", "pcp", hwProfile, hwId) > 1;
-  const hasInstances = roles.some((r) => eff?.roles?.[r]?.instances?.length);
-  const usesExplicitDp = roles.some((r) => fixedPdRoleMode(recipe, r, hwProfile, hwId));
-  const fixedTopology = usesPcp || hasDevices || hasInstances || usesExplicitDp;
   const declared = Object.fromEntries(roles.map((r) => [r,
-    fixedTopology || pdRoleValue(recipe, r, "pp", hwProfile, hwId) != null ? pdRoleNodes(recipe, r, hwProfile, hwId) : undefined,
+    usesPcp || hasDevices || pdRoleValue(recipe, r, "pp", hwProfile, hwId) != null ? pdRoleNodes(recipe, r, hwProfile, hwId) : undefined,
   ]));
   const presetSizesPools = roles.some((r) => eff?.roles?.[r]?.nodes != null);
   const sizesPools = roles.some((r) => declared[r] != null);
-  if (!fixedTopology && !sizesPools && !presetSizesPools && pdFitsSingleNode(hwProfile, variant, hwId)) return null;
+  if (!usesPcp && !hasDevices && !sizesPools && !presetSizesPools && pdFitsSingleNode(hwProfile, variant, hwId)) return null;
   const nodeVram = typeof hwProfile?.vram_gb === "number" ? hwProfile.vram_gb : 0;
   const modelVram = variantVramMinimumGb(variant, hwId);
-  if (!fixedTopology && !sizesPools && (nodeVram <= 0 || modelVram <= 0)) return null;
+  if (!usesPcp && !hasDevices && !sizesPools && (nodeVram <= 0 || modelVram <= 0)) return null;
   const nodesPerRole = nodeVram > 0 && modelVram > 0 ? Math.ceil(modelVram / nodeVram) : 1;
   if (nodesPerRole > 4 && roles.some((r) => declared[r] == null)) return "skip";
   const floored = (role) => {
@@ -246,6 +239,11 @@ export function renderCommand(recipe, variantKey, strategy, hwId, nodeCount, fea
     dcp: pick("dcp", sel.dcp, opts.dcp) ?? null,
     pdConnector: pick("pd_connector", sel.pd_connector, opts.pdConnector) ?? null,
   };
+  if (recipe.presets?.[presetKey]?.pd_launch) {
+    applied.pdRouter = sel.pd_router;
+    applied.pdConnector = sel.pd_connector;
+    applied.dcp = null;
+  }
   // Preview the usable configuration after applying the preset's defaults.
   // Strict builds still validate exactly what the author declared.
   if (!strict && strategy === "pd_cluster" && applied.kvOffload) {
@@ -259,7 +257,7 @@ export function renderCommand(recipe, variantKey, strategy, hwId, nodeCount, fea
   const synthesize = (pools = pdNodes) => resolveCommand(
     recipe, variantKey, strategy, hwId, feats, strategies, taxonomy, opts.advancedArgs || [], nodeCount, pools,
     modes, applied.kvOffload, opts.kvInstances ?? null, applied.frontend,
-    applied.pdRouter, opts.pdTransport ?? "http", applied.dcp, presetPick, pointPick, applied.pdConnector
+    applied.pdRouter, opts.pdTransport ?? "http", applied.dcp, presetPick, pointPick, applied.pdConnector, opts.poolInputs
   );
   const failed = (e) => {
     // A preset is authored config with nothing to fall back to: fail the build
@@ -270,20 +268,20 @@ export function renderCommand(recipe, variantKey, strategy, hwId, nodeCount, fea
   };
   let result;
   try {
-    const selected = selectPdDecode(pdNodes, !strict && opts.decodeOptions, synthesize,
-      (role) => !strict && linked.has(`${role}_nodes`));
+    const selected = selectPdDecode(pdNodes, !strict && opts.decodeOptions, synthesize);
     result = selected.result;
     pdNodes = selected.pools;
-    if (selected.reason || Object.keys(selected.restored).length) {
-      Object.assign(applied, { pdNodes, decodeModeReason: selected.reason, restoredNodes: selected.restored });
-    }
+    if (selected.reason) Object.assign(applied, { pdNodes, decodeModeReason: selected.reason });
   } catch (e) {
     return failed(e);
   }
   if (!result) return null;
   if (result.sharedNode) applied.nodeCount = 1;
-  else if (result.prefill?.instanceCount || result.decode?.instanceCount) {
-    applied.nodeCount = result.prefill.nodes * (result.prefill.instanceCount ?? 1) + result.decode.nodes * (result.decode.instanceCount ?? 1);
+  if (result.pdLaunch) {
+    applied.nodeCount = result.nodeCount;
+    applied.pdNodes = Object.fromEntries(["prefill", "decode"].map((role) => [role, {
+      nodes: result[role].nodes, rank: result[role].currentNode, parallelism: result[role].parallelism,
+    }]));
   }
   if (result.frontendRequired) applied.frontend = result.frontendRequired;
   if (result.pdRouter) applied.pdRouter = result.pdRouter;
@@ -313,7 +311,7 @@ export function renderCommand(recipe, variantKey, strategy, hwId, nodeCount, fea
   const variant = baseVariant;
   const dockerMeta = computeDockerMeta(recipe, variant, hwProfile, hwId, taxonomy, pinned);
   const env = result.env || {};
-  const clients = renderRecipeClients(recipe, variantKey, result);
+  const clients = result.pdLaunch ? poolClients(recipe, result, opts.poolInputs) : renderRecipeClients(recipe, variantKey, result);
 
   const hwPip = hwPipOverride(hardwareInstall(recipe, recipe.variants?.[variantKey], taxonomy.hardware_profiles?.[hwId], hwId));
   const link = checkpointLink(recipe, baseVariant, taxonomy);
@@ -325,9 +323,8 @@ export function renderCommand(recipe, variantKey, strategy, hwId, nodeCount, fea
     variant: variantKey,
     hub: baseVariant.hub || "huggingface",
     checkpoint_url: link?.href,
-    ...(hubInstall ? { hub_install: hubInstall } : {}),
+    ...(!result.pdLaunch && hubInstall ? { hub_install: hubInstall } : {}),
     ...(result.pcp > 1 && { tp: result.tp, pcp: result.pcp }),
-    ...(result.instanceTopology && { instance_topology: result.instanceTopology }),
     node_count: applied.nodeCount,
     deploy_type: result.deployType,
     // The tuned preset baked into this rendering (its default for this
@@ -337,21 +334,20 @@ export function renderCommand(recipe, variantKey, strategy, hwId, nodeCount, fea
     env,
     docker_image: dockerMeta.image,
     // A hardware-specific installer takes precedence over the variant's.
-    ...(hwPip ? { install: { pip: hwPip } }
+    ...(result.pdLaunch ? {} : hwPip ? { install: { pip: hwPip } }
       : variant.install ? { install: synthesizeInstall(recipe, variant, dockerMeta) } : {}),
     ...(clients ? { clients } : {}),
   };
   if (result.deployType === "multi_node") {
-    const docker = result.instanceTopology ? { host_network: true } : null;
-    const head = dockerize(result.headCommand, result.headArgv, env, dockerMeta, null, docker);
-    const worker = dockerize(result.workerCommand, result.workerArgv, env, dockerMeta, null, docker);
+    const head = dockerize(result.headCommand, result.headArgv, env, dockerMeta);
+    const worker = dockerize(result.workerCommand, result.workerArgv, env, dockerMeta);
     // `worker_*` (singular) is rank 1; the plural arrays hold EVERY follower
     // rank (1..node_count-1) — a 4-node cluster needs three different worker
     // commands, so an agent must not replay rank 1 on every node.
     const workerCommands = result.workerCommands || [result.workerCommand];
     const workerArgvs = result.workerArgvs || [result.workerArgv];
     const workerDockers = workerCommands.map((cmd, i) =>
-      dockerize(cmd, workerArgvs[i], env, dockerMeta, null, docker)
+      dockerize(cmd, workerArgvs[i], env, dockerMeta)
     );
     return {
       ...base,
@@ -370,12 +366,16 @@ export function renderCommand(recipe, variantKey, strategy, hwId, nodeCount, fea
     };
   }
   if (result.deployType === "pd_cluster") {
+    if (result.pdLaunch) {
+      return { ...base, pd_router: result.pdRouter, pd_connector: result.kvConnector.selected,
+        kv_offload: result.pdLaunch.backend, pd_launch: result.pdLaunch,
+        prefill: result.prefill, decode: result.decode, router: result.router };
+    }
     const docker = result.kvConnector?.docker;
-    const hasInstances = !!(result.prefill.instanceCount || result.decode.instanceCount);
     const renderNode = (role, node) => {
       const { command, argv, env } = node;
-      const port = docker?.host_network || result.prefill.devices || result.decode.devices || result[role].instanceCount ? null : (role === "prefill" ? 8001 : 8002);
-      return { command, argv, env, ...dockerize(command, argv, env, dockerMetaForDevices(dockerMeta, node.devices), port, docker, hasInstances) };
+      const port = result.prefill.devices || result.decode.devices ? null : (role === "prefill" ? 8001 : 8002);
+      return { command, argv, env, ...dockerize(command, argv, env, dockerMetaForDevices(dockerMeta, node.devices), port, docker) };
     };
     const renderRole = (role) => {
       const current = result[role];
@@ -383,30 +383,16 @@ export function renderCommand(recipe, variantKey, strategy, hwId, nodeCount, fea
       const fields = ["nodes", "parallelism", "devices", "tp", "pp", "dpLocal", "dpSize", "poolGpus", "currentNode", "startRank"];
       if (result.prefill.pcp > 1) fields.push("pcp");
       const meta = Object.fromEntries(fields.filter((k) => current[k] !== undefined).map((k) => [k, current[k]]));
-      if (current.instanceTopology) meta.instance_topology = current.instanceTopology;
       const raw = pdNodes?.[role];
       const selection = typeof raw === "number" ? { nodes: raw } : (raw || {});
-      const renderInstance = (instance_index) => {
-        let engineId;
-        const node_commands = Array.from({ length: Math.max(1, current.nodes) }, (_, rank) => {
-          let node = current;
-          if (rank !== current.currentNode || instance_index !== (current.currentInstance ?? 0)) {
-            node = result.pdNodeCommand ? result.pdNodeCommand(role, instance_index, rank) : synthesize({
-              ...pdNodes,
-              [role]: { ...selection, nodes: current.nodes, parallelism: current.parallelism, rank },
-            })[role];
-          }
-          if (rank === 0) engineId = node.engineId;
-          return { node_rank: rank, ...renderNode(role, node) };
-        });
-        return { instance_index, ...(engineId != null && { engine_id: engineId }), node_commands };
-      };
-      if (current.instanceCount) {
-        const instances = Array.from({ length: current.instanceCount }, (_, index) => renderInstance(index));
-        return { ...meta, ...renderNode(role, current), current_instance: current.currentInstance,
-          node_commands: instances[current.currentInstance].node_commands, instances };
-      }
-      return { ...meta, ...renderNode(role, current), node_commands: renderInstance(0).node_commands };
+      const node_commands = Array.from({ length: Math.max(1, current.nodes) }, (_, rank) => {
+        const node = rank === current.currentNode ? current : synthesize({
+          ...pdNodes,
+          [role]: { ...selection, nodes: current.nodes, parallelism: current.parallelism, rank },
+        })[role];
+        return { node_rank: rank, ...renderNode(role, node) };
+      });
+      return { ...meta, ...renderNode(role, current), node_commands };
     };
     let prefill, decode;
     try {
@@ -437,7 +423,6 @@ export function renderCommand(recipe, variantKey, strategy, hwId, nodeCount, fea
     };
   }
   if (result.deployType === "kv_store_lb") {
-    const docker = result.instanceTopology && result.nodeCount > 1 ? { host_network: true } : null;
     // Instance env lives on result.vllm (not result.env). `instances` is how
     // many engines sit behind the router; `node_count` is nodes PER INSTANCE
     // (worker command present when an instance spans >1 node). Mooncake
@@ -445,12 +430,12 @@ export function renderCommand(recipe, variantKey, strategy, hwId, nodeCount, fea
     // (the alternatives key) and `serving_strategy` the parallelism layout
     // each instance actually runs.
     const vllmDocker = result.vllm?.command && result.vllm?.argv
-      ? dockerize(result.vllm.command, result.vllm.argv, result.vllm.env || {}, dockerMeta, null, docker)
+      ? dockerize(result.vllm.command, result.vllm.argv, result.vllm.env || {}, dockerMeta)
       : {};
     // Worker gets the same docker wrap as the head — mirrors the multi_node
     // branch's head/worker docker pair.
     const vllmWorkerDocker = result.vllm?.workerCommand && result.vllm?.workerArgv
-      ? dockerize(result.vllm.workerCommand, result.vllm.workerArgv, result.vllm.env || {}, dockerMeta, null, docker)
+      ? dockerize(result.vllm.workerCommand, result.vllm.workerArgv, result.vllm.env || {}, dockerMeta)
       : {};
     // Per-rank follower commands for instances spanning >1 node (same
     // singular-is-rank-1 / plural-is-every-rank convention as multi_node).
@@ -458,7 +443,7 @@ export function renderCommand(recipe, variantKey, strategy, hwId, nodeCount, fea
     const vllmWorkerArgvs = result.vllm?.workerArgvs || null;
     const vllmWorkerDockers = vllmWorkerCommands
       ? vllmWorkerCommands.map((cmd, i) =>
-          dockerize(cmd, vllmWorkerArgvs?.[i], result.vllm.env || {}, dockerMeta, null, docker))
+          dockerize(cmd, vllmWorkerArgvs?.[i], result.vllm.env || {}, dockerMeta))
       : null;
     return {
       ...base,
@@ -675,19 +660,6 @@ const parseIntParam = (v) => {
   return Number.isFinite(n) ? n : null;
 };
 
-function pdNodeCountReason(value, nodes, selectedDevices) {
-  const requested = Number(value);
-  if (!Number.isInteger(requested) || requested < 1) return "not a positive whole number of nodes";
-  if (requested > MAX_NODES) {
-    return `above the ${MAX_NODES}-node URL limit` + (nodes > MAX_NODES ? ` (the pool requires at least ${nodes} nodes)` : "");
-  }
-  if (nodes > requested) {
-    return selectedDevices ? "below the node count needed with the selected devices per node"
-      : "below the node count needed to meet this pool's minimum device count";
-  }
-  return "outside the selected pool layout";
-}
-
 // Resolve a page URL's query into the selection the command builder opens on
 // and render it. Mirrors the builder's initial state — URL param > recipe
 // default — without the viewer's stored preferences, which a shared link must
@@ -696,7 +668,15 @@ function pdNodeCountReason(value, nodes, selectedDevices) {
 // Returns { omni, selection, rendering, hwProfile, options } — `rendering` is
 // the JSON API shape (renderCommand), or { command, env } for omni recipes;
 // null when the selection can't be rendered.
-export function resolveSelection(recipe, query, strategies, taxonomy) {
+export function requestedPoolPreset(recipe, hwId, variant, backend, pick) {
+  const preset = recipe.presets?.[pick];
+  if (pick && (!preset?.pd_launch || preset.hardware !== hwId || (preset.variants?.length && !preset.variants.includes(variant)))) return null;
+  if ((!pick && !backend) || (backend && !isAscendPoolOption(backend))) return null;
+  if (pick && backend && recipe.presets[pick].select?.kv_offload !== backend) return null;
+  return poolPresetForSelection(recipe, hwId, "pd_cluster", variant, backend, pick);
+}
+
+export function resolveSelection(recipe, query, strategies, taxonomy, { poolInputs } = {}) {
   const get = (k) => query.get(k);
   const linked = new Set(SELECTION_PARAMS.filter((k) => get(k) != null));
   const profiles = taxonomy.hardware_profiles || {};
@@ -770,7 +750,10 @@ export function resolveSelection(recipe, query, strategies, taxonomy) {
 
   // Serving strategy: the linked one when this node count can run it here,
   // else the recommendation (same fallback as the Strategy row).
+  const proposedPreset = get("preset");
+  const poolPick = requestedPoolPreset(recipe, hwId, variantKey, get("kv_offload"), proposedPreset);
   const offered = options.strategies.filter((s) => {
+    if (s === "pd_cluster" && poolPick) return true;
     const d = strategies[s]?.deploy_type;
     if (!d || d === "kv_store_lb") return false;
     if (nodeCount === 1 && d === "multi_node") return false;
@@ -779,7 +762,7 @@ export function resolveSelection(recipe, query, strategies, taxonomy) {
       && isStrategySupportedOnHardware(recipe, s, hwProfile, hwId);
   });
   const recommended = recommendStrategy(recipe, hwProfile, nodeCount);
-  const reqStrategy = get("strategy");
+  const reqStrategy = get("strategy") || (poolPick ? "pd_cluster" : null);
   const strategy = offered.includes(reqStrategy) ? reqStrategy
     : offered.includes(recommended) ? recommended
     : (offered[0] || recommended);
@@ -804,7 +787,8 @@ export function resolveSelection(recipe, query, strategies, taxonomy) {
   let kvOffload = "";
   if (hwProfile.generation !== "xpu" && kvReq) {
     if (kvOpt) {
-      if (isKvOffloadAllowedForStrategy(kvOpt, strategy, strategies[strategy])
+      if ((!isAscendPoolOption(kvReq) || (poolPick && strategy === "pd_cluster"))
+        && isKvOffloadAllowedForStrategy(kvOpt, strategy, strategies[strategy])
         && isKvOffloadSupportedForRecipe(kvOpt, kvReq, recipe)
         && isKvOffloadBrandSupported(kvOpt, hwProfile, hwId)
         && isKvOffloadInstallable(kvOpt, recipe, variant, hwProfile, hwId)) kvOffload = kvReq;
@@ -815,7 +799,8 @@ export function resolveSelection(recipe, query, strategies, taxonomy) {
   }
   const kvInstances = parseIntParam(get("kv_instances"));
 
-  const presetPick = get("preset") || undefined;
+  const presetPick = strategy === "pd_cluster" && poolPick ? poolPick
+    : recipe.presets?.[proposedPreset]?.pd_launch ? BASELINE : proposedPreset || undefined;
   const pointPick = get("point") || undefined;
 
   // PD pools: per-role nodes and parallelism, defaults read off the recipe
@@ -823,22 +808,16 @@ export function resolveSelection(recipe, query, strategies, taxonomy) {
   let pdNodes = null;
   let sharedNode = false;
   let selectedDeviceRoles;
-  let fixedRoleModes;
   let pcpDeployment = null;
-  let instanceTransfer = null;
-  let layoutRouters;
   let decodeOptions;
   if (strategy === "pd_cluster") {
     const pdPresetKey = resolvePresetKey(recipe, hwId, strategy, presetPick ?? null, variantKey);
-    const eff = effectivePdPreset(recipe.presets?.[pdPresetKey], pointPick, recipe, strategies.pd_cluster, hwProfile, hwId);
+    const eff = effectivePreset(recipe.presets?.[pdPresetKey], pointPick);
     const pdRecipe = withPreset(recipe, pdPresetKey, hwId, strategy, { variantKey, effectivePreset: eff });
     sharedNode = eff?.shared_node === true;
     selectedDeviceRoles = ["prefill", "decode"].filter((r) => eff?.roles?.[r]?.devices != null);
     if (sharedNode) nodeCount = 1;
     pcpDeployment = pdPcpDeployment(pdRecipe, hwProfile, hwId, eff?.select);
-    instanceTransfer = pdInstanceTransfer(eff?.roles);
-    layoutRouters = pdLayoutRouters(pdRecipe, hwProfile, hwId, eff?.select, pcpDeployment ?? instanceTransfer);
-    fixedRoleModes = Object.fromEntries(["prefill", "decode"].map((r) => [r, fixedPdRoleMode(pdRecipe, r, hwProfile, hwId)]));
     const poolModes = pdPoolModes(recipe);
     const role = (r) => {
       const devices = eff?.roles?.[r]?.devices;
@@ -848,19 +827,15 @@ export function resolveSelection(recipe, query, strategies, taxonomy) {
       const reqPar = get(`${r}_mode`);
       const par0 = reqPar && poolModes.includes(reqPar) ? reqPar : (poolModes.includes(defPar) ? defPar : poolModes[0]);
       const fallback = (sharedNode || selectedDeviceRoles.length) && available.includes(defPar) ? defPar : (available[0] || "tp");
-      const parallelism = fixedRoleModes[r] || (r === "prefill" && pcpDeployment?.prefillMode)
-        || (available.includes(par0) ? par0 : fallback);
+      const parallelism = (r === "prefill" && pcpDeployment?.prefillMode) || (available.includes(par0) ? par0 : fallback);
       const reqNodes = parseIntParam(get(`${r}_nodes`));
-      const nodes0 = reqNodes > 0 ? Math.min(MAX_NODES, reqNodes) : pdPoolDefaultNodes(pdRecipe, r, hwProfile, hwId, variant, devices);
+      const nodes0 = reqNodes > 0 ? reqNodes : pdPoolDefaultNodes(pdRecipe, r, hwProfile, hwId, variant, devices);
       const nodesFor = (mode) => sharedNode ? 1 : Math.max(nodes0, nodesForStrategy(recipe, mode, devicesPerNode, hwId));
       if (r === "decode" && pcpDeployment?.router === "ascend") {
-        decodeOptions = { modes: fixedRoleModes.decode ? [fixedRoleModes.decode] : available, defaultMode: defPar, nodesFor };
+        decodeOptions = { modes: available, defaultMode: defPar, nodesFor };
       }
       const rank = parseIntParam(get(`${r}_rank`));
-      const count = eff?.roles?.[r]?.instances?.length;
-      const instance = pdInstanceIndex(get(`${r}_instance`), count);
-      return { nodes: nodesFor(parallelism), rank: !sharedNode && rank != null && rank >= 0 ? rank : 0, parallelism,
-        ...(instance !== undefined && { instance }) };
+      return { nodes: nodesFor(parallelism), rank: !sharedNode && rank != null && rank >= 0 ? rank : 0, parallelism };
     };
     pdNodes = { prefill: role("prefill"), decode: role("decode") };
   }
@@ -895,37 +870,28 @@ export function resolveSelection(recipe, query, strategies, taxonomy) {
       advancedArgs: advanced.flatMap((id) => advancedById[id].args || []),
       kvInstances: { count: kvInstances >= 1 && kvInstances <= 16 ? kvInstances : undefined, current: Math.max(0, parseIntParam(get("kv_instance")) ?? 0) },
       frontend,
-      pdRouter: layoutRouters && !layoutRouters.includes(pdRouter) ? layoutRouters[0] : pdRouter,
+      pdRouter: pcpDeployment?.router ?? pdRouter,
       pdTransport: recipe.model?.smg_grpc && get("pd_transport") === "grpc" ? "grpc" : "http",
       dcp: dcp >= 1 ? dcp : null,
-      pdConnector: pcpDeployment?.connector ?? instanceTransfer?.connector ?? pdConnector,
+      pdConnector: pcpDeployment?.connector ?? pdConnector,
       decodeOptions,
+      poolInputs,
       linked,
       out: applied,
     },
   );
   if (applied.pdNodes) {
     pdNodes = applied.pdNodes;
-    if (applied.decodeModeReason) note("decode_mode", get("decode_mode"), pdNodes.decode.parallelism, applied.decodeModeReason);
-    for (const role of Object.keys(applied.restoredNodes)) {
-      note(`${role}_nodes`, get(`${role}_nodes`), pdNodes[role].nodes, "incompatible with the declared parallel layout");
-    }
-  }
-  for (const role of ["prefill", "decode"]) {
-    const group = rendering?.[role];
-    const instance = pdNodes?.[role]?.instance ?? null;
-    note(`${role}_instance`, get(`${role}_instance`), instance,
-      !pdNodes ? "only available with `strategy=pd_cluster`"
-        : instance == null ? `only available when the preset declares ${role} instances` : "outside the preset's instance list");
-    if (pdNodes && !sharedNode && group?.currentNode != null) {
-      pdNodes[role].rank = group.currentNode;
-      note(`${role}_rank`, get(`${role}_rank`), group.currentNode,
-        applied.restoredNodes?.[role] ? "outside the restored node count"
-          : group.instances ? "outside the selected instance's node ranks" : `outside the ${role} pool's node ranks`);
+    for (const role of ["prefill", "decode"]) {
+      if (rendering?.pd_launch) {
+        for (const [param, field] of [["nodes", "nodes"], ["mode", "parallelism"], ["rank", "rank"]]) {
+          note(role + "_" + param, get(role + "_" + param), pdNodes[role][field], "fixed by the pool preset");
+        }
+      } else if (role === "decode") note("decode_mode", get("decode_mode"), pdNodes.decode.parallelism, applied.decodeModeReason);
     }
   }
   if (sharedNode) {
-    const reason = "incompatible with the preset's single shared node";
+    const reason = "the preset places both pools on one shared node";
     note("nodes", get("nodes"), 1, reason);
     for (const role of ["prefill", "decode"]) {
       note(`${role}_nodes`, get(`${role}_nodes`), 1, reason);
@@ -934,32 +900,30 @@ export function resolveSelection(recipe, query, strategies, taxonomy) {
         note(`${role}_mode`, get(`${role}_mode`), pdNodes[role].parallelism, "not supported by the selected shared-node layout");
       }
     }
-  } else if (pdNodes) {
-    if (pcpDeployment) note("prefill_mode", get("prefill_mode"), pdNodes.prefill.parallelism, "not supported by the selected Prefill layout");
+  } else if (pcpDeployment) {
+    note("prefill_mode", get("prefill_mode"), pdNodes.prefill.parallelism, "not supported by the selected Prefill layout");
     for (const role of ["prefill", "decode"]) {
-      const usesDevices = selectedDeviceRoles.includes(role);
-      const requested = get(`${role}_nodes`);
-      if (!applied.restoredNodes?.[role]) {
-        note(`${role}_nodes`, requested, pdNodes[role].nodes, pdNodeCountReason(requested, pdNodes[role].nodes, usesDevices));
-      }
-      if (fixedRoleModes[role] && !(role === "prefill" && pcpDeployment)) {
-        note(`${role}_mode`, get(`${role}_mode`), fixedRoleModes[role], "fixed by the selected DP topology");
-      } else if (usesDevices && !pcpDeployment) {
-        note(`${role}_mode`, get(`${role}_mode`), pdNodes[role].parallelism, "not supported by the selected devices per node");
-      }
+      note(`${role}_nodes`, get(`${role}_nodes`), pdNodes[role].nodes, "outside the dedicated pool layout");
+    }
+  } else {
+    for (const role of selectedDeviceRoles ?? []) {
+      note(`${role}_nodes`, get(`${role}_nodes`), pdNodes[role].nodes, "the selected devices per node must cover the pool's GPU minimum");
+      note(`${role}_mode`, get(`${role}_mode`), pdNodes[role].parallelism, "not supported by the selected devices per node");
     }
   }
   note("kv_offload", kvReq || applied.unavailableKvOffload, applied.kvOffload || "off", pcpDeployment
-    ? (pcpDeployment.router === "ascend" ? "unavailable with the preset's Ascend PCP transfer configuration" : "not yet validated with native PCP and NIXL")
+    ? (pcpDeployment.router === "ascend" ? "not yet validated with Ascend PCP and direct Mooncake transfer" : "not yet validated with native PCP and NIXL")
     : "not available for this hardware and strategy");
   note("frontend", get("frontend"), applied.frontend ?? frontend, "not supported by this recipe or variant");
   if (strategy === "pd_cluster" && rendering) note("pd_router", get("pd_router"), applied.pdRouter,
-    rendering.router_unavailable_reason || (instanceTransfer ? "incompatible with the selected instance layout" : pcpDeployment
-      ? "incompatible with the selected PCP deployment" : layoutRouters && !layoutRouters.includes(pdRouter)
-        ? "incompatible with the selected DP topology" : "not available for this hardware or configuration"));
-  if (pcpDeployment || instanceTransfer) {
-    note("pd_connector", get("pd_connector"), applied.pdConnector,
-      instanceTransfer ? "incompatible with the selected instance layout" : "incompatible with the selected PCP deployment");
+    rendering.router_unavailable_reason || (pcpDeployment
+      ? "incompatible with the selected PCP deployment" : "not available for this hardware or configuration"));
+  if (rendering?.pd_launch) {
+    note("nodes", get("nodes"), applied.nodeCount, "physical hosts declared by the pool preset");
+    note("pd_connector", get("pd_connector"), applied.pdConnector, "fixed by the pool preset");
+    note("dcp", get("dcp"), 1, "fixed by the pool preset");
+  } else if (pcpDeployment) {
+    note("pd_connector", get("pd_connector"), applied.pdConnector, "incompatible with the selected PCP deployment");
   } else if (get("pd_connector") === "mooncake_ascend") {
     note("pd_connector", "mooncake_ascend", applied.pdConnector, "requires an active Ascend PD preset and compatible router");
   }

@@ -32,6 +32,17 @@ function shellQuote(value) {
     : `'${str.replace(/'/g, "'\\''")}'`;
 }
 
+// These examples run in the proxy container, where loopback reaches the staged service.
+export function poolClients(recipe, result, poolInputs = {}) {
+  const argv = result.prefill.instances[0].serve_argv;
+  const servedName = argv.indexOf("--served-model-name");
+  const client = recipe.client || { endpoint: "/v1/chat/completions",
+    request_body: { messages: [{ role: "user", content: "Hello" }], max_tokens: 16 },
+    benchmark: { backend: "openai-chat", dataset_name: "random" } };
+  return renderJsonClient({ client, modelId: servedName < 0 ? argv[2] : argv[servedName + 1],
+    host: poolInputs["hosts." + result.router.host + ".address"] || "localhost", port: String(result.router.port) });
+}
+
 /** null preserves the legacy text and Omni paths for recipes without client. */
 export function renderRecipeClients(recipe, variantKey, result, endpoints = {}) {
   const client = recipe.client;

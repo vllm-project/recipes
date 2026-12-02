@@ -56,18 +56,22 @@
 // topology together with its flags.
 
 import { envToExports } from "./env-format.js";
-import { validatePdInstanceDelta } from "./pd-instances.js";
+import { isAscendPoolOption, validateAscendPoolLaunch } from "./ascend-pool-launch.js";
+export { isAscendPoolOption } from "./ascend-pool-launch.js";
 
 export const BASELINE = "baseline";
 const ROLES = ["prefill", "decode"];
-const PARALLEL_WIDTHS = ["dp", "tp", "pp", "pcp"];
-const STANDALONE_LAYOUT_STRATEGIES = [
-  "single_node_tp", "single_node_tep", "single_node_dep",
-  "multi_node_tp", "multi_node_tep", "multi_node_dep", "multi_node_tp_dp", "multi_node_tp_pp",
-];
 
-export function supportsInstanceTopology(strategyName) {
-  return STANDALONE_LAYOUT_STRATEGIES.includes(strategyName);
+// Pool instances own the physical host and mask. A role-level mask or
+// shared_node would introduce a second allocation for the same processes.
+export function validatePoolPreset(preset, hardware) {
+  if (preset.shared_node) throw new RangeError("shared_node cannot allocate devices for a pd_launch preset");
+  for (const role of ROLES) {
+    if (preset.roles?.[role]?.devices !== undefined) {
+      throw new RangeError(`roles.${role}.devices conflicts with pd_launch; set devices on its instances`);
+    }
+  }
+  validateAscendPoolLaunch(preset, hardware);
 }
 
 const presetApplies = (p, hwId, strategyName, variantKey) =>
@@ -83,6 +87,20 @@ export function matchingPresets(recipe, hwId, strategyName, variantKey) {
     ...all.filter(([, p]) => p.strategy),
     ...all.filter(([, p]) => !p.strategy),
   ].map(([key, p]) => ({ key, ...p }));
+}
+
+export function matchingPoolPresets(recipe, hwId, strategyName, variantKey, backend) {
+  return matchingPresets(recipe, hwId, strategyName, variantKey)
+    .filter((p) => p.pd_launch && isAscendPoolOption(p.select?.kv_offload)
+      && (!backend || backend === p.select.kv_offload));
+}
+
+// Preserve an explicitly chosen matching preset. An ambiguous backend on its
+// own needs a preset pick; YAML insertion order must not decide the deployment.
+export function poolPresetForSelection(recipe, hwId, strategyName, variantKey, backend, presetPick) {
+  const options = matchingPoolPresets(recipe, hwId, strategyName, variantKey, backend);
+  if (presetPick && options.some((p) => p.key === presetPick)) return presetPick;
+  return options.length === 1 ? options[0].key : null;
 }
 
 /**
@@ -134,7 +152,7 @@ function mergeDelta(a = {}, b = {}) {
   if (env) out.env = env;
   if (remove) out.remove_args = remove;
   if (json) out.json_args = json;
-  for (const k of ["nodes", "parallelism", ...PARALLEL_WIDTHS, "data_parallel_lb", "devices", "instances"]) if (b[k] !== undefined) out[k] = b[k];
+  for (const k of ["nodes", "parallelism", "tp", "pp", "pcp", "data_parallel_lb", "devices"]) if (b[k] !== undefined) out[k] = b[k];
   return out;
 }
 
@@ -159,12 +177,9 @@ export function effectivePreset(preset, pointKey, inheritedRoleMode, hardwareDev
       const baseRole = preset.roles?.[role];
       const pointRole = pt.roles?.[role];
       const merged = mergeDelta(baseRole, pointRole);
-      // Switching to one shared host discards the dedicated layout. Preserve
-      // explicit point fields so validation can report conflicting declarations.
-      if (changesSharing && out.shared_node) {
-        if (pointRole?.devices === undefined) delete merged.devices;
-        if (pointRole?.instances === undefined) delete merged.instances;
-      }
+      // A shared point derives both device lists from the host. Keep an explicit
+      // list on the point so validation can report the incompatible declaration.
+      if (changesSharing && out.shared_node && pointRole?.devices === undefined) delete merged.devices;
       if (baseRole?.tp != null && pointRole?.tp === undefined) {
         // TP/TEP widths qualify a particular pool; DEP widths apply per rank.
         const mode = baseRole.parallelism ?? inheritedRoleMode?.(role);
@@ -274,16 +289,10 @@ export function withPreset(recipe, key, hwId, strategyName, opts = {}) {
   if (!raw || !presetApplies(raw, hwId, strategyName, opts.variantKey)) return recipe;
   const p = opts.effectivePreset ?? effectivePreset(raw, opts.point);
   const so = { ...(recipe.strategy_overrides?.[strategyName] || {}) };
-  if (p.dp !== undefined) {
-    for (const width of PARALLEL_WIDTHS) {
-      if (p[width] !== undefined) so[width] = mountKeyed(so[width], hwId, p[width]);
-    }
-  } else {
-    if (p.pcp !== undefined && (strategyName === "single_node_tp" || strategyName === "multi_node_tp")) {
-      so.pcp = mountKeyed(so.pcp, hwId, p.pcp);
-    }
-    if (p.tp !== undefined && strategyName === "multi_node_tp") so.tp = mountKeyed(so.tp, hwId, p.tp);
+  if (p.pcp !== undefined && (strategyName === "single_node_tp" || strategyName === "multi_node_tp")) {
+    so.pcp = mountKeyed(so.pcp, hwId, p.pcp);
   }
+  if (p.tp !== undefined && strategyName === "multi_node_tp") so.tp = mountKeyed(so.tp, hwId, p.tp);
   so.hardware_overrides = { ...(so.hardware_overrides || {}) };
   so.hardware_overrides[hwId] = mountLayer(so.hardware_overrides[hwId], p);
   const ops = { all: argOps(p), roles: {} };
@@ -291,7 +300,7 @@ export function withPreset(recipe, key, hwId, strategyName, opts = {}) {
     const r = { ...(so[role] || {}) };
     r.hardware_overrides = { ...(r.hardware_overrides || {}) };
     r.hardware_overrides[hwId] = mountLayer(r.hardware_overrides[hwId], delta);
-    for (const k of ["nodes", "parallelism", ...PARALLEL_WIDTHS, "data_parallel_lb"]) {
+    for (const k of ["nodes", "parallelism", "tp", "pp", "pcp", "data_parallel_lb"]) {
       const v = mountKeyed(r[k], hwId, delta?.[k]);
       if (v !== undefined) r[k] = v;
     }
@@ -466,6 +475,18 @@ export function validatePresets(recipe, taxonomy, strategyIds, kvStoreIds = [], 
       if (!recipe.variants?.[v]) errors.push(`${where}.variants: no variant "${v}"`);
     }
     const isPd = p.strategy === "pd_cluster";
+    if (p.pd_launch || isAscendPoolOption(p.select?.kv_offload)) {
+      if (!isPd || taxonomy?.hardware_profiles?.[p.hardware]?.brand !== "Huawei"
+          || p.select?.pd_router !== "ascend" || p.select?.pd_connector !== "mooncake_ascend"
+          || !isAscendPoolOption(p.select?.kv_offload) || !p.pd_launch) {
+        errors.push(`${where}: pd_launch requires a Huawei pd_cluster preset, Ascend router, Mooncake PD connector and an Ascend Store backend`);
+      }
+      if (p.default || !p.variants?.length) errors.push(`${where}: fixed pool layouts must be opt-in and name the qualified variants`);
+      if (p.pd_launch) {
+        try { validatePoolPreset(p, taxonomy?.hardware_profiles?.[p.hardware]); }
+        catch (error) { errors.push(`${where}.pd_launch: ${error.message}`); }
+      }
+    }
     if (p.roles && !isPd) errors.push(`${where}.roles: only a pd_cluster preset has roles`);
     if (p.data_parallel_lb !== undefined && !["multi_node_tp_dp", "multi_node_dep"].includes(p.strategy)) {
       errors.push(`${where}.data_parallel_lb: specify a multi_node_tp_dp or multi_node_dep strategy`);
@@ -476,15 +497,13 @@ export function validatePresets(recipe, taxonomy, strategyIds, kvStoreIds = [], 
       else seenDefault.set(slot, key);
     }
     const checkDelta = (d, at) => {
+      if ((d.instances || d.rank_arg) && !p.pd_launch) errors.push(`${at}: instances and rank_arg require pd_launch`);
       if (recipe.model?.install?.docker === false && presetImage(d?.image)?.vllm) {
         errors.push(`${at}.image: cannot pin a vLLM image when model.install.docker is false`);
       }
-      if (Array.isArray(d?.remove_args)) {
-        const added = new Set(Array.isArray(d.args) ? d.args.map(normFlag) : []);
-        for (const f of d.remove_args) {
-          if (!String(f).startsWith("--")) errors.push(`${at}.remove_args: "${f}" is not a --flag`);
-          if (added.has(normFlag(f))) errors.push(`${at}: ${f} is both added and removed`);
-        }
+      for (const f of d?.remove_args || []) {
+        if (!String(f).startsWith("--")) errors.push(`${at}.remove_args: "${f}" is not a --flag`);
+        if ((d.args || []).map(normFlag).includes(normFlag(f))) errors.push(`${at}: ${f} is both added and removed`);
       }
       for (const [f, edit] of Object.entries(d?.json_args || {})) {
         if (!f.startsWith("--")) errors.push(`${at}.json_args: "${f}" is not a --flag`);
@@ -517,24 +536,15 @@ export function validatePresets(recipe, taxonomy, strategyIds, kvStoreIds = [], 
       }
     };
     const gpus = taxonomy?.hardware_profiles?.[p.hardware]?.gpu_count;
-    const checkWidths = (d, at) => {
-      if (d.dp !== undefined) {
-        if (!supportsInstanceTopology(p.strategy)) {
-          errors.push(`${at}.dp: select a standalone TP, TEP or DP serving strategy for this topology`);
-        }
-        return;
-      }
-      if (d.pp !== undefined) errors.push(`${at}.pp: set dp to declare a standalone parallel layout`);
+    const checkTopology = (d, at) => {
       for (const field of ["tp", "pcp"]) {
-        if (d[field] === undefined) continue;
+        if (d?.[field] === undefined) continue;
         if (p.strategy !== "single_node_tp" && p.strategy !== "multi_node_tp") {
-          errors.push(`${at}.${field}: only a single_node_tp or multi_node_tp preset sets ${field} without dp`);
+          errors.push(`${at}.${field}: only a single_node_tp or multi_node_tp preset sets ${field}`);
         } else if (p.strategy === "single_node_tp" && gpus && d[field] > gpus) {
           errors.push(`${at}.${field}: ${d[field]} exceeds ${p.hardware}'s ${gpus} GPUs`);
         }
       }
-    };
-    const checkTopology = (d, at) => {
       if (d?.select?.nodes !== undefined && !String(p.strategy || "").startsWith("multi_node_")) {
         errors.push(`${at}.select.nodes: only a multi_node_* preset sets the node count`);
       }
@@ -558,20 +568,8 @@ export function validatePresets(recipe, taxonomy, strategyIds, kvStoreIds = [], 
       for (const [role, d] of Object.entries(delta.roles || {})) {
         const rolePath = `${at}.roles.${role}`;
         checkDelta(d, rolePath);
-        const dp = d?.dp ?? p.roles?.[role]?.dp;
-        const mode = d?.parallelism ?? p.roles?.[role]?.parallelism;
-        if (dp > 1 && mode && mode !== "dep") errors.push(`${rolePath}.dp: DP > 1 requires parallelism: dep`);
+        if (delta !== p && (d.instances || d.rank_arg)) errors.push(`${rolePath}: define the launch instances and rank mode on the preset`);
         if (d?.pcp > 1 && role !== "prefill") errors.push(`${rolePath}.pcp: only the prefill pool sets pcp`);
-        if (Array.isArray(d?.instances)) {
-          if (delta.shared_node ?? p.shared_node) {
-            errors.push(`${rolePath}.instances: independent instances require dedicated nodes`);
-          }
-          d.instances.forEach((instance, index) => {
-            const instancePath = `${rolePath}.instances[${index}]`;
-            checkDelta(instance, instancePath);
-            for (const error of validatePdInstanceDelta(instance)) errors.push(`${instancePath}: ${error}`);
-          });
-        }
         if (d?.devices === undefined) continue;
         if (delta.shared_node ?? p.shared_node) {
           errors.push(`${rolePath}.devices: shared_node assigns this role's devices automatically`);
@@ -608,14 +606,19 @@ export function validatePresets(recipe, taxonomy, strategyIds, kvStoreIds = [], 
     checkSelect(p.select, `${where}.select`);
     checkRoles(p, where);
     const points = presetPoints(p);
-    if (!points.length) checkWidths(p, where);
     if (points.filter((pt) => pt.default).length > 1) errors.push(`${where}.points: more than one default point`);
     for (const pt of points) {
       const at = `${where}.points.${pt.key}`;
+      if (isAscendPoolOption(pt.select?.kv_offload) && !p.pd_launch) errors.push(`${at}: select the Ascend pool on the preset`);
+      if (p.pd_launch) {
+        const active = effectivePreset(p, pt.key, undefined, gpus);
+        if (active.select.kv_offload !== p.select?.kv_offload) errors.push(`${at}: a pool point must keep its preset backend`);
+        try { validatePoolPreset(active, taxonomy?.hardware_profiles?.[p.hardware]); }
+        catch (error) { errors.push(`${at}.pd_launch: ${error.message}`); }
+      }
       if (pt.roles && !isPd) errors.push(`${at}.roles: only a pd_cluster preset has roles`);
       checkDelta(pt, at);
       checkCompanions(pt, at);
-      checkWidths({ ...p, ...pt }, at);
       checkTopology(pt, at);
       checkSelect(pt.select, `${at}.select`);
       checkRoles(pt, at);
