@@ -46,7 +46,7 @@ export function CopyPage({ hfId, labels }) {
 
   async function copyPage() {
     track("copy_page", { action: "copy", hfId });
-    const text = fetch(mdPath).then((r) => {
+    const text = sel?.copyMarkdown ? Promise.resolve().then(sel.copyMarkdown) : fetch(mdPath).then((r) => {
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       return r.text();
     });
@@ -81,7 +81,7 @@ export function CopyPage({ hfId, labels }) {
       `Deploy ${hfId} with vLLM on this machine, following this recipe${summary ? ` (rendered for ${summary})` : ""}:`,
       `${window.location.origin}${mdPath}`,
       "",
-      "Fetch it, check that the GPUs here match that configuration, then run the commands under \"Install\" and \"Serve\". "
+      (sel?.copyMarkdown ? "Use the prepared model containers and follow the preflight and launch stages under \"Serve\". " : "Fetch it, check that the GPUs here match that configuration, then run the commands under \"Install\" and \"Serve\". ")
         + "If the hardware differs, change the URL's query string (the recipe lists the options under \"Other configurations\") and fetch it again.",
     ].join("\n");
     try {
