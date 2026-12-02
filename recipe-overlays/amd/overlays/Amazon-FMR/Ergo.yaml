@@ -50,12 +50,12 @@ variants:
       VLLM_ENGINE_READY_TIMEOUT_S: "3600"
     install:
       docker:
-        command: "docker pull haihub007/vllm-rocm-ergo-day0@sha256:0da458e2e44cba78d3414ecc6d9b1531a05b1a12eee88bf28ec06c6a15913724"
-        note: "This pinned ROCm image contains the Ergo model implementation and AITER MXFP4 patch."
+        command: "docker pull vllm/vllm-openai-rocm:amazon-fmr-ergo"
+        note: "Use the dedicated vLLM ROCm image for Ergo."
       pip: false
     hardware_overrides:
       mi350x:
-        docker_image: "haihub007/vllm-rocm-ergo-day0@sha256:0da458e2e44cba78d3414ecc6d9b1531a05b1a12eee88bf28ec06c6a15913724"
+        docker_image: "vllm/vllm-openai-rocm:amazon-fmr-ergo"
 
 strategy_hardware:
   single_node_dep:
