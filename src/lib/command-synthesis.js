@@ -581,6 +581,55 @@ function transferConnectorOf(args) {
   return transferConfigOf(args)?.kv_connector ?? null;
 }
 
+// Reserve deterministic local listeners from the final worker config. A custom
+// module takes precedence over the built-in connector with the same name.
+function reserveTransferPorts(config, role, meta, env, reserve) {
+  if (!config || config.kv_connector_module_path) return;
+  const { kv_connector: name, kv_role: kvRole, kv_connector_extra_config: extra } = config;
+  if (name === "MultiConnector") {
+    if (Array.isArray(extra?.connectors)) {
+      for (const child of extra.connectors) reserveTransferPorts(child, role, meta, env, reserve);
+    }
+    return;
+  }
+  if (name === "NixlConnector") {
+    reserve(`${role} NIXL side-channel`, Number(env.VLLM_NIXL_SIDE_CHANNEL_PORT ?? 5600), meta.dpSize);
+    return;
+  }
+  if (name === "MooncakeConnector") {
+    // Native vLLM starts one local bootstrap server on the sending side
+    // unless the recipe supplies a separately managed bootstrap endpoint.
+    if ((kvRole === "kv_producer" || kvRole === "kv_both") && extra?.bootstrap_server_address == null) {
+      reserve(`${role} Mooncake bootstrap`, Number(env.VLLM_MOONCAKE_BOOTSTRAP_PORT ?? 8998), 1);
+    }
+    return;
+  }
+
+  // Ascend pull serves producer metadata at kv_port + world size, one
+  // scheduler per DP rank. Layerwise push serves it on the consumer, which
+  // also binds a completion port for every worker. V1/Hybrid producers
+  // serve handshakes from their workers directly.
+  const push = name === "MooncakePushConnector" || (name === "MooncakeConnectorV2" && extra?.use_layerwise);
+  const pull = name === "MooncakePullConnector" || (name === "MooncakeConnectorV2" && !push);
+  // Ascend's base scheduler requires exactly one transfer direction; a
+  // MultiConnector child has its own KVTransferConfig, including its role.
+  if ((pull || push) && kvRole !== "kv_producer" && kvRole !== "kv_consumer") {
+    throw new RangeError(`PD shared_node: ${role} ${name} requires kv_role to be kv_producer or kv_consumer.`);
+  }
+  const pushConsumer = push && kvRole === "kv_consumer";
+  const workerListener = pushConsumer || (kvRole === "kv_producer" && (name === "MooncakeHybridConnector" || name === "MooncakeConnectorV1"));
+  const schedulerListener = pushConsumer || (pull && kvRole === "kv_producer");
+  if (!workerListener && !schedulerListener) return;
+
+  const base = Number(config.kv_port ?? 14579); // vLLM KVTransferConfig default
+  if (!Number.isInteger(base) || base < 1 || base > 65535) {
+    throw new RangeError(`PD shared_node: ${role} ${name} kv_port must be an integer in 1..65535.`);
+  }
+  const workers = meta.tp * meta.pp * meta.pcp * meta.dpSize;
+  if (workerListener) reserve(`${role} ${name} worker`, base, workers);
+  if (schedulerListener) reserve(`${role} ${name} scheduler`, base + workers, meta.dpSize);
+}
+
 export class IncompatibleDecodeTp extends RangeError {}
 
 // Check the actual transfer configs after all role/preset edits. Extra KV
@@ -1729,7 +1778,7 @@ function dynamoParserArgs(args, config, warnings) {
 // The renderer's own address placeholders. Inside a quoted value (a
 // connector's JSON naming the router or this node) they are spliced out of the
 // single quotes so bash still expands them; any other `$` stays literal.
-const ADDRESS_PLACEHOLDER = /(\$(?:ROUTER_HOST|ROUTER_PORT|HEAD_IP|(?:PREFILL|DECODE)_NODE_\d+)(?![A-Za-z0-9_]))/;
+const ADDRESS_PLACEHOLDER = /(\$(?:ROUTER_HOST|ROUTER_PORT|HEAD_IP|PD_WORKER_HOST|(?:PREFILL|DECODE)_NODE_\d+)(?![A-Za-z0-9_]))/;
 
 function shellQuote(s) {
   if (typeof s !== "string" || s.length === 0) return s;
@@ -1976,10 +2025,10 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
     }
     nodeCount = 1;
   }
-  const roleHost = (role, index = 1) => sharedNode ? "$PREFILL_NODE_1" : `$${role.toUpperCase()}_NODE_${index}`;
+  const roleHost = (role, index = 1) => sharedNode ? "$PD_WORKER_HOST" : `$${role.toUpperCase()}_NODE_${index}`;
   // Recipe args, connector JSON and environment values can embed the role host.
   const sharedHost = (value) => typeof value === "string"
-    ? value.replace(/\$(?:PREFILL|DECODE)_NODE_\d+\b|\$\{(?:PREFILL|DECODE)_NODE_\d+\}/g, "$PREFILL_NODE_1") : value;
+    ? value.replace(/\$(?:PREFILL|DECODE)_NODE_\d+\b|\$\{(?:PREFILL|DECODE)_NODE_\d+\}/g, "$PD_WORKER_HOST") : value;
   const totalGpus = gpuCount * Math.max(1, nodeCount);
   const nativePcpDeclaration = nativeParallelSize(recipe, strategyName, "pcp", hwProfile, hwProfileId);
   const nativePcp = nativePcpDeclaration ?? 1;
@@ -3169,10 +3218,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
       for (const [role, meta, args, env] of [
         ["prefill", pMeta, prefillArgs, prefillEnv], ["decode", dMeta, decodeArgs, decodeEnv],
       ]) {
-        // NIXL adds the local DP index to the side-channel base port.
-        if (transferConnectorOf(args) === "NixlConnector") {
-          reserve(`${role} NIXL side-channel`, Number(env.VLLM_NIXL_SIDE_CHANNEL_PORT ?? 5600), meta.dpSize);
-        }
+        reserveTransferPorts(rawTransferConfigOf(args), role, meta, env, reserve);
         const rpc = lastFlagValue(args, "--data-parallel-rpc-port");
         if (meta.parallelism === "dep" && rpc != null) {
           reserve(`${role} DP RPC`, Number(rpc), 1);

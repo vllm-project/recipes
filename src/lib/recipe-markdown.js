@@ -61,7 +61,7 @@ function serveSection(r) {
   if (r.deploy_type === "pd_cluster") {
     const mc = r.mooncake;
     out.push(`Disaggregated prefill/decode${r.pd_connector ? ` (KV transfer: \`${r.pd_connector}\`)` : ""}. ${mc || r.infra ? "Start in this order" : "Start both pools, then the router"}.`);
-    if (r.shared_node) out.push("", "Run Prefill and Decode in separate shells on the same host, `$PREFILL_NODE_1`.");
+    if (r.shared_node) out.push("", "Run Prefill and Decode in separate shells on the same host, `$PD_WORKER_HOST`.");
     const step = (title, description, command) => {
       out.push("", `### ${title}`, "");
       if (description) out.push(description, "");

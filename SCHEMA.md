@@ -697,7 +697,7 @@ node; it is not a command to repeat unchanged on every node.
 Set `shared_node: true` on a `pd_cluster` preset or point when both roles
 run on one physical host. NVIDIA, AMD and Huawei hardware profiles with an even
 number of devices (at least two) support this layout. Prefill uses the first half of the local device IDs
-and Decode uses the second half. Both roles use the same host address.
+and Decode uses the second half. Both roles use the host address `$PD_WORKER_HOST`.
 Omit `roles.<role>.nodes` or set it to `1`.
 
 ```yaml
@@ -718,6 +718,17 @@ Decode uses devices 8–15 for four TP2 replicas. Synthesis sets each role's
 device mask. Give the roles disjoint listening ports on the shared host. An Ascend
 external DEP pool uses consecutive HTTP ports starting at its final `--port`,
 one per local rank. An internal DEP pool serves one HTTP endpoint.
+
+For Ascend Mooncake, `kv_port` is a base port. In V2 pull mode the producer
+binds one scheduler port per DP rank, starting at `kv_port + TP × PP × PCP × DP`.
+In the A3 example above, a Prefill `kv_port` of 36000 makes port 36008
+unavailable for Decode HTTP. Hybrid producers use worker ports starting at
+`kv_port`. On runtimes that support layerwise push, the consumer binds its
+worker ports followed by its scheduler ports. The shared-node check compares
+these listeners with the HTTP, DP RPC and connector ports on the same host.
+Native vLLM Mooncake uses its local bootstrap port when it starts a bootstrap
+server. An externally managed bootstrap endpoint does not reserve a worker port.
+
 A point inherits `shared_node` and can set it to `false` to use
 dedicated nodes. When a point switches between shared and dedicated nodes,
 TP/TEP derives its width from the new allocation unless the point supplies
@@ -725,27 +736,27 @@ TP/TEP derives its width from the new allocation unless the point supplies
 
 ### Select devices on dedicated PD nodes
 
-When each role has its own hosts, a preset or point may set
-`roles.<role>.devices` to an ordered list of local device IDs. Each node in
-that role uses the same list. A role without a list uses its node's full
-device count. For example, this preset uses four of the 16 NPUs on each of
-two A3 hosts:
+When each role has its own hosts, `roles.<role>.devices` records the local
+device IDs on which that role's configuration was qualified. Each node in the
+role uses the IDs in the declared order. A role without a list uses its node's
+full device count.
+
+For example, the DeepSeek-V4.1-Flash `gb300_agentx_pd` preset runs its
+Prefill pool on GPUs 0 and 1 of a four-GPU GB300 tray. Its device mask and
+two data-parallel size flags can be expressed with the following role topology.
+The other role settings and operating points come from the
+[source preset](https://github.com/vllm-project/vllm/blob/760b17929490a339d05de5bbe52311d22c419875/recipes/models/deepseek-ai/DeepSeek-V4.1-Flash.yaml#L1749).
 
 ```yaml
-presets:
-  a3_dedicated_pd:
-    label: Four NPUs per role
-    hardware: ascend_910c
-    strategy: pd_cluster
-    shared_node: false
-    select: { pd_router: ascend, pd_connector: mooncake_ascend }
-    roles:
-      prefill: { nodes: 1, devices: [0, 2, 4, 6], parallelism: tp }
-      decode: { nodes: 1, devices: [0, 2, 4, 6], parallelism: dep, tp: 2 }
+# Excerpt from presets.gb300_agentx_pd, using the structured device list
+roles:
+  prefill: { nodes: 1, parallelism: dep, devices: [0, 1] }
+  decode: { nodes: 4, parallelism: dep }
 ```
 
-Prefill uses TP4 on its host. Decode runs two TP2 replicas on its own host.
-The IDs may overlap across hosts. Each list must contain at least one ID,
+Prefill uses TP1 with two local DP ranks. Decode uses all four GPUs per tray,
+giving it 16 ranks on four trays or 32 when a point selects eight trays.
+Device IDs may overlap across hosts. Each list must contain at least one ID,
 with unique integers from zero through the hardware's device count minus one.
 NVIDIA, AMD and Huawei profiles support per-role device masks. On Ascend the
 worker Docker commands also mount the selected NPUs.

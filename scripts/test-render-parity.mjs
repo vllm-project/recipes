@@ -94,8 +94,8 @@ test("a shared PD point locks old node and rank links to the topology published 
   });
   const page = "https://example.org/test/Ascend-PD";
   const md = selectionMarkdown(recipe, resolved, { strategies, taxonomy, urls: { page, json: page + ".json" } });
-  assert.match(md, /same host, `\$PREFILL_NODE_1`/);
-  assert.doesNotMatch(md, /\$DECODE_NODE_1/);
+  assert.match(md, /same host, `\$PD_WORKER_HOST`/);
+  assert.doesNotMatch(md, /\$(?:PREFILL|DECODE)_NODE_1/);
   for (const role of ["prefill", "decode"]) {
     assert.ok(md.includes(staticRendering[role].command));
     assert.ok(md.includes(staticRendering[role].docker_command));

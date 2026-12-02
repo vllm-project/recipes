@@ -3435,7 +3435,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
                   </div>
                 )}
                 <span className="text-xs text-muted-foreground tabular-nums">
-                  {sharedNode ? <>1 shared node · <code>{effectiveEndpoints.PREFILL_NODE_1 || "$PREFILL_NODE_1"}</code></> : <>
+                  {sharedNode ? <>1 shared node · <code>{effectiveEndpoints.PD_WORKER_HOST || "$PD_WORKER_HOST"}</code></> : <>
                     total {effPdPrefillNodes * prefillPerNode + effPdDecodeNodes * decodePerNode} GPUs
                     · {effPdPrefillNodes + effPdDecodeNodes} node{effPdPrefillNodes + effPdDecodeNodes === 1 ? "" : "s"}
                   </>}
@@ -3750,7 +3750,7 @@ function EndpointInput({ label, hint, value, onChange }) {
 function endpointHintFor(name) {
   if (name.endsWith("_DP_RPC_PORT")) return "12345";
   if (name.endsWith("_PORT")) return "port";
-  if (/^(?:PREFILL|DECODE)_NODE_\d+$/.test(name)) return "host";
+  if (name === "PD_WORKER_HOST" || /^(?:PREFILL|DECODE)_NODE_\d+$/.test(name)) return "host";
   if (/^VLLM_INSTANCE_\d+$/.test(name)) return "10.0.0.x";
   if (name === "MOONCAKE_MASTER_IP") return "10.0.0.1";
   if (name.endsWith("_IP")) return "10.0.0.1";
