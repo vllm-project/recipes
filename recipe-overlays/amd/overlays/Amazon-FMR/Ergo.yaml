@@ -1,30 +1,34 @@
 meta:
   hardware:
     mi350x: verified
+    mi355x: supported
 
 features:
   tool_calling:
     hardware_overrides:
-      mi350x:
+      mi350x: &rocm_tool_calling
         args: ["--enable-auto-tool-choice", "--tool-call-parser", "ergo"]
+      mi355x: *rocm_tool_calling
   spec_decoding:
     hardware_overrides:
-      mi350x:
+      mi350x: &rocm_dspark
         args:
           - "--speculative-config"
           - '{"method":"dspark","model":"Amazon-FMR/Ergo-dspark","num_speculative_tokens":6,"attention_backend":"TRITON_ATTN","draft_sample_method":"probabilistic","rejection_sample_method":"block"}'
+      mi355x: *rocm_dspark
 
 hardware_opt_in_features:
   mi350x: [spec_decoding]
+  mi355x: [spec_decoding]
 
 variants:
   mxfp4_rocm:
     label: "MXFP4 (ROCm)"
     precision: mxfp4
-    supported_hardware: [mi350x]
+    supported_hardware: [mi350x, mi355x]
     supported_frontends: [python]
     vram_minimum_gb: 980
-    description: "The Ergo MXFP4 checkpoint on eight MI350X GPUs, with BF16 activations for the AITER experts."
+    description: "The Ergo MXFP4 checkpoint on eight MI350X or MI355X GPUs, with BF16 activations for the AITER experts."
     tp: 8
     base_args:
       - "--max-model-len"
@@ -52,24 +56,27 @@ variants:
         note: "Use the dedicated vLLM ROCm image for Ergo."
       pip: false
     hardware_overrides:
-      mi350x:
+      mi350x: &rocm_image
         docker_image: "vllm/vllm-openai-rocm:amazon-fmr-ergo"
+      mi355x: *rocm_image
 
 strategy_hardware:
   single_node_dep:
     mi350x: supported
+    mi355x: supported
   multi_node_dep:
     mi350x: unsupported
+    mi355x: unsupported
 
 notes:
-  - title: "Ergo on AMD Instinct MI350X"
+  - title: "Ergo on AMD Instinct MI350X and MI355X"
     when:
-      hardware: [mi350x]
+      hardware: [mi350x, mi355x]
     body: |
-      The verified layouts use one node with eight MI350X GPUs, EP8 experts, the Python frontend, and a configured context of 65,536 tokens. Tensor + Expert Parallel uses TP8 attention. Data + Expert Parallel uses eight data-parallel ranks, with the sequence limit applied per rank. Global-attention layers use FP8 KV cache, while sliding-window layers use BF16. Allow about 626 GB for the checkpoint and another 6 GB for the optional DSpark draft. See the [ROCm build and test results](https://github.com/andyluo7/ergo).
-  - title: "DSpark on MI350X"
+      Both profiles use one eight-GPU node, EP8 experts, the Python frontend, and a configured context of 65,536 tokens. Tensor + Expert Parallel uses TP8 attention. Data + Expert Parallel uses eight data-parallel ranks, with the sequence limit applied per rank. Global-attention layers use FP8 KV cache, while sliding-window layers use BF16. Allow about 626 GB for the checkpoint and another 6 GB for the optional DSpark draft. The [ROCm build and test results](https://github.com/andyluo7/ergo) cover MI350X.
+  - title: "DSpark on MI350X and MI355X"
     when:
-      hardware: [mi350x]
+      hardware: [mi350x, mi355x]
       features: [spec_decoding]
     body: |
       The ROCm configuration uses six draft tokens and Triton attention for the draft. The NVIDIA draft KV pool option is unavailable in this image.
