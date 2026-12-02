@@ -27,8 +27,6 @@ variants:
     description: "The Ergo MXFP4 checkpoint on eight MI350X GPUs, with BF16 activations for the AITER experts."
     tp: 8
     base_args:
-      - "--revision"
-      - "5700ec7df58ec686f71aff5705e640c03aa530f9"
       - "--max-model-len"
       - "65536"
       - "--max-num-seqs"
