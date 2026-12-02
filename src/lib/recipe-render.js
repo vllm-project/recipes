@@ -291,10 +291,8 @@ export function renderCommand(recipe, variantKey, strategy, hwId, nodeCount, fea
   const hwProfile = taxonomy.hardware_profiles?.[hwId] || {};
   // A preset's engine image pins this GPU's docker command.
   const pinned = result.preset?.image?.vllm;
-  const variant = pinned
-    ? { ...baseVariant, hardware_overrides: { ...(baseVariant.hardware_overrides || {}), [hwId]: { ...(baseVariant.hardware_overrides?.[hwId] || {}), docker_image: pinned } } }
-    : baseVariant;
-  const dockerMeta = computeDockerMeta(recipe, variant, hwProfile, hwId, taxonomy);
+  const variant = baseVariant;
+  const dockerMeta = computeDockerMeta(recipe, variant, hwProfile, hwId, taxonomy, pinned);
   const env = result.env || {};
   const clients = renderRecipeClients(recipe, variantKey, result);
 
@@ -303,6 +301,7 @@ export function renderCommand(recipe, variantKey, strategy, hwId, nodeCount, fea
   const hubInstall = hubPipInstall(recipe, variant, hwProfile, hwId, taxonomy);
   const base = {
     hardware: hwId,
+    ...(dockerMeta.vllmVersion && !result.dockerUnavailable ? { docker_vllm_version: dockerMeta.vllmVersion } : {}),
     strategy,
     variant: variantKey,
     hub: baseVariant.hub || "huggingface",
