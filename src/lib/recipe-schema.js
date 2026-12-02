@@ -337,6 +337,7 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
           label: { type: "string" },
           hardware: gpuId,
           strategy: strategyId,
+          data_parallel_lb: { const: "internal" },
           router_port: routerPort,
           variants: { type: "array", minItems: 1, items: { type: "string" } },
           workload: { type: "string" },

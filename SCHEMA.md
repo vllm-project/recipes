@@ -464,6 +464,30 @@ Top-level keys, in this order:
 - `troubleshooting` (optional) — `[{ title, when?, body }]`: known issues, rendered in the **Troubleshooting** tab (beside Guide and Presets): entries whose `when` matches (or that have none) first, the rest folded under "Other configurations"; the tab gets a dot when a conditional entry matches. `title` is the symptom (an error message, "warmup too slow"), and becomes the anchor `#issue-<slug>`. The build rejects `when.variants` / `when.features` naming a variant or feature the recipe doesn't have. Helpers: `src/lib/recipe-context.js`.
 - `guide` — markdown string (`|`-block), rendered with `react-markdown` + `remark-gfm` + `rehype-slug`.
 
+### Internal load balancing in multi-node DP presets
+
+A preset for `multi_node_tp_dp` or `multi_node_dep` can set
+`data_parallel_lb: internal` to serve HTTP on the head node and run each
+follower with `--headless`. Set the policy on the preset itself. All its
+operating points inherit it.
+
+```yaml
+presets:
+  a2_tp_dp:
+    label: Two-node TP + DP
+    hardware: ascend_910b
+    strategy: multi_node_tp_dp
+    select: { nodes: 2 }
+    data_parallel_lb: internal
+    args: ["--api-server-count", "2"]
+```
+
+Here the head runs two API server processes. The renderer keeps the explicit
+`--api-server-count` on the head and omits it from every follower. Omit the
+count to use vLLM's default. Each follower still receives its calculated
+`--data-parallel-start-rank`. Omitting `data_parallel_lb` keeps the strategy's
+existing load-balancing behavior.
+
 ### Native prefill context parallelism (PCP)
 
 Use `tp` and `pcp` in a preset or point for `single_node_tp` or `multi_node_tp`.

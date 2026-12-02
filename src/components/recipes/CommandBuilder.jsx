@@ -4476,8 +4476,7 @@ function MultiNodeBlock({ result, verifyCmd, benchCmd, statusHeader, installMode
       )}
       <CommandBody command={active.command} />
       <div className="px-4 pb-3 text-[11px] text-[var(--command-fg)]/45 font-mono leading-snug">
-        # Set $HEAD_IP to the rank-0 node&apos;s IP before launch, then run each tab on its own node —
-        # they differ only by --node-rank (TP/TEP) or --data-parallel-start-rank (DEP).
+        # Set $HEAD_IP to the rank-0 node&apos;s IP, then run each tab&apos;s command on its corresponding node.
       </div>
     </div>
   );

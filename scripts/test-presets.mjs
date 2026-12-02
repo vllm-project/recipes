@@ -6,7 +6,7 @@ import yaml from "js-yaml";
 import Ajv from "ajv";
 import { pdRoleNodes, pdRoleParallelism, presetVariantKey, resolveCommand } from "../src/lib/command-synthesis.js";
 import { buildRecipeSchema } from "../src/lib/recipe-schema.js";
-import { resolveSelection } from "../src/lib/recipe-render.js";
+import { renderCommand, resolveSelection } from "../src/lib/recipe-render.js";
 import { selectionMarkdown } from "../src/lib/recipe-markdown.js";
 import { contentDir } from "../src/lib/content-root.js";
 import { applyOverlay, resolveScope, splitOverlay } from "../src/lib/overlay-merge.js";
@@ -135,6 +135,133 @@ test("a pd_cluster preset reaches only the role it names", () => {
   const r = render(recipe, "pd_cluster", "gb200", "pd");
   assert.match(r.decode.command, /--max-num-batched-tokens 512/);
   assert.doesNotMatch(r.prefill.command, /--max-num-batched-tokens 512/);
+});
+
+test("internal DP presets render a serving head and headless followers at their DP start ranks", () => {
+  for (const [strategy, localDp] of [["multi_node_tp_dp", 1], ["multi_node_dep", 8]]) {
+    const preset = {
+      label: "Internal DP", hardware: "ascend_910b", strategy, variants: ["default"], data_parallel_lb: "internal",
+      args: ["--api-server-count", "2", "--data-parallel-rpc-port", "13389"],
+    };
+    const r = {
+      ...recipe, meta: { hardware: { ascend_910b: "supported" } },
+      variants: { ...recipe.variants, other: { ...recipe.variants.default } },
+      compatible_strategies: [strategy], presets: { mp: preset },
+    };
+    const renderNodes = (nodes, pick = "mp", hw = preset.hardware, variant = "default") =>
+      renderCommand(r, variant, strategy, hw, nodes, [], strategies, taxonomy, null, null, pick);
+    for (const nodes of [2, 4]) {
+      const result = renderNodes(nodes);
+      for (const argv of [result.head_argv, result.head_docker_argv, ...result.worker_argvs, ...result.worker_docker_argvs]) {
+        assert.equal(flagValue(argv, "--data-parallel-size"), String(nodes * localDp));
+        assert.equal(flagValue(argv, "--data-parallel-size-local"), String(localDp));
+        assert.equal(flagValue(argv, "--data-parallel-rpc-port"), "13389");
+        assert.ok(!argv.includes("--data-parallel-hybrid-lb"));
+      }
+      for (const argv of [result.head_argv, result.head_docker_argv]) {
+        assert.equal(flagValue(argv, "--api-server-count"), "2");
+        assert.ok(!argv.includes("--data-parallel-start-rank"));
+        assert.ok(!argv.includes("--headless"));
+      }
+      assert.match(result.head_command, /--api-server-count 2/);
+      assert.match(result.head_docker_command, /--api-server-count 2/);
+      assert.equal(result.worker_argvs.length, nodes - 1);
+      assert.deepEqual(result.worker_argv, result.worker_argvs[0]);
+      for (const [i, argv] of result.worker_argvs.entries()) {
+        for (const worker of [argv, result.worker_docker_argvs[i]]) {
+          assert.equal(worker.filter((token) => token === "--headless").length, 1);
+          assert.ok(!worker.includes("--api-server-count"));
+          assert.equal(flagValue(worker, "--data-parallel-start-rank"), String((i + 1) * localDp));
+        }
+        for (const command of [result.worker_commands[i], result.worker_docker_commands[i]]) {
+          assert.match(command, /--headless/);
+          assert.doesNotMatch(command, /--api-server-count|--data-parallel-hybrid-lb/);
+        }
+      }
+    }
+    for (const result of [renderNodes(2, BASELINE), renderNodes(2, "mp", "h200"), renderNodes(2, "mp", preset.hardware, "other")]) {
+      assert.equal(result.head_argv.includes("--data-parallel-hybrid-lb"), strategy === "multi_node_dep");
+      assert.equal(result.worker_argv.includes("--data-parallel-hybrid-lb"), strategy === "multi_node_dep");
+      assert.ok(!result.head_argv.includes("--api-server-count"));
+      assert.ok(!result.worker_argv.includes("--headless"));
+    }
+    const query = new URLSearchParams({ strategy, hardware: preset.hardware, nodes: "2", preset: "mp" });
+    const selected = resolveSelection(r, query, strategies, taxonomy);
+    const expected = renderNodes(2);
+    assert.deepEqual(selected.rendering.head_argv, expected.head_argv);
+    assert.deepEqual(selected.rendering.worker_argvs, expected.worker_argvs);
+    const markdown = selectionMarkdown(r, selected, { strategies, taxonomy,
+      urls: { page: "https://example.org/test/presets", json: "https://example.org/test/presets.json" } });
+    assert.ok(markdown.includes(expected.head_command));
+    assert.ok(markdown.includes(expected.worker_command));
+  }
+});
+
+test("a headless command drops an inherited API count and its value across native multi-node strategies", () => {
+  const renderWith = (strategy, apiCount) => {
+    const r = {
+      ...recipe, model: { ...recipe.model, base_args: [...apiCount, "--seed", "23"] },
+      compatible_strategies: [strategy], presets: {},
+    };
+    return renderCommand(r, "default", strategy, "h200", 2, [], strategies, taxonomy);
+  };
+  for (const strategy of ["multi_node_tp", "multi_node_tep", "multi_node_tp_pp"]) {
+    const reference = renderWith(strategy, []);
+    assert.ok(reference.worker_argv.includes("--headless"));
+    for (const flag of ["--api-server-count", "-asc", "--api_server_count"]) {
+      for (const tokens of [[flag, "17"], [flag + "=17"]]) {
+        const result = renderWith(strategy, tokens);
+        assert.ok(tokens.every((token) => result.head_argv.includes(token)), strategy + " " + tokens.join(" "));
+        assert.deepEqual(result.worker_argvs, reference.worker_argvs);
+        assert.deepEqual(result.worker_docker_argvs, reference.worker_docker_argvs);
+        assert.deepEqual(result.worker_commands, reference.worker_commands);
+        assert.deepEqual(result.worker_docker_commands, reference.worker_docker_commands);
+      }
+    }
+  }
+  const result = renderWith("multi_node_tp_dp", ["--api-server-count", "0"]);
+  for (const argv of [result.head_argv, result.worker_argv]) {
+    assert.ok(!argv.includes("--headless"));
+    assert.equal(flagValue(argv, "--api-server-count"), "0");
+  }
+});
+
+test("internal DP detects conflicting launch modes and preserves its follower rank through preset edits", () => {
+  const strategy = "multi_node_tp_dp";
+  const preset = { label: "Internal DP", hardware: "h200", strategy, data_parallel_lb: "internal" };
+  const renderStrict = (delta) => renderCommand({
+    ...recipe, compatible_strategies: [strategy], presets: { mp: { ...preset, ...delta } },
+  }, "default", strategy, "h200", 2, [], strategies, taxonomy, null, null, "mp", undefined, true);
+  for (const args of [
+    ["--data-parallel-hybrid-lb"], ["-dpe"], ["-dpm"], ["-dpn", "0"],
+    ["--data-parallel-start-rank=0"], ["--headless"],
+  ]) {
+    assert.throws(() => renderStrict({ args }), /internal/i, args.join(" "));
+  }
+  assert.throws(() => renderStrict({ remove_args: ["--data-parallel-start-rank"] }), /internal/i);
+  const rendered = renderStrict({ remove_args: ["--headless"] });
+  assert.ok(rendered.worker_argv.includes("--headless"));
+  assert.equal(flagValue(rendered.worker_argv, "--data-parallel-start-rank"), "1");
+});
+
+test("only multi-node DP presets declare internal data parallel load balancing", () => {
+  const validate = new Ajv({ strict: false }).compile(buildRecipeSchema({ taxonomy, strategies }).properties.presets);
+  const preset = { label: "Internal DP", hardware: "ascend_910b", strategy: "multi_node_tp_dp", data_parallel_lb: "internal" };
+  const errors = (p) => validatePresets({ ...recipe, presets: { mp: p } }, taxonomy, Object.keys(strategies));
+  for (const strategy of ["multi_node_tp_dp", "multi_node_dep"]) {
+    const candidate = { ...preset, strategy };
+    assert.ok(validate({ mp: candidate }));
+    assert.deepEqual(errors(candidate), []);
+  }
+  assert.equal(validate({ mp: { ...preset, data_parallel_lb: "external" } }), false);
+  assert.equal(validate({ mp: { ...preset, points: { tune: { label: "Tune", data_parallel_lb: "internal" } } } }), false);
+  for (const field of ["head_args", "worker_args"]) {
+    assert.equal(validate({ mp: { ...preset, [field]: ["--headless"] } }), false);
+  }
+  for (const strategy of [undefined, "single_node_tp", "multi_node_tp", "multi_node_tep", "multi_node_tp_pp", "pd_cluster"]) {
+    const candidate = { ...preset, strategy };
+    assert.ok(errors(candidate).some((error) => error.includes("mp.data_parallel_lb")), String(strategy));
+  }
 });
 
 test("a PD preset and its points supply an editable router port", () => {
