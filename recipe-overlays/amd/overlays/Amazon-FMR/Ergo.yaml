@@ -57,7 +57,7 @@ variants:
 
 strategy_hardware:
   single_node_dep:
-    mi350x: unsupported
+    mi350x: supported
   multi_node_dep:
     mi350x: unsupported
 
@@ -66,7 +66,7 @@ notes:
     when:
       hardware: [mi350x]
     body: |
-      The verified configuration uses one node with eight MI350X GPUs, TP8 attention, EP8 experts, the Python frontend, and a configured context of 65,536 tokens. Global-attention layers use FP8 KV cache, while sliding-window layers use BF16. Allow about 626 GB for the checkpoint and another 6 GB for the optional DSpark draft. See the [ROCm build and test results](https://github.com/andyluo7/ergo).
+      The verified layouts use one node with eight MI350X GPUs, EP8 experts, the Python frontend, and a configured context of 65,536 tokens. Tensor + Expert Parallel uses TP8 attention. Data + Expert Parallel uses eight data-parallel ranks, with the sequence limit applied per rank. Global-attention layers use FP8 KV cache, while sliding-window layers use BF16. Allow about 626 GB for the checkpoint and another 6 GB for the optional DSpark draft. See the [ROCm build and test results](https://github.com/andyluo7/ergo).
   - title: "DSpark on MI350X"
     when:
       hardware: [mi350x]
