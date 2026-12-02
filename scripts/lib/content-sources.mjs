@@ -78,6 +78,18 @@ export function loadOverrides(cliOverrides = []) {
   return out;
 }
 
+// RECIPES_HIDDEN ("org/repo,org/repo"; commas or whitespace): recipes left out
+// of the assembled tree. A deployment setting, read at build time; where it is
+// unset, every recipe renders. Keyed lowercase (Hugging Face ids resolve
+// case-insensitively) → the id as written.
+export function loadHidden(value = process.env.RECIPES_HIDDEN) {
+  const ids = String(value || "").split(/[\s,]+/).filter(Boolean);
+  for (const id of ids) {
+    if (!/^[^/]+\/[^/]+$/.test(id)) throw new Error(`RECIPES_HIDDEN expects <org>/<repo> ids, got "${id}"`);
+  }
+  return new Map(ids.map((id) => [id.toLowerCase(), id]));
+}
+
 // One cache dir per (repo, commit, recipe dir): two sources may read
 // different directories of the same commit.
 export function cacheDirFor(repo, sha, subPath = ".") {

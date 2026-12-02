@@ -101,6 +101,7 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
     additionalProperties: { properties: { docker_ipc: false } },
   };
 
+  const dockerImage = { anyOf: [{ type: "string" }, { type: "object", additionalProperties: { type: "string" }, not: { required: ["ppu"] } }] };
   const variant = obj({
     precision: { type: "string", description: "bf16 | fp16 | fp8 | int8 | awq | gptq | int4 | nvfp4 | fp4 | mxfp4 | mxfp8 | …" },
     vram_minimum_gb: { type: "number", minimum: 0 },
@@ -121,21 +122,32 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
     supported_hardware: { type: "array", items: { anyOf: [gpuId, { pattern: `^arch:(${archs.join("|")})$` }] } },
     precision_hardware: obj({ brand: { enum: brands }, generation: { enum: generations } }),
     default_modes: { type: "object", additionalProperties: { type: "string" } },
-    // Generation keys carry extra_args/extra_env; exact GPU ids may also pin an
-    // image, a GPU-resident VRAM budget, or state the install paths: hide pip or
-    // Docker, or give this GPU its own pip command.
+    // Generation and exact GPU keys can both set args, env, and Docker or
+    // install overrides. A Docker version belongs beside its image pin.
     hardware_overrides: {
-      ...keyed(hwKey, extraArgsEnv({
-        vram_minimum_gb: { type: "number", minimum: 0 },
-        docker_image: { type: "string" },
-        docker_ipc: { const: "host" },
-        docker_shm_size: { type: "string", pattern: "^[0-9]+(?:\\.[0-9]+)?[bkmgBKMG]?$" },
-        docker_serve_command: { type: "string" },
-        install: obj({
-          pip: { anyOf: [{ type: "boolean" }, obj({ command: { type: "string" }, note: { type: "string" } }, { required: ["command"] })] },
-          docker: { type: "boolean" },
+      ...keyed(hwKey, {
+        ...extraArgsEnv({
+          vram_minimum_gb: { type: "number", minimum: 0 },
+          docker_image: { type: "string" },
+          docker_ipc: { const: "host" },
+          docker_shm_size: { type: "string", pattern: "^[0-9]+(?:\\.[0-9]+)?[bkmgBKMG]?$" },
+          docker_serve_command: { type: "string" },
+          install: obj({
+            pip: { anyOf: [{ type: "boolean" }, obj({ command: { type: "string" }, note: { type: "string" } }, { required: ["command"] })] },
+            docker: { anyOf: [{ type: "boolean" }, obj({ note: { type: "string" }, vllm_version: { type: "string", pattern: "^[0-9]+\\.[0-9]+\\.[0-9]+$" } })] },
+          }),
         }),
-      })),
+        if: {
+          required: ["install"],
+          properties: {
+            install: {
+              required: ["docker"],
+              properties: { docker: { type: "object", required: ["vllm_version"] } },
+            },
+          },
+        },
+        then: { required: ["docker_image"], properties: { docker_image: { minLength: 1 } } },
+      }),
       allOf: [npuIpcOverrides],
     },
   }, { required: ["precision", "vram_minimum_gb"] });
@@ -230,7 +242,7 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
           base_args: strings,
           base_env: envMap,
           default_frontend: { enum: frontends },
-          docker_image: { anyOf: [{ type: "string" }, { type: "object", additionalProperties: { type: "string" } }] },
+          docker_image: dockerImage,
           docker_source: obj({ mount_path: { type: "string" } }),
           install,
           nightly_required: { type: "boolean" },
@@ -304,6 +316,7 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
         const delta = { args: strings, env: envMap, remove_args: { type: "array", items: { type: "string", pattern: "^--" } }, json_args: jsonArgs };
         const role = obj({ ...delta, nodes: { type: "integer", minimum: 1 }, parallelism: pdMode,
           data_parallel_lb: pdDpLb,
+          devices: { type: "array", minItems: 1, uniqueItems: true, items: { type: "integer", minimum: 0 } },
           tp: { type: "integer", minimum: 1 }, pp: { type: "integer", minimum: 1 }, pcp: { type: "integer", minimum: 1 } });
         const roles = obj({ prefill: role, decode: role });
         const select = obj({
@@ -321,6 +334,7 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
         ] };
         const routerPort = { type: "integer", minimum: 1, maximum: 65535 };
         const point = obj({
+          shared_node: { type: "boolean" },
           router_port: routerPort,
           label: { type: "string" },
           concurrency: { type: "integer", minimum: 1 },
@@ -337,6 +351,8 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
           label: { type: "string" },
           hardware: gpuId,
           strategy: strategyId,
+          data_parallel_lb: { const: "internal" },
+          shared_node: { type: "boolean" },
           router_port: routerPort,
           variants: { type: "array", minItems: 1, items: { type: "string" } },
           workload: { type: "string" },

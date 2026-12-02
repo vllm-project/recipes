@@ -252,3 +252,45 @@ test("defers_to skips copies the other source ships; ownership and scope still h
     fs.rmSync(path.join(ROOT, ".content", channel), { recursive: true, force: true });
   }
 });
+
+test("RECIPES_HIDDEN leaves a recipe and its overlays out", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "recipes-hidden-"));
+  const put = (rel, body) => {
+    fs.mkdirSync(path.dirname(path.join(tmp, rel)), { recursive: true });
+    fs.writeFileSync(path.join(tmp, rel), body);
+  };
+  put("core/models/org/a.yaml", yaml.dump({ meta: { title: "a", tasks: ["text"], related_recipes: ["Lab/Model-1B", "org/b"] } }));
+  put("core/models/org/b.yaml", yaml.dump({ meta: { title: "b", tasks: ["text"] }, guide: "See Lab/Model-1B." }));
+  put("core/models/Lab/Model-1B.yaml", "not: [parsed");         // skipped unparsed
+  put("ascend/overlays/Lab/Model-1B.yaml", yaml.dump({ meta: { hardware: { ascend_910c: "verified" } } }));
+  const channel = "test-hidden";
+  put("sources.yaml", yaml.dump({ channels: { [channel]: {
+    core: { local: path.join(tmp, "core"), role: "core" },
+    ascend: { local: path.join(tmp, "ascend"), role: "overlay", scope: { brands: ["Huawei"] } },
+  } } }));
+  const assemble = (hidden, ...args) => {
+    const env = { ...process.env, RECIPES_SOURCES: path.join(tmp, "sources.yaml"), RECIPES_CHANNEL: channel };
+    delete env.RECIPES_HIDDEN;
+    if (hidden !== undefined) env.RECIPES_HIDDEN = hidden;
+    return spawnSync(process.execPath, [path.join(ROOT, "scripts/assemble-content.mjs"), ...args], { cwd: ROOT, encoding: "utf8", env });
+  };
+  const out = path.join(ROOT, ".content", channel);
+  try {
+    // Case-insensitive, like Hugging Face ids; --strict doesn't trip on the orphaned overlay.
+    const ok = assemble("lab/model-1b, org/absent", "--strict");
+    assert.equal(ok.status, 0, ok.stderr);
+    assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(path.join(out, "provenance.json"), "utf8")).recipes), ["org/a", "org/b"]);
+    assert.equal(fs.existsSync(path.join(out, "models/Lab/Model-1B.yaml")), false);
+    // A sibling's related_recipes loses the entry; prose is not filtered.
+    assert.deepEqual(yaml.load(fs.readFileSync(path.join(out, "models/org/a.yaml"), "utf8")).meta.related_recipes, ["org/b"]);
+    assert.match(fs.readFileSync(path.join(out, "models/org/b.yaml"), "utf8"), /^guide: See Lab\/Model-1B\.$/m);
+    assert.match(ok.stdout, /1 hidden by RECIPES_HIDDEN: Lab\/Model-1B/);
+    assert.match(ok.stderr, /RECIPES_HIDDEN: no recipe org\/absent/);
+    // Without the entry the recipe is assembled again (here: its syntax error surfaces).
+    assert.match(assemble(undefined).stderr, /Model-1B\.yaml: invalid YAML/);
+    assert.match(assemble("model").stderr, /RECIPES_HIDDEN expects <org>\/<repo> ids/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+    fs.rmSync(out, { recursive: true, force: true });
+  }
+});

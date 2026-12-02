@@ -6,7 +6,7 @@ import yaml from "js-yaml";
 import Ajv from "ajv";
 import { pdRoleNodes, pdRoleParallelism, presetVariantKey, resolveCommand } from "../src/lib/command-synthesis.js";
 import { buildRecipeSchema } from "../src/lib/recipe-schema.js";
-import { resolveSelection } from "../src/lib/recipe-render.js";
+import { renderCommand, resolveSelection } from "../src/lib/recipe-render.js";
 import { selectionMarkdown } from "../src/lib/recipe-markdown.js";
 import { contentDir } from "../src/lib/content-root.js";
 import { applyOverlay, resolveScope, splitOverlay } from "../src/lib/overlay-merge.js";
@@ -137,6 +137,133 @@ test("a pd_cluster preset reaches only the role it names", () => {
   assert.doesNotMatch(r.prefill.command, /--max-num-batched-tokens 512/);
 });
 
+test("internal DP presets render a serving head and headless followers at their DP start ranks", () => {
+  for (const [strategy, localDp] of [["multi_node_tp_dp", 1], ["multi_node_dep", 8]]) {
+    const preset = {
+      label: "Internal DP", hardware: "ascend_910b", strategy, variants: ["default"], data_parallel_lb: "internal",
+      args: ["--api-server-count", "2", "--data-parallel-rpc-port", "13389"],
+    };
+    const r = {
+      ...recipe, meta: { hardware: { ascend_910b: "supported" } },
+      variants: { ...recipe.variants, other: { ...recipe.variants.default } },
+      compatible_strategies: [strategy], presets: { mp: preset },
+    };
+    const renderNodes = (nodes, pick = "mp", hw = preset.hardware, variant = "default") =>
+      renderCommand(r, variant, strategy, hw, nodes, [], strategies, taxonomy, null, null, pick);
+    for (const nodes of [2, 4]) {
+      const result = renderNodes(nodes);
+      for (const argv of [result.head_argv, result.head_docker_argv, ...result.worker_argvs, ...result.worker_docker_argvs]) {
+        assert.equal(flagValue(argv, "--data-parallel-size"), String(nodes * localDp));
+        assert.equal(flagValue(argv, "--data-parallel-size-local"), String(localDp));
+        assert.equal(flagValue(argv, "--data-parallel-rpc-port"), "13389");
+        assert.ok(!argv.includes("--data-parallel-hybrid-lb"));
+      }
+      for (const argv of [result.head_argv, result.head_docker_argv]) {
+        assert.equal(flagValue(argv, "--api-server-count"), "2");
+        assert.ok(!argv.includes("--data-parallel-start-rank"));
+        assert.ok(!argv.includes("--headless"));
+      }
+      assert.match(result.head_command, /--api-server-count 2/);
+      assert.match(result.head_docker_command, /--api-server-count 2/);
+      assert.equal(result.worker_argvs.length, nodes - 1);
+      assert.deepEqual(result.worker_argv, result.worker_argvs[0]);
+      for (const [i, argv] of result.worker_argvs.entries()) {
+        for (const worker of [argv, result.worker_docker_argvs[i]]) {
+          assert.equal(worker.filter((token) => token === "--headless").length, 1);
+          assert.ok(!worker.includes("--api-server-count"));
+          assert.equal(flagValue(worker, "--data-parallel-start-rank"), String((i + 1) * localDp));
+        }
+        for (const command of [result.worker_commands[i], result.worker_docker_commands[i]]) {
+          assert.match(command, /--headless/);
+          assert.doesNotMatch(command, /--api-server-count|--data-parallel-hybrid-lb/);
+        }
+      }
+    }
+    for (const result of [renderNodes(2, BASELINE), renderNodes(2, "mp", "h200"), renderNodes(2, "mp", preset.hardware, "other")]) {
+      assert.equal(result.head_argv.includes("--data-parallel-hybrid-lb"), strategy === "multi_node_dep");
+      assert.equal(result.worker_argv.includes("--data-parallel-hybrid-lb"), strategy === "multi_node_dep");
+      assert.ok(!result.head_argv.includes("--api-server-count"));
+      assert.ok(!result.worker_argv.includes("--headless"));
+    }
+    const query = new URLSearchParams({ strategy, hardware: preset.hardware, nodes: "2", preset: "mp" });
+    const selected = resolveSelection(r, query, strategies, taxonomy);
+    const expected = renderNodes(2);
+    assert.deepEqual(selected.rendering.head_argv, expected.head_argv);
+    assert.deepEqual(selected.rendering.worker_argvs, expected.worker_argvs);
+    const markdown = selectionMarkdown(r, selected, { strategies, taxonomy,
+      urls: { page: "https://example.org/test/presets", json: "https://example.org/test/presets.json" } });
+    assert.ok(markdown.includes(expected.head_command));
+    assert.ok(markdown.includes(expected.worker_command));
+  }
+});
+
+test("a headless command drops an inherited API count and its value across native multi-node strategies", () => {
+  const renderWith = (strategy, apiCount) => {
+    const r = {
+      ...recipe, model: { ...recipe.model, base_args: [...apiCount, "--seed", "23"] },
+      compatible_strategies: [strategy], presets: {},
+    };
+    return renderCommand(r, "default", strategy, "h200", 2, [], strategies, taxonomy);
+  };
+  for (const strategy of ["multi_node_tp", "multi_node_tep", "multi_node_tp_pp"]) {
+    const reference = renderWith(strategy, []);
+    assert.ok(reference.worker_argv.includes("--headless"));
+    for (const flag of ["--api-server-count", "-asc", "--api_server_count"]) {
+      for (const tokens of [[flag, "17"], [flag + "=17"]]) {
+        const result = renderWith(strategy, tokens);
+        assert.ok(tokens.every((token) => result.head_argv.includes(token)), strategy + " " + tokens.join(" "));
+        assert.deepEqual(result.worker_argvs, reference.worker_argvs);
+        assert.deepEqual(result.worker_docker_argvs, reference.worker_docker_argvs);
+        assert.deepEqual(result.worker_commands, reference.worker_commands);
+        assert.deepEqual(result.worker_docker_commands, reference.worker_docker_commands);
+      }
+    }
+  }
+  const result = renderWith("multi_node_tp_dp", ["--api-server-count", "0"]);
+  for (const argv of [result.head_argv, result.worker_argv]) {
+    assert.ok(!argv.includes("--headless"));
+    assert.equal(flagValue(argv, "--api-server-count"), "0");
+  }
+});
+
+test("internal DP detects conflicting launch modes and preserves its follower rank through preset edits", () => {
+  const strategy = "multi_node_tp_dp";
+  const preset = { label: "Internal DP", hardware: "h200", strategy, data_parallel_lb: "internal" };
+  const renderStrict = (delta) => renderCommand({
+    ...recipe, compatible_strategies: [strategy], presets: { mp: { ...preset, ...delta } },
+  }, "default", strategy, "h200", 2, [], strategies, taxonomy, null, null, "mp", undefined, true);
+  for (const args of [
+    ["--data-parallel-hybrid-lb"], ["-dpe"], ["-dpm"], ["-dpn", "0"],
+    ["--data-parallel-start-rank=0"], ["--headless"],
+  ]) {
+    assert.throws(() => renderStrict({ args }), /internal/i, args.join(" "));
+  }
+  assert.throws(() => renderStrict({ remove_args: ["--data-parallel-start-rank"] }), /internal/i);
+  const rendered = renderStrict({ remove_args: ["--headless"] });
+  assert.ok(rendered.worker_argv.includes("--headless"));
+  assert.equal(flagValue(rendered.worker_argv, "--data-parallel-start-rank"), "1");
+});
+
+test("only multi-node DP presets declare internal data parallel load balancing", () => {
+  const validate = new Ajv({ strict: false }).compile(buildRecipeSchema({ taxonomy, strategies }).properties.presets);
+  const preset = { label: "Internal DP", hardware: "ascend_910b", strategy: "multi_node_tp_dp", data_parallel_lb: "internal" };
+  const errors = (p) => validatePresets({ ...recipe, presets: { mp: p } }, taxonomy, Object.keys(strategies));
+  for (const strategy of ["multi_node_tp_dp", "multi_node_dep"]) {
+    const candidate = { ...preset, strategy };
+    assert.ok(validate({ mp: candidate }));
+    assert.deepEqual(errors(candidate), []);
+  }
+  assert.equal(validate({ mp: { ...preset, data_parallel_lb: "external" } }), false);
+  assert.equal(validate({ mp: { ...preset, points: { tune: { label: "Tune", data_parallel_lb: "internal" } } } }), false);
+  for (const field of ["head_args", "worker_args"]) {
+    assert.equal(validate({ mp: { ...preset, [field]: ["--headless"] } }), false);
+  }
+  for (const strategy of [undefined, "single_node_tp", "multi_node_tp", "multi_node_tep", "multi_node_tp_pp", "pd_cluster"]) {
+    const candidate = { ...preset, strategy };
+    assert.ok(errors(candidate).some((error) => error.includes("mp.data_parallel_lb")), String(strategy));
+  }
+});
+
 test("a PD preset and its points supply an editable router port", () => {
   const r = structuredClone(recipe);
   const preset = r.presets.pd;
@@ -177,6 +304,105 @@ test("a PD preset and its points supply an editable router port", () => {
   const errors = validatePresets(r, taxonomy, r.compatible_strategies);
   assert.ok(errors.some((e) => e.includes("pd.router_port")));
   assert.ok(errors.some((e) => e.includes("pd.points.alternate.router_port")));
+});
+
+test("shared-node PD points inherit placement and rederive widths when it changes", () => {
+  const preset = { shared_node: true, roles: { prefill: { tp: 2 }, decode: { parallelism: "dep", tp: 2 } },
+    points: { inherit: { default: true }, dedicated: { shared_node: false },
+      pinned: { shared_node: false, roles: { prefill: { tp: 4 } } } } };
+  const effective = (point) => effectivePreset(preset, point, () => "tep");
+  assert.equal(effective().shared_node, true);
+  assert.equal(effective().roles.prefill.tp, 2);
+  assert.equal(effective("dedicated").shared_node, false);
+  assert.equal(effective("dedicated").roles.prefill.tp, undefined);
+  assert.equal(effective("dedicated").roles.decode.tp, 2);
+  assert.equal(effective("pinned").roles.prefill.tp, 4);
+  delete preset.shared_node;
+  preset.points.dedicated.shared_node = true;
+  assert.equal(effective("dedicated").roles.prefill.tp, undefined);
+});
+
+test("shared_node validates preset and point hardware, scope and effective role counts", () => {
+  const preset = { label: "PD", hardware: "gb200", strategy: "pd_cluster", roles: { decode: { nodes: 2 } },
+    points: { shared: { label: "Shared", shared_node: true, roles: { decode: { nodes: 1 } } } } };
+  const presets = { pd: preset };
+  const schema = new Ajv({ strict: false }).compile(buildRecipeSchema({ taxonomy, strategies }).properties.presets);
+  assert.equal(schema(presets), true);
+  preset.points.shared.shared_node = "yes";
+  assert.equal(schema(presets), false);
+  preset.points.shared.shared_node = true;
+  preset.shared_node = 1;
+  assert.equal(schema(presets), false);
+  preset.shared_node = false;
+  const errors = (tax = taxonomy) => validatePresets({ ...recipe, presets }, tax, recipe.compatible_strategies);
+  assert.deepEqual(errors(), []);
+  delete preset.points.shared.roles;
+  assert.ok(errors().some((e) => e.includes("points.shared.roles.decode.nodes")));
+  preset.roles.decode.nodes = 1;
+  preset.shared_node = true;
+  preset.points.shared = { label: "Resize", roles: { prefill: { nodes: 2 } } };
+  assert.ok(errors().some((e) => e.includes("points.shared.roles.prefill.nodes")));
+  preset.points.shared.shared_node = false;
+  assert.deepEqual(errors(), []);
+  for (const gpu_count of [1, 3]) {
+    const tax = { ...taxonomy, hardware_profiles: { gb200: { gpu_count } } };
+    assert.ok(errors(tax).some((e) => e.includes("presets.pd.shared_node")));
+  }
+  preset.strategy = "single_node_tp";
+  assert.ok(errors().some((e) => e.includes("presets.pd.shared_node")));
+  assert.ok(errors().some((e) => e.includes("points.shared.shared_node")));
+});
+
+test("dedicated PD points replace device lists and retain TP only for the same capacity or a DEP replica", () => {
+  const preset = { roles: {
+    prefill: { tp: 4, devices: [3, 0, 5, 2] },
+    decode: { parallelism: "dep", tp: 2, devices: [0, 1, 2, 3] },
+  }, points: {
+    inherit: {},
+    remap: { roles: { prefill: { devices: [7, 5, 3, 1] } } },
+    smaller: { roles: { prefill: { devices: [2, 0] }, decode: { devices: [0, 2] } } },
+    pinned: { roles: { prefill: { devices: [1, 0], tp: 2 } } },
+    shared: { shared_node: true },
+  } };
+  const effective = (key) => effectivePreset(preset, key, () => "tep", 8).roles;
+  assert.deepEqual(effective("inherit").prefill.devices, [3, 0, 5, 2]);
+  assert.deepEqual(effective("remap").prefill, { devices: [7, 5, 3, 1], tp: 4 });
+  assert.deepEqual(effective("smaller").prefill, { devices: [2, 0], parallelism: "tep" });
+  assert.deepEqual(effective("smaller").decode, { devices: [0, 2], parallelism: "dep", tp: 2 });
+  assert.equal(effective("pinned").prefill.tp, 2);
+  assert.equal(effective("shared").prefill.devices, undefined);
+  assert.equal(effective("shared").decode.devices, undefined);
+  assert.deepEqual(effective("inherit").prefill.devices, [3, 0, 5, 2]);
+  delete preset.roles.prefill.devices;
+  assert.equal(effective("remap").prefill.tp, undefined);
+  preset.points.remap.roles.prefill.devices = [0, 1, 2, 3, 4, 5, 6, 7];
+  assert.equal(effective("remap").prefill.tp, 4);
+});
+
+test("role device IDs are unique, in range, and authored only in dedicated PD layouts", () => {
+  const preset = { label: "PD", hardware: "gb200", strategy: "pd_cluster", roles: { decode: { devices: [3, 1] } },
+    points: { shared: { label: "Shared", shared_node: true } } };
+  const presets = { pd: preset };
+  const schema = new Ajv({ strict: false }).compile(buildRecipeSchema({ taxonomy, strategies }).properties.presets);
+  const errors = () => validatePresets({ ...recipe, presets }, taxonomy, ["pd_cluster"]);
+  assert.equal(schema(presets), true);
+  assert.deepEqual(errors(), []);
+  for (const devices of [[], [0, 0], [-1], [1.5], ["0"], "1,2"]) {
+    preset.roles.decode.devices = devices;
+    assert.equal(schema(presets), false);
+  }
+  preset.roles.decode.devices = [taxonomy.hardware_profiles.gb200.gpu_count];
+  assert.ok(errors().some((error) => error.includes("presets.pd.roles.decode.devices")));
+  preset.roles.decode.devices = [1, 3];
+  preset.points.shared.roles = { decode: { devices: [1, 2] } };
+  assert.ok(errors().some((error) => error.includes("points.shared.roles.decode.devices")));
+  preset.shared_node = true;
+  delete preset.points.shared.shared_node;
+  assert.equal(errors().filter((error) => error.includes("shared_node assigns")).length, 2);
+  delete preset.roles;
+  preset.points.shared.shared_node = false;
+  assert.deepEqual(errors(), []);
+  assert.deepEqual(effectivePreset(preset, "shared").roles.decode.devices, [1, 2]);
 });
 
 test("preset validation", () => {

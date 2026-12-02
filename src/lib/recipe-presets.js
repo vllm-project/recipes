@@ -66,8 +66,8 @@ const presetApplies = (p, hwId, strategyName, variantKey) =>
  * constrains nothing here.
  */
 export const presetPinsLane = (p, hwId, variantKey) =>
-  p?.hardware === hwId
-  && (!p.variants?.length || variantKey == null || p.variants.includes(variantKey));
+  !!(p && p.hardware === hwId
+  && (!p.variants?.length || variantKey == null || p.variants.includes(variantKey)));
 
 /** Presets that apply to this hardware + strategy (+ variant), strategy-specific first. */
 export function matchingPresets(recipe, hwId, strategyName, variantKey) {
@@ -104,9 +104,9 @@ export function resolvePresetKey(recipe, hwId, strategyName, pick, variantKey) {
  */
 export function defaultPresetForHardware(recipe, hwId, strategyName = null) {
   const all = Object.entries(recipe?.presets || {})
-    .filter(([, p]) => p?.hardware === hwId && p.default)
-    .filter(([, p]) => !strategyName || !p.strategy || p.strategy === strategyName);
-  const chosen = all.find(([, p]) => p.strategy) ?? all[0];
+    .filter(([, p]) => p?.hardware === hwId && p?.default)
+    .filter(([, p]) => !strategyName || !p?.strategy || p?.strategy === strategyName);
+  const chosen = all.find(([, p]) => p?.strategy) ?? all[0];
   return chosen ? { key: chosen[0], ...chosen[1] } : null;
 }
 
@@ -147,18 +147,20 @@ function mergeDelta(a = {}, b = {}) {
   if (env) out.env = env;
   if (remove) out.remove_args = remove;
   if (json) out.json_args = json;
-  for (const k of ["nodes", "parallelism", "tp", "pp", "pcp", "data_parallel_lb"]) if (b[k] !== undefined) out[k] = b[k];
+  for (const k of ["nodes", "parallelism", "tp", "pp", "pcp", "data_parallel_lb", "devices"]) if (b[k] !== undefined) out[k] = b[k];
   return out;
 }
 
 /** The preset with point `pointKey` (or its default point) layered on. */
-export function effectivePreset(preset, pointKey, inheritedRoleMode) {
+export function effectivePreset(preset, pointKey, inheritedRoleMode, hardwareDeviceCount) {
   if (!preset) return null;
   const key = resolvePointKey(preset, pointKey);
   const pt = key ? preset.points[key] : null;
   if (!pt) return preset;
   const out = { ...mergeDelta(preset, pt), point: key };
   if (pt.router_port !== undefined) out.router_port = pt.router_port;
+  if (pt.shared_node !== undefined) out.shared_node = pt.shared_node;
+  const changesSharing = Boolean(out.shared_node) !== Boolean(preset.shared_node);
   out.select = pt.select ? deepMerge(preset.select || {}, pt.select) : preset.select;
   // A point's image fields layer over the preset's (a point may pin only a
   // different Dynamo commit and keep the preset's vLLM image).
@@ -169,12 +171,17 @@ export function effectivePreset(preset, pointKey, inheritedRoleMode) {
       const baseRole = preset.roles?.[role];
       const pointRole = pt.roles?.[role];
       const merged = mergeDelta(baseRole, pointRole);
-      if (baseRole?.tp != null && pointRole && pointRole.tp === undefined) {
+      // A shared point derives both device lists from the host. Keep an explicit
+      // list on the point so validation can report the incompatible declaration.
+      if (changesSharing && out.shared_node && pointRole?.devices === undefined) delete merged.devices;
+      if (baseRole?.tp != null && pointRole?.tp === undefined) {
         // TP/TEP widths qualify a particular pool; DEP widths apply per rank.
         const mode = baseRole.parallelism ?? inheritedRoleMode?.(role);
-        const changesMode = mode && pointRole.parallelism && pointRole.parallelism !== mode;
-        const resizesPool = (mode === "tp" || mode === "tep") && baseRole.nodes != null
-          && pointRole.nodes != null && pointRole.nodes !== baseRole.nodes;
+        const changesMode = mode && pointRole?.parallelism && pointRole.parallelism !== mode;
+        const changesNodes = baseRole.nodes != null && pointRole?.nodes != null && pointRole.nodes !== baseRole.nodes;
+        const baseDevices = baseRole.devices?.length ?? hardwareDeviceCount;
+        const changesDevices = pointRole?.devices != null && pointRole.devices.length !== baseDevices;
+        const resizesPool = (mode === "tp" || mode === "tep") && (changesSharing || changesNodes || changesDevices);
         if (changesMode || resizesPool) {
           delete merged.tp;
           merged.parallelism ??= mode;
@@ -408,6 +415,9 @@ export function validatePresets(recipe, taxonomy, strategyIds, kvStoreIds = [], 
     }
     const isPd = p.strategy === "pd_cluster";
     if (p.roles && !isPd) errors.push(`${where}.roles: only a pd_cluster preset has roles`);
+    if (p.data_parallel_lb !== undefined && !["multi_node_tp_dp", "multi_node_dep"].includes(p.strategy)) {
+      errors.push(`${where}.data_parallel_lb: specify a multi_node_tp_dp or multi_node_dep strategy`);
+    }
     if (p.default) {
       const slot = `${p.hardware}|${p.strategy || "*"}|${(p.variants || []).join(",") || "*"}`;
       if (seenDefault.has(slot)) errors.push(`${where}: ${seenDefault.get(slot)} is already the default for this hardware + strategy`);
@@ -464,15 +474,40 @@ export function validatePresets(recipe, taxonomy, strategyIds, kvStoreIds = [], 
       if (d?.select?.nodes !== undefined && !String(p.strategy || "").startsWith("multi_node_")) {
         errors.push(`${at}.select.nodes: only a multi_node_* preset sets the node count`);
       }
+      if (d?.shared_node !== undefined && !isPd) {
+        errors.push(`${at}.shared_node: only a pd_cluster preset can declare a shared node`);
+      }
+      if (isPd && (d.shared_node ?? p.shared_node) === true) {
+        if (d.shared_node === true && gpus != null && (!Number.isInteger(gpus) || gpus < 2 || gpus % 2)) {
+          errors.push(`${at}.shared_node: ${p.hardware} needs an even number of at least two devices`);
+        }
+        for (const role of ROLES) {
+          const nodes = d.roles?.[role]?.nodes ?? p.roles?.[role]?.nodes;
+          if (nodes != null && nodes !== 1) {
+            errors.push(`${at}.roles.${role}.nodes: shared_node requires one node per role (got ${nodes})`);
+          }
+        }
+      }
       if (d?.router_port !== undefined && !isPd) errors.push(`${at}.router_port: only a pd_cluster preset sets the router port`);
+    };
+    const checkRoles = (delta, at) => {
+      for (const [role, d] of Object.entries(delta.roles || {})) {
+        const rolePath = `${at}.roles.${role}`;
+        checkDelta(d, rolePath);
+        if (d?.pcp > 1 && role !== "prefill") errors.push(`${rolePath}.pcp: only the prefill pool sets pcp`);
+        if (d?.devices === undefined) continue;
+        if (delta.shared_node ?? p.shared_node) {
+          errors.push(`${rolePath}.devices: shared_node assigns this role's devices automatically`);
+        }
+        if (Array.isArray(d.devices) && gpus != null && d.devices.some((id) => id >= gpus)) {
+          errors.push(`${rolePath}.devices: device IDs on ${p.hardware} must be below ${gpus}`);
+        }
+      }
     };
     checkDelta(p, where);
     checkTopology(p, where);
     checkSelect(p.select, `${where}.select`);
-    for (const [role, d] of Object.entries(p.roles || {})) {
-      checkDelta(d, `${where}.roles.${role}`);
-      if (d?.pcp > 1 && role !== "prefill") errors.push(`${where}.roles.${role}.pcp: only the prefill pool sets pcp`);
-    }
+    checkRoles(p, where);
     const points = presetPoints(p);
     if (points.filter((pt) => pt.default).length > 1) errors.push(`${where}.points: more than one default point`);
     for (const pt of points) {
@@ -481,10 +516,7 @@ export function validatePresets(recipe, taxonomy, strategyIds, kvStoreIds = [], 
       checkDelta(pt, at);
       checkTopology(pt, at);
       checkSelect(pt.select, `${at}.select`);
-      for (const [role, d] of Object.entries(pt.roles || {})) {
-        checkDelta(d, `${at}.roles.${role}`);
-        if (d?.pcp > 1 && role !== "prefill") errors.push(`${at}.roles.${role}.pcp: only the prefill pool sets pcp`);
-      }
+      checkRoles(pt, at);
     }
   }
   return errors;
