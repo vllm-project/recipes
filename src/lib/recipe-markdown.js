@@ -61,6 +61,7 @@ function serveSection(r) {
   if (r.deploy_type === "pd_cluster") {
     const mc = r.mooncake;
     out.push(`Disaggregated prefill/decode${r.pd_connector ? ` (KV transfer: \`${r.pd_connector}\`)` : ""}. ${mc || r.infra ? "Start in this order" : "Start both pools, then the router"}.`);
+    if (r.shared_node) out.push("", "Run Prefill and Decode in separate shells on the same host, `$PD_WORKER_HOST`.");
     const step = (title, description, command) => {
       out.push("", `### ${title}`, "");
       if (description) out.push(description, "");
@@ -81,15 +82,17 @@ function serveSection(r) {
       const p = r[role];
       if (!p?.command) continue;
       const nodes = p.node_commands || [{ ...p, node_rank: p.currentNode ?? 0 }];
-      out.push("", `### ${role === "prefill" ? "Prefill" : "Decode"}`, "",
-        "Run each command on its named node. Ranks differ; do not repeat one command on every node.");
+      out.push("", `### ${role === "prefill" ? "Prefill" : "Decode"}`, "", r.shared_node
+        ? `Local devices: ${p.devices.join(", ")}.`
+        : "Run each command on its named node. Ranks differ; do not repeat one command on every node.");
+      if (!r.shared_node && p.devices) out.push("", `Devices on each ${role} node: ${p.devices.join(", ")}.`);
       if (r.prefill.pcp > 1) {
         const ranks = p.parallelism === "dep" ? ` (${p.dpLocal} local ranks per node)` : "";
         out.push("", `TP ${p.tp} · PCP ${p.pcp} · DP ${p.dpSize}${ranks}.`);
       }
       for (const node of nodes) {
-        out.push("", `#### $${role.toUpperCase()}_NODE_${node.node_rank + 1} (node rank ${node.node_rank})`, "",
-          fence(withEnv(node.env, node.command)), ...dockerNote(node.docker_command));
+        if (!r.shared_node) out.push("", `#### $${role.toUpperCase()}_NODE_${node.node_rank + 1} (node rank ${node.node_rank})`);
+        out.push("", fence(withEnv(node.env, node.command)), ...dockerNote(node.docker_command));
       }
     }
     const defaultPort = r.router?.port === undefined ? "" : 'export ROUTER_PORT="${ROUTER_PORT:-' + r.router.port + '}"\n';
@@ -256,7 +259,9 @@ function pdOptions(recipe, resolved, strategies) {
   const routers = ["vllm", ...["dynamo", "smg", "ascend"].filter((key) => pd?.[key])];
   const values = (keys) => keys.map((key) => `\`${key}\``).join(", ");
   return [
-    "- `prefill_nodes`, `decode_nodes`: dedicated node counts for each pool under `strategy=pd_cluster`.",
+    resolved.rendering?.shared_node
+      ? "- This preset fixes both pools to one shared node, with node rank zero for each role."
+      : "- `prefill_nodes`, `decode_nodes`: dedicated node counts for each pool under `strategy=pd_cluster`.",
     `- \`prefill_mode\`, \`decode_mode\`: ${values(pdPoolModes(recipe))}.`,
     "- `prefill_rank`, `decode_rank`: zero-based node indices (`0` to the pool's node count minus one). These select the singular command; `node_commands[]` always includes every node.",
     `- \`pd_router\`: ${values(routers)}. Hardware and pool compatibility applies.`,

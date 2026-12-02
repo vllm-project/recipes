@@ -39,6 +39,22 @@ function option(argv, flag) {
   return argv[index + 1];
 }
 
+test("a dedicated PCP role can pin devices while the other role inherits its host mask", () => {
+  const recipe = fixture("ascend_910c", 2);
+  const roles = recipe.presets.ascend_pd.roles;
+  roles.prefill.devices = [0, 2, 4, 6, 8, 10, 12, 14];
+  const { prefill, decode } = render(recipe);
+  assert.equal(prefill.dpLocal, 2);
+  assert.equal(prefill.dpSize, 4);
+  for (const node of prefill.node_commands) {
+    assert.equal(node.env.ASCEND_RT_VISIBLE_DEVICES, roles.prefill.devices.join(","));
+    assert.ok(node.docker_argv.includes(`ASCEND_RT_VISIBLE_DEVICES=${roles.prefill.devices.join(",")}`));
+    assert.ok(!node.docker_argv.includes("--env=ASCEND_RT_VISIBLE_DEVICES"));
+  }
+  assert.equal(decode.devices, undefined);
+  assert.ok(decode.docker_argv.includes("--env=ASCEND_RT_VISIBLE_DEVICES"));
+});
+
 test("Ascend PCP emits one standard multi-port launch per node and advertises the same layout to its peers", () => {
   for (const [hw, devices] of [["ascend_910b", 8], ["ascend_910c", 16]]) {
     const r = render(fixture(hw, 2));

@@ -316,6 +316,7 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
         const delta = { args: strings, env: envMap, remove_args: { type: "array", items: { type: "string", pattern: "^--" } }, json_args: jsonArgs };
         const role = obj({ ...delta, nodes: { type: "integer", minimum: 1 }, parallelism: pdMode,
           data_parallel_lb: pdDpLb,
+          devices: { type: "array", minItems: 1, uniqueItems: true, items: { type: "integer", minimum: 0 } },
           tp: { type: "integer", minimum: 1 }, pp: { type: "integer", minimum: 1 }, pcp: { type: "integer", minimum: 1 } });
         const roles = obj({ prefill: role, decode: role });
         const select = obj({
@@ -333,6 +334,7 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
         ] };
         const routerPort = { type: "integer", minimum: 1, maximum: 65535 };
         const point = obj({
+          shared_node: { type: "boolean" },
           router_port: routerPort,
           label: { type: "string" },
           concurrency: { type: "integer", minimum: 1 },
@@ -350,6 +352,7 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
           hardware: gpuId,
           strategy: strategyId,
           data_parallel_lb: { const: "internal" },
+          shared_node: { type: "boolean" },
           router_port: routerPort,
           variants: { type: "array", minItems: 1, items: { type: "string" } },
           workload: { type: "string" },
