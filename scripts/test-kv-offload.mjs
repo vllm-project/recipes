@@ -185,7 +185,7 @@ test("resolveSelection gates per hardware like synthesis", () => {
   assert.match(h100.rendering.command, /KVShrinkConnector/);
 });
 
-test("DGX Spark excludes the 220 and 512 GiB host cache presets", () => {
+test("DGX Spark excludes host cache presets larger than its shared memory", () => {
   const r = recipe({
     meta: { title: "KV offload", hardware: { dgx_spark_gb10: "verified" } },
     variants: { default: { precision: "bf16", vram_minimum_gb: 20 } },
@@ -195,11 +195,12 @@ test("DGX Spark excludes the 220 and 512 GiB host cache presets", () => {
     hardware, strategy: "single_node_tp", kv_offload,
   }), strategies, taxonomy);
 
-  for (const option of ["simple", "offloading_cpu"]) {
+  for (const option of ["simple", "offloading_cpu", "lmcache"]) {
     const spark = render("dgx_spark_gb10", option);
     assert.equal(spark.selection.hardware, "dgx_spark_gb10");
     assert.equal(spark.selection.kv_offload, null);
     assert.ok(!spark.rendering.argv.includes("--kv-transfer-config"));
+    assert.ok(!spark.rendering.companions?.some((c) => c.feature === `kv_offload:${option}`));
     assert.equal(render("h100", option).selection.kv_offload, option);
   }
   assert.equal(render("dgx_spark_gb10", "offloading_fs").selection.kv_offload, "offloading_fs");
