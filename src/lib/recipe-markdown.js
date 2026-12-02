@@ -5,6 +5,7 @@
 
 import { maxVersion, hardwareInstall, hwPipOverride, isFeatureSupportedOnHardware, isPipInstallAvailable, pdPoolModes, resolveInstall } from "./command-synthesis.js";
 import { whenMatches } from "./recipe-context.js";
+import { pdNodeHost } from "./pd-instances.js";
 import { SELECTION_PARAMS, defaultFeaturesFor, synthesizeInstall } from "./recipe-render.js";
 import { envToExports } from "./env-format.js";
 
@@ -13,9 +14,7 @@ const fence = (code, lang = "bash") => {
   return `${ticks}${lang}\n${code.trimEnd()}\n${ticks}`;
 };
 
-const envExports = envToExports;
-
-const withEnv = (env, command) => [envExports(env), command].filter(Boolean).join("\n");
+const withEnv = (env, command, quoteEnv = false) => [envToExports(env, quoteEnv), command].filter(Boolean).join("\n");
 
 function labelVariant(recipe, key) {
   const v = recipe.variants?.[key] || {};
@@ -33,6 +32,7 @@ function configLine(recipe, resolved, strategies) {
   if (!resolved.omni) {
     parts.push(`strategy \`${selection.strategy}\` (${strategies[selection.strategy]?.display_name || selection.strategy})`);
     if (rendering?.deploy_type === "multi_node" || rendering?.deploy_type === "kv_store_lb") parts.push(`${rendering.node_count} node${rendering.node_count === 1 ? "" : "s"}${rendering.deploy_type === "kv_store_lb" ? " per instance" : ""}`);
+    if (rendering?.prefill?.instances || rendering?.decode?.instances) parts.push(`${rendering.node_count} nodes total`);
   }
   parts.push(`variant \`${selection.variant}\` (${labelVariant(recipe, selection.variant)})`);
   if (selection.task) parts.push(`task \`${selection.task}\``);
@@ -81,7 +81,6 @@ function serveSection(r) {
     for (const role of ["prefill", "decode"]) {
       const p = r[role];
       if (!p?.command) continue;
-      const nodes = p.node_commands || [{ ...p, node_rank: p.currentNode ?? 0 }];
       out.push("", `### ${role === "prefill" ? "Prefill" : "Decode"}`, "", r.shared_node
         ? `Local devices: ${p.devices.join(", ")}.`
         : "Run each command on its named node. Ranks differ; do not repeat one command on every node.");
@@ -90,9 +89,19 @@ function serveSection(r) {
         const ranks = p.parallelism === "dep" ? ` (${p.dpLocal} local ranks per node)` : "";
         out.push("", `TP ${p.tp} · PCP ${p.pcp} · DP ${p.dpSize}${ranks}.`);
       }
-      for (const node of nodes) {
-        if (!r.shared_node) out.push("", `#### $${role.toUpperCase()}_NODE_${node.node_rank + 1} (node rank ${node.node_rank})`);
-        out.push("", fence(withEnv(node.env, node.command)), ...dockerNote(node.docker_command));
+      const groups = p.instances ?? [{ instance_index: 0, node_commands: p.node_commands || [{ ...p, node_rank: p.currentNode ?? 0 }] }];
+      for (const group of groups) {
+        if (p.instances) {
+          const id = group.engine_id == null ? "" : ` · engine_id ${JSON.stringify(group.engine_id)}`;
+          out.push("", `#### Instance ${group.instance_index + 1}${id}`);
+        }
+        for (const node of group.node_commands) {
+          if (!r.shared_node) {
+            const host = pdNodeHost(role, { nodes: p.nodes, currentInstance: group.instance_index }, node.node_rank);
+            out.push("", `${p.instances ? "#####" : "####"} ${host} (node rank ${node.node_rank})`);
+          }
+          out.push("", fence(withEnv(node.env, node.command, !!(r.prefill.instances || r.decode.instances))), ...dockerNote(node.docker_command));
+        }
       }
     }
     const defaultPort = r.router?.port === undefined ? "" : 'export ROUTER_PORT="${ROUTER_PORT:-' + r.router.port + '}"\n';
@@ -122,7 +131,7 @@ function serveSection(r) {
     if (r.router?.command && (r.instances ?? 1) > 1) out.push("", `### ${step++}. Router`, "", fence(r.router.command));
     return out;
   }
-  out.push(fence([envExports(r.env), r.setup, r.command].filter(Boolean).join("\n")));
+  out.push(fence([envToExports(r.env), r.setup, r.command].filter(Boolean).join("\n")));
   for (const c of r.companions || []) {
     out.push("", `### ${c.label}${c.after ? " (start after vLLM)" : ""}`, "");
     if (c.description) out.push(c.description, "");
@@ -258,14 +267,23 @@ function pdOptions(recipe, resolved, strategies) {
   const pd = strategies.pd_cluster;
   const routers = ["vllm", ...["dynamo", "smg", "ascend"].filter((key) => pd?.[key])];
   const values = (keys) => keys.map((key) => `\`${key}\``).join(", ");
+  const hasInstances = resolved.rendering?.prefill?.instances || resolved.rendering?.decode?.instances;
   return [
     resolved.rendering?.shared_node
       ? "- This preset fixes both pools to one shared node, with node rank zero for each role."
+      : hasInstances ? "- `prefill_nodes`, `decode_nodes`: dedicated nodes per instance in each role."
       : "- `prefill_nodes`, `decode_nodes`: dedicated node counts for each pool under `strategy=pd_cluster`.",
     `- \`prefill_mode\`, \`decode_mode\`: ${values(pdPoolModes(recipe))}.`,
-    "- `prefill_rank`, `decode_rank`: zero-based node indices (`0` to the pool's node count minus one). These select the singular command; `node_commands[]` always includes every node.",
-    `- \`pd_router\`: ${values(routers)}. Hardware and pool compatibility applies.`,
-    `- \`pd_connector\`: ${values(Object.keys(pd?.connectors || {}))}. Select independently of the router; catalog hardware/router compatibility still applies.`,
+    ...(hasInstances ? [
+      "- `prefill_instance`, `decode_instance`: zero-based instance index in the preset's role list. `instances[].node_commands[]` includes every instance and node.",
+      "- `prefill_rank`, `decode_rank`: zero-based node index within the selected instance. `node_commands[]` includes that instance's nodes.",
+    ] : ["- `prefill_rank`, `decode_rank`: zero-based node indices (`0` to the pool's node count minus one). These select the singular command; `node_commands[]` always includes every node."]),
+    ...(hasInstances ? [
+      `- This preset uses \`pd_router=${resolved.rendering.pd_router}\` and \`pd_connector=${resolved.rendering.pd_connector}\` for its instance lists.`,
+    ] : [
+      `- \`pd_router\`: ${values(routers)}. Hardware and pool compatibility applies.`,
+      `- \`pd_connector\`: ${values(Object.keys(pd?.connectors || {}))}. Select independently of the router; catalog hardware/router compatibility still applies.`,
+    ]),
   ];
 }
 
