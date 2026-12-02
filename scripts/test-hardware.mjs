@@ -187,6 +187,26 @@ test("the schema accepts a per-hardware Docker shm size and rejects shell text",
   assert.equal(validate(variants("320g --ipc=host")), false);
 });
 
+test("950DT worker containers include Unified Bus resources only when the exact variant requests them", () => {
+  const validate = new Ajv({ strict: false }).compile(buildRecipeSchema({ taxonomy, strategies }).properties.variants);
+  const argv = ["vllm", "serve", "org/model"];
+  for (const id of ["ascend_950dt", "ascend_950dt_8x", "ascend_910b", "npu", "h200"]) {
+    const ub = id === "ascend_950dt" || id === "ascend_950dt_8x";
+    const variant = { precision: "mxfp8", vram_minimum_gb: 1, hardware_overrides: { [id]: { docker_ub: true } } };
+    assert.equal(validate({ default: variant }), ub, id);
+    if (!profiles[id]) continue;
+    for (const v of [variant, {}]) {
+      const meta = computeDockerMeta(recipe(), v, profiles[id], id);
+      const shell = buildDockerRun({ command: argv.join(" "), ...meta });
+      const docker = buildDockerArgv({ argv, meta });
+      for (const resource of ["/dev/ummu", "/dev/uburma", "/lib/route.conf:/lib/route.conf:ro"]) {
+        assert.equal(shell.includes(resource), ub && v === variant, id);
+        assert.equal(docker.includes(resource), ub && v === variant, id);
+      }
+    }
+  }
+});
+
 test("an Ascend variant can opt into host IPC for shared Engram tables", () => {
   const hardware_overrides = { ascend_910c: { docker_ipc: "host", docker_shm_size: "320g" } };
   const variant = { precision: "int4", vram_minimum_gb: 64, hardware_overrides };

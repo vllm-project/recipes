@@ -56,6 +56,7 @@
 // topology together with its flags.
 
 import { envToExports } from "./env-format.js";
+import { validatePdInstanceDelta } from "./pd-instances.js";
 
 export const BASELINE = "baseline";
 const ROLES = ["prefill", "decode"];
@@ -124,7 +125,7 @@ function mergeDelta(a = {}, b = {}) {
   if (env) out.env = env;
   if (remove) out.remove_args = remove;
   if (json) out.json_args = json;
-  for (const k of ["nodes", "parallelism", "tp", "pp", "pcp", "data_parallel_lb", "devices"]) if (b[k] !== undefined) out[k] = b[k];
+  for (const k of ["nodes", "parallelism", "tp", "pp", "pcp", "data_parallel_lb", "devices", "instances"]) if (b[k] !== undefined) out[k] = b[k];
   return out;
 }
 
@@ -149,9 +150,12 @@ export function effectivePreset(preset, pointKey, inheritedRoleMode, hardwareDev
       const baseRole = preset.roles?.[role];
       const pointRole = pt.roles?.[role];
       const merged = mergeDelta(baseRole, pointRole);
-      // A shared point derives both device lists from the host. Keep an explicit
-      // list on the point so validation can report the incompatible declaration.
-      if (changesSharing && out.shared_node && pointRole?.devices === undefined) delete merged.devices;
+      // Switching to one shared host discards the dedicated layout. Preserve
+      // explicit point fields so validation can report conflicting declarations.
+      if (changesSharing && out.shared_node) {
+        if (pointRole?.devices === undefined) delete merged.devices;
+        if (pointRole?.instances === undefined) delete merged.instances;
+      }
       if (baseRole?.tp != null && pointRole?.tp === undefined) {
         // TP/TEP widths qualify a particular pool; DEP widths apply per rank.
         const mode = baseRole.parallelism ?? inheritedRoleMode?.(role);
@@ -528,6 +532,16 @@ export function validatePresets(recipe, taxonomy, strategyIds, kvStoreIds = [], 
         const rolePath = `${at}.roles.${role}`;
         checkDelta(d, rolePath);
         if (d?.pcp > 1 && role !== "prefill") errors.push(`${rolePath}.pcp: only the prefill pool sets pcp`);
+        if (Array.isArray(d?.instances)) {
+          if (delta.shared_node ?? p.shared_node) {
+            errors.push(`${rolePath}.instances: independent instances require dedicated nodes`);
+          }
+          d.instances.forEach((instance, index) => {
+            const instancePath = `${rolePath}.instances[${index}]`;
+            checkDelta(instance, instancePath);
+            for (const error of validatePdInstanceDelta(instance)) errors.push(`${instancePath}: ${error}`);
+          });
+        }
         if (d?.devices === undefined) continue;
         if (delta.shared_node ?? p.shared_node) {
           errors.push(`${rolePath}.devices: shared_node assigns this role's devices automatically`);
