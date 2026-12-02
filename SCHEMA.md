@@ -828,6 +828,55 @@ Changing the number of devices rederives TP/TEP unless the point supplies
 `shared_node: true` drops inherited lists and uses the shared-node halves.
 Specify device IDs only on dedicated presets or points.
 
+### Ascend Store pool launches
+
+For an existing pool, an opt-in Huawei `pd_cluster` preset can declare a fixed
+process layout. Set `select.pd_router: ascend`, `select.pd_connector: mooncake_ascend`
+and `select.kv_offload` to `ascend_store_mooncake` or `ascend_store_memcache`.
+Name the qualified hardware and variants. Selecting the backend in KV Offload
+chooses the applicable preset. Ordinary PD and other hardware retain their
+existing defaults.
+
+- `pd_launch.hosts` lists physical host IDs. Names are lowercase identifiers.
+  Hosts may contribute to both roles. `proxy.host` selects a host and optional
+  `proxy.args` supplies proxy tuning flags. `router_port` is the proxy HTTP port.
+  An optional `model_path` points to weights already mounted in the container.
+  Otherwise the role uses the variant's checkpoint.
+  Use `unset_env` to clear inherited environment overrides identified by the tutorial.
+- In each role, set `tp`, `pp` and list one `instances` entry per independent
+  `vllm serve`. Each entry has a unique `id`, `host`, visible `devices`,
+  `dp_start`, `local_dp`, `http_port`, transfer `kv_port` and store `lookup_id`.
+  The latter is a local IPC identifier. Preserve the tutorial's JSON types.
+  The number of visible devices equals TP × PP × local DP. Set role `rank_arg`
+  to `rank` for individually launched external ranks or `start_rank` for
+  a process serving a slice of the distributed DP group.
+  With `pd_launch`, assign devices on each instance and omit the ordinary PD
+  role-level `devices` and `shared_node: true` settings. Assign P and D instances
+  to the same host ID to describe a shared host.
+- Role `args/env/json_args` carry model tuning and the **transfer** connector.
+  The renderer adds the selected store and emits a single role-specific
+  `MultiConnector`. Model configurations live inside the prepared containers.
+  Before launching Memcache, check each local role's approved INI has an
+  explicit `ubsio.standalone.force_new_disk=false`.
+- `pd_launch.stages` orders the launch cards. A `start` list names instances or
+  `proxy`. `wait: http_ready` refers to that stage's instances.
+  `wait: {http_ready: [d1, d2]}` checks named services and
+  `wait: {instance: d1, log_contains: "Started DP Coordinator process"}`
+  documents a coordinator prerequisite before starting its peers.
+
+The JSON rendering includes `pd_launch` and per-role
+`node_commands[].instances[]`. Use the node's `command/argv` to start all
+its processes, or an instance's `command/argv` to start just that instance.
+`serve_argv` exposes its model arguments for inspection. Run the commands in
+the indicated existing containers. The proxy lists one HTTP endpoint per
+instance. Site-specific values entered in the builder stay out of shared URLs.
+
+The [sample overlays](scripts/fixtures/ascend-pools/overlays) exercise MiniMax
+M3.1 Flash on A3 and 950DT and Qwen3.8 Flash Next on A2, A3 and 950DT. Run
+`pnpm preview:ascend-pools` to open these examples through the regular model
+pages or `pnpm test:ascend-pools` to validate their published renderings.
+Production channels obtain model presets through the normal Ascend source lock.
+
 ### Router ports in PD presets
 
 Set `router_port` on a `pd_cluster` preset to choose its client-facing port
