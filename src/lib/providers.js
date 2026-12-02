@@ -60,6 +60,7 @@ export const PROVIDERS = {
   "ibm-granite":     { display_name: "IBM Granite",              logo: "/providers/ibm-granite.png" },
   "autotrust":       { display_name: "AutoTrust",                logo: "/providers/autotrust.jpeg" },
   "adventists-ai":   { display_name: "Adventists AI",            logo: "/providers/adventists-ai.jpeg" },
+  "Amazon-FMR":      { display_name: "Amazon FMR",               logo: "/providers/Amazon-FMR.png" },
 };
 
 export function getProviderLogo(hfOrg) {
