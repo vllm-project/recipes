@@ -4,7 +4,7 @@
 // same thing wherever it is read.
 
 import { checkpointLink } from "./checkpoint-link.js";
-import { effectivePreset, presetPoints, presetSelect, resolvePresetKey, withPreset } from "./recipe-presets.js";
+import { defaultPresetForHardware, effectivePreset, presetPinsLane, presetPoints, presetSelect, resolvePresetKey, withPreset } from "./recipe-presets.js";
 import { ADVANCED_OPTIONS } from "./advanced-options.js";
 import { SELECTION_PARAMS } from "./selection-params.js";
 import { selectPdDecode } from "./pd-decode-selection.js";
@@ -661,6 +661,47 @@ export function resolveSelection(recipe, query, strategies, taxonomy) {
   let variant = recipe.variants?.[variantKey] || {};
   const reqHw = get("hardware");
   const reqProfile = profiles[reqHw];
+  // The preset this page opens on: an explicit `?preset=`, else — when the
+  // reader named no `?strategy=` — the hardware's `default: true` preset. A
+  // link that pins `?strategy=` without a preset asked for that strategy as
+  // written, so it isn't a landing state.
+  const landing = !get("strategy") && !get("preset");
+  const openingPreset = get("preset") && recipe.presets?.[get("preset")]
+    ? { key: get("preset"), ...recipe.presets[get("preset")] }
+    : landing ? defaultPresetForHardware(recipe, reqHw) : null;
+
+  // A preset is the author saying "on this hardware this checkpoint *is* the
+  // lane", including the variant it pins. Following that is what makes the
+  // preset reachable at all: `presetApplies` gates a preset on the variant
+  // already agreeing, so one pinning `variants: [ascend_w4a8]` is unreachable
+  // from the plain `default` variant and the page silently falls back to
+  // Baseline, dropping the lane's PD wiring. Only when the reader didn't name a
+  // variant themselves.
+  //
+  // `pickLinkedVariant` above already resolves a hardware-only link, but it
+  // reads `meta.default_variant` and `supported_hardware` — it never consults a
+  // preset, so it can't reach a lane the preset pins. A preset is the more
+  // specific statement, so it wins here, and only when it pins a variant: a
+  // preset that names none leaves the linked choice alone.
+  //
+  // This has to happen *before* the hardware is validated: the Ascend lanes'
+  // plain `default` variant isn't supported on their NPU profiles, so checking
+  // the request against it would reject the very hardware the preset is for.
+  // Only adopt a variant that actually runs on the requested hardware.
+  //
+  // A named `?preset=` that belongs to another hardware is not this page's
+  // lane: adoption waits for `presetApplies` to settle the hardware, which for
+  // a mismatched preset resolves to Baseline. Otherwise a stale or copied
+  // `?preset=b200_…` would drag its pinned variant onto an h100 page and leave
+  // it there once the preset itself was dropped.
+  const presetOwnsHw = !reqHw || !openingPreset?.hardware || openingPreset.hardware === reqHw;
+  if (!get("variant") && presetOwnsHw && openingPreset?.variants?.length && reqProfile) {
+    const v = openingPreset.variants.find((k) => recipe.variants?.[k]
+      && isPrecisionCompatible(reqProfile, recipe.variants[k])
+      && isVariantHardwareSupported(recipe.variants[k], reqHw, reqProfile));
+    if (v) { variantKey = v; variant = recipe.variants[v]; }
+  }
+
   const requestedHardwareAvailable = reqProfile
     && (!reqProfile.restricted || reqHw in (recipe.meta?.hardware || {}))
     && isHardwareSupported(recipe, reqHw);
@@ -736,7 +777,18 @@ export function resolveSelection(recipe, query, strategies, taxonomy) {
   });
   const recommended = recommendStrategy(recipe, hwProfile, nodeCount);
   const reqStrategy = get("strategy");
+  // The opening preset's strategy outranks the generic recommendation — that
+  // lane is the one the author qualified — but only when this node count can
+  // actually run it, and only when the preset still applies to the hardware and
+  // variant the page settled on. A reader who named a `?variant=` the preset
+  // doesn't pin keeps their variant, so they must not silently inherit half the
+  // lane (its strategy) either — the same gate `presetApplies` applies before a
+  // preset is shown as active. An explicit `?strategy=` still wins above.
+  const wantedStrategy = presetPinsLane(openingPreset, hwId, variantKey)
+    ? openingPreset.strategy
+    : null;
   const strategy = offered.includes(reqStrategy) ? reqStrategy
+    : offered.includes(wantedStrategy) ? wantedStrategy
     : offered.includes(recommended) ? recommended
     : (offered[0] || recommended);
   if (scalable && strategy !== "pd_cluster") {
