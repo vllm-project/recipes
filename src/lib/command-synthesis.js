@@ -1,4 +1,5 @@
 import { applyPresetArgOps, effectivePreset, toggleOwnedFlags, matchingPresets, presetImage, presetPoints, resolvePresetKey, withPreset } from "./recipe-presets.js";
+import { isEnvPassthrough } from "./env-format.js";
 
 /**
  * Core command synthesis: Recipe + Variant + Strategy + Hardware + Features → vllm serve command.
@@ -1179,10 +1180,10 @@ export function pickDefaultHardware(hwProfiles, variant, recipe) {
 // hardware (Rubin's nightly), which is why it outranks a recipe's general pin.
 //
 // `docker_image` shapes:
-//   "vllm/vllm-openai:x"               (NVIDIA-only)
-//   { nvidia, amd, tpu }               (brand-keyed; each value is a string)
-//   { cu129, cu130 }                   (NVIDIA CUDA-keyed — explicit paired tags,
-//                                        auto-suffix is skipped in favor of these)
+//   "vllm/vllm-openai:x"                    (NVIDIA-only)
+//   { nvidia, amd, tpu, intel }             (brand-keyed; each value is a string)
+//   { cu129, cu130 }                        (NVIDIA CUDA-keyed — explicit paired tags,
+//                                            auto-suffix is skipped in favor of these)
 //   { nvidia: { cu129, cu130 }, amd, tpu }  (mixed: NVIDIA value may be a CUDA map)
 // Exact variant+hardware overrides may also set
 //   variants.<key>.hardware_overrides.<hw_id>.docker_image
@@ -1310,6 +1311,7 @@ export function cu129DockerImage(image, minVllmVersion = null) {
 export function hardwareInstall(recipe, variant, hwProfile, hwId) {
   return variant?.hardware_overrides?.[hwId]?.install
     || recipe?.hardware_overrides?.[hwId]?.install
+    || variant?.hardware_overrides?.[hwProfile?.generation]?.install
     || hwProfile?.install
     || null;
 }
@@ -1326,7 +1328,7 @@ function isDockerEnabled(recipe, variant, hwProfile) {
 
 // When a CUDA map is in play, `cudaMap` is returned so the caller can pick by
 // the user's `dockerCudaVariant` toggle instead of appending `-cu129`.
-export function computeDockerMeta(recipe, variant, hwProfile, hwId = null, taxonomy = null) {
+export function computeDockerMeta(recipe, variant, hwProfile, hwId = null, taxonomy = null, pinnedImage = null) {
   // When `model.nightly_required: true` and no explicit `docker_image` pin,
   // swap the brand defaults to nightly tags so the Install block matches the
   // nightly pip wheel that's also being rendered. vLLM publishes `:nightly`
@@ -1355,19 +1357,13 @@ export function computeDockerMeta(recipe, variant, hwProfile, hwId = null, taxon
   const npuDeviceCount = isNpu ? hwProfile?.gpu_count ?? 1 : 0;
   // Ascend deliberately has no `brandKey` of its own: vLLM publishes no NPU
   // image, so every Ascend recipe pins one through `hardware_overrides`, which
-  // `exactHardwareOverride` resolves before the brand defaults are consulted.
+  // the hardware image selection resolves before the brand defaults are consulted.
   const brandKey = isApple ? "apple" : isPpu ? "ppu" : isTpu ? "tpu" : isAmd ? "amd" : isIntel ? "intel" : "nvidia";
   // Exact variant+hardware image overrides win over variant-wide and
   // model-wide images (for example, an MI355X-only ROCm nightly).
-  const exactHardwareOverride = hwId
-    ? variant?.hardware_overrides?.[hwId]?.docker_image
-    : null;
-  const dockerEnabled = isDockerEnabled(recipe, variant, hwProfile)
-    // A per-hardware install statement can declare that no published image
-    // runs this recipe on this hardware (e.g. support not yet in any image):
-    // skip the docker wrap so the command renders as bare `vllm serve`.
-    && hardwareInstall(recipe, variant, hwProfile, hwId)?.docker !== false
-    && (!isPpu || !!exactHardwareOverride || !!hwProfile?.docker_image);
+  const exact = variant?.hardware_overrides?.[hwId];
+  const generation = variant?.hardware_overrides?.[hwProfile?.generation];
+  const imageOwner = [exact, generation, hwProfile].find((entry) => entry?.docker_image);
 
   const isCudaMap = (v) =>
     v && typeof v === "object" && ("cu129" in v || "cu130" in v);
@@ -1375,9 +1371,7 @@ export function computeDockerMeta(recipe, variant, hwProfile, hwId = null, taxon
   // Images whose entrypoint is not `vllm serve` (NVIDIA-base community builds
   // run nvidia_entrypoint.sh, which execs the first CMD token) need the serve
   // command restated in CMD, or the model id is executed as a path.
-  const exactCmdPrefix = hwId
-    ? variant?.hardware_overrides?.[hwId]?.docker_serve_command
-    : null;
+  const exactCmdPrefix = exact?.docker_serve_command ?? generation?.docker_serve_command;
   const cmdPrefix = typeof exactCmdPrefix === "string" && exactCmdPrefix.trim()
     ? exactCmdPrefix.trim()
     : null;
@@ -1385,13 +1379,11 @@ export function computeDockerMeta(recipe, variant, hwProfile, hwId = null, taxon
     ? variant?.hardware_overrides?.[hwId]?.docker_shm_size || null
     : null;
 
-  let pinned = typeof exactHardwareOverride === "string"
-    ? exactHardwareOverride
-    : hwProfile?.docker_image || null;
+  let pinned = pinnedImage || imageOwner?.docker_image || null;
   let cudaMap = null;
 
   function applyOverride(override) {
-    if (!override || pinned || cudaMap) return;
+    if (isPpu || !override || pinned || cudaMap) return;
     if (typeof override === "string") {
       if (brandKey === "nvidia") pinned = override;
       return;
@@ -1412,6 +1404,10 @@ export function computeDockerMeta(recipe, variant, hwProfile, hwId = null, taxon
   // A partial variant override falls back to the model image for brands it
   // does not cover instead of skipping directly to the global default.
   applyOverride(recipe.model?.docker_image);
+
+  const dockerEnabled = isDockerEnabled(recipe, variant, hwProfile)
+    && hardwareInstall(recipe, variant, hwProfile, hwId)?.docker !== false
+    && (!isPpu || !!pinned);
 
   // Intel XPU ships in a dedicated image, not the CPU one. Otherwise, with a
   // CUDA map, `image` defaults to the cu130 (upstream baseline) pick so
@@ -1434,6 +1430,7 @@ export function computeDockerMeta(recipe, variant, hwProfile, hwId = null, taxon
   return {
     image,
     cacheMount: taxonomy?.model_hubs?.[variant?.hub]?.cache,
+    vllmVersion: image && image === imageOwner?.docker_image ? imageOwner.install?.docker?.vllm_version : undefined,
     dockerEnabled,
     gpuFlags,
     brandKey,
@@ -1530,7 +1527,7 @@ function servedPort(tokens, fallback = 8000) {
 export function buildDockerRun(options) {
   const { command, env, image, gpuFlags, port = null, isNpu = false, isPpu = false, cmdPrefix = null, setupCommand = null, hostNetwork = false, extraFlags = [], shmSize = "16g", cacheMount = "~/.cache/huggingface:/root/.cache/huggingface" } = options;
   const envFlags = Object.entries(env || {})
-    .map(([k, v]) => `-e ${k}=${v}`)
+    .map(([k, v]) => isEnvPassthrough(k, v) ? `-e ${k}` : `-e ${k}=${v}`)
     .join(" \\\n  ");
   const modelId = command.match(/^vllm serve (\S+)/)?.[1] || "MODEL";
   const localMount = localModelMount(modelId);
@@ -1573,7 +1570,7 @@ export function buildDockerArgv({ argv, env, meta, port = null, hostNetwork = fa
   const pubPort = port ?? servedPort(argv);
   const envFlags = [];
   for (const [k, v] of Object.entries(env || {})) {
-    envFlags.push("-e", `${k}=${v}`);
+    envFlags.push("-e", isEnvPassthrough(k, v) ? k : `${k}=${v}`);
   }
   // `vllm serve <model> <...flags>` → CMD becomes `<model> <...flags>` since
   // the image's entrypoint is already `vllm serve`.
@@ -2299,7 +2296,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
       //     tp:          <int>                  (default: 1 for dep, poolGpus for tp)
       //     parallel_flag: "--…"                (last-resort override)
       //
-      // Legacy fallback (pdNodes null):
+      // Legacy fallback (no selection):
       //   - nodeCount===1 → both roles on one node, TP=gpuCount/2 each (50/50)
       //   - nodeCount===2 → one full node per role, TP=gpuCount each
       const roleKey = roleOverride;
@@ -2624,7 +2621,9 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
 
   // Helper to merge env
   function buildEnv(roleOverride) {
-    const env = {};
+    const pool = roleOverride && strategy.deploy_type === "pd_cluster" ? roleMeta(roleOverride) : null;
+    const spansNodes = pool ? pool.nodes > 1 : strategy.deploy_type === "multi_node" && nodeCount > 1;
+    const env = spansNodes ? { ...hwProfile.multi_node_env } : {};
 
     // Base env
     Object.assign(env, recipe.model?.base_env || {});
@@ -2662,15 +2661,8 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
     // With per-role `nodes` (new model):
     //   nodes >= 1 → this role owns whole node(s), list all local GPUs
     //   nodes === 0 (legacy co-located half) → split 0..N/2-1 / N/2..N-1
-    if (strategy.deploy_type === "pd_cluster" && roleOverride) {
-      const raw = pdNodes ? pdNodes[roleOverride] : undefined;
-      const pdRoleObj =
-        typeof raw === "number" ? { nodes: raw }
-        : (raw && typeof raw === "object") ? raw
-        : {};
-      const legacyNodes = nodeCount > 1 ? 1 : 0;
-      const rolePoolNodes =
-        typeof pdRoleObj.nodes === "number" ? pdRoleObj.nodes : legacyNodes;
+    if (pool) {
+      const rolePoolNodes = pool.nodes;
       if (rolePoolNodes >= 1) {
         // Dedicated node(s) — each node owns all its local GPUs. Same value
         // is correct whether the pool is DEP (vllm spawns local ranks) or TP.

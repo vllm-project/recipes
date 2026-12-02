@@ -210,3 +210,30 @@ guide: |
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("platform images and exact Docker versions", () => {
+  const set = (r, version) => {
+    r.variants.default.hardware_overrides = { ppu: { docker_image: "example/ppu:tag", install: { docker: { vllm_version: version } } } };
+  };
+  assert.deepEqual(errorsFor((r) => set(r, "0.32.0")), []);
+  assert.ok(errorsFor((r) => set(r, "0.32.0+")).length);
+  assert.ok(errorsFor((r) => { r.variants.default.docker_image = { ppu: "example/ppu:tag" }; }).length);
+  assert.ok(errorsFor((r) => { r.model.docker_image = { ppu: "example/ppu:tag" }; }).length);
+});
+
+test("Docker build versions require an image in the same hardware override", () => {
+  for (const [hardware, inherited] of [["m890", { ppu: { docker_image: "example/ppu:tag" } }], ["vr200", {}]]) {
+    const errors = (docker, image) => errorsFor((r) => {
+      r.variants.default.hardware_overrides = {
+        ...inherited,
+        [hardware]: { install: { docker }, ...(image !== undefined && { docker_image: image }) },
+      };
+    });
+    const docker = { vllm_version: "0.32.0" };
+    assert.ok(errors(docker).some((e) => e.keyword === "required" && e.params.missingProperty === "docker_image"));
+    assert.ok(errors(docker, "").some((e) => e.keyword === "minLength"));
+    assert.deepEqual(errors(docker, "example/platform:tag"), []);
+    assert.deepEqual(errors({ note: "Use the platform image." }), []);
+    assert.deepEqual(errors(false), []);
+  }
+});
