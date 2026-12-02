@@ -17,6 +17,9 @@
  *
  * --strict also fails on overlays whose target recipe doesn't exist (CI for
  * overlay repos); scope violations and ownership conflicts always fail.
+ *
+ * RECIPES_HIDDEN="org/repo,org/repo" leaves recipes out: they (and their
+ * overlays) are skipped unparsed, so no page, JSON or listing carries them.
  */
 
 import fs from "fs";
@@ -24,7 +27,7 @@ import path from "path";
 import { fileURLToPath } from "url";
 import yaml from "js-yaml";
 import { applyOverlay, hasGuideMarkers, resolveScope, splitOverlay, stripGuideMarkers, variantInScope } from "../src/lib/overlay-merge.js";
-import { ROOT, defersTo, loadLock, loadOverrides, loadSources, parseArgs, resolveSourceDir } from "./lib/content-sources.mjs";
+import { ROOT, defersTo, loadHidden, loadLock, loadOverrides, loadSources, parseArgs, resolveSourceDir } from "./lib/content-sources.mjs";
 
 // Highest recipe schema this renderer understands (source manifest.yaml).
 export const SUPPORTED_SCHEMA_VERSION = 1;
@@ -92,7 +95,7 @@ function link(target, dest) {
   else fs.symlinkSync(path.relative(path.dirname(dest), target), dest);
 }
 
-export function assembleChannel(channel, { strict = false, overrides = {}, quiet = false } = {}) {
+export function assembleChannel(channel, { strict = false, overrides = {}, quiet = false, hidden = loadHidden() } = {}) {
   const { channels } = loadSources();
   const sources = channels[channel];
   if (!sources) throw new Error(`sources.yaml has no channel "${channel}"`);
@@ -110,6 +113,7 @@ export function assembleChannel(channel, { strict = false, overrides = {}, quiet
   const overlays = new Map(); // hf_id → [{ name, spec, file, rel, sha, ctx }]
   const sourceInfo = {};
   const localDirs = [];
+  const held = new Set(); // hf_ids RECIPES_HIDDEN kept out of the tree
   let deferred = 0;
   // A source that defers goes after the others, so the copies it skips are
   // never parsed or scope-checked.
@@ -127,6 +131,12 @@ export function assembleChannel(channel, { strict = false, overrides = {}, quiet
     for (const file of findYamlFiles(modelsDir)) {
       const hfId = hfIdOf(modelsDir, file);
       if (!hfId) continue;
+      // Hidden: skipped unparsed, like a deferred copy (its source's PR
+      // check and the lock bump, which don't set the variable, validate it).
+      if (hidden.has(hfId.toLowerCase())) {
+        held.add(hfId);
+        continue;
+      }
       const rel = path.relative(dir, file);
       const prev = owners.get(hfId);
       if (prev && defersTo(spec).includes(prev.name)) {
@@ -180,7 +190,7 @@ export function assembleChannel(channel, { strict = false, overrides = {}, quiet
     }
     for (const file of overlayFiles) {
       const hfId = hfIdOf(overlaysDir, file);
-      if (!hfId) continue;
+      if (!hfId || hidden.has(hfId.toLowerCase())) continue;
       if (!overlays.has(hfId)) overlays.set(hfId, []);
       overlays.get(hfId).push({ name, spec, file, rel: path.relative(dir, file), sha, ctx });
     }
@@ -196,6 +206,7 @@ export function assembleChannel(channel, { strict = false, overrides = {}, quiet
   }
 
   const provenance = {};
+  const hiddenKeys = [...hidden.keys()];
   let merged = 0;
   for (const [hfId, owner] of [...owners].sort(([a], [b]) => a.localeCompare(b))) {
     const dest = path.join(tmp, "models", `${hfId}.yaml`);
@@ -218,7 +229,10 @@ export function assembleChannel(channel, { strict = false, overrides = {}, quiet
         edit_url: editUrl(o.spec, o.rel),
       })),
     };
-    if (ovs.length === 0 && !hasGuideMarkers(raw)) {
+    // A recipe naming a hidden one in meta.related_recipes is rewritten
+    // without that entry: the JSON API publishes `meta` as written.
+    const plain = ovs.length === 0 && !hasGuideMarkers(raw);
+    if (plain && !hiddenKeys.some((k) => raw.toLowerCase().includes(k))) {
       link(owner.file, dest);
       continue;
     }
@@ -235,14 +249,21 @@ export function assembleChannel(channel, { strict = false, overrides = {}, quiet
       for (const e of res.errors) errors.push(`${channel}.${o.name} ${o.rel}: ${e}`);
       recipe = res.recipe;
     }
-    recipe.guide = stripGuideMarkers(recipe.guide);
+    const related = recipe.meta?.related_recipes;
+    const shown = Array.isArray(related) ? related.filter((r) => !hidden.has(String(r).toLowerCase())) : related;
+    if (plain && shown?.length === related?.length) {
+      link(owner.file, dest); // names it only in prose
+      continue;
+    }
+    if (Array.isArray(related)) recipe.meta.related_recipes = shown;
+    if (!plain) recipe.guide = stripGuideMarkers(recipe.guide);
     fs.mkdirSync(path.dirname(dest), { recursive: true });
     fs.writeFileSync(
       dest,
       `# Assembled from ${provenance[hfId].path}${ovs.map((o) => ` + ${o.name}:${o.rel}`).join("")} — do not edit\n`
         + yaml.dump(recipe, { lineWidth: -1, noRefs: true }),
     );
-    merged++;
+    if (!plain) merged++;
   }
 
   for (const [hfId, ovs] of overlays) {
@@ -256,6 +277,13 @@ export function assembleChannel(channel, { strict = false, overrides = {}, quiet
     path.join(tmp, "provenance.json"),
     JSON.stringify({ channel, sources: sourceInfo, recipes: provenance }, null, 2) + "\n",
   );
+
+  // Not an error: an entry may name a recipe the channel doesn't have (yet,
+  // or any more). Listed so a misspelling is noticed.
+  const heldKeys = new Set([...held].map((id) => id.toLowerCase()));
+  for (const [key, id] of hidden) {
+    if (!heldKeys.has(key)) warnings.push(`RECIPES_HIDDEN: no recipe ${id} in ${channel}`);
+  }
 
   for (const w of warnings) console.warn(`  ⚠ ${w}`);
   if (errors.length) {
@@ -271,8 +299,9 @@ export function assembleChannel(channel, { strict = false, overrides = {}, quiet
   if (!quiet) {
     console.log(`✓ Content ${channel}: ${owners.size} recipes from ${Object.keys(sources).length} source(s), ${merged} with overlays`
       + `${deferred ? `, ${deferred} deferred copies skipped` : ""} → .content/${channel}`);
+    if (held.size) console.log(`  ${held.size} hidden by RECIPES_HIDDEN: ${[...held].sort().join(", ")}`);
   }
-  return { channel, dir: out, recipes: owners.size, merged, localDirs };
+  return { channel, dir: out, recipes: owners.size, merged, localDirs, hidden: [...held].sort() };
 }
 
 // CLI
