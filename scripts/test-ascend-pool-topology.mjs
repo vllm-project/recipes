@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { resolveCommand } from "../src/lib/command-synthesis.js";
-import { poolStages } from "../src/lib/pool-stage-view.js";
+import { poolLaunchGroups } from "../src/lib/pool-stage-view.js";
 import { resolveSelection } from "../src/lib/recipe-render.js";
 import { loadStrategies } from "../src/lib/strategies.js";
 import { loadTaxonomy } from "../src/lib/taxonomy.js";
@@ -80,10 +80,10 @@ test("Kimi A3 model-parallel Prefill spans four hosts; only the leader enters th
     "--prefiller-hosts", "192.0.2.10", "--prefiller-ports", "8000",
     "--decoder-hosts", "$HOST_D0", "$HOST_D1", "$HOST_D2", "$HOST_D3", "--decoder-ports", "8000", "8000", "8000", "8000",
   ]);
-  const stages = poolStages(rendering.pd_launch, prefill, decode, rendering.router);
-  assert.equal(stages[0].processes.length, 4);
-  assert.match(stages[0].readiness, /p0:8000/);
-  assert.doesNotMatch(stages[0].readiness, /p[123]/);
+  const groups = poolLaunchGroups(rendering.pd_launch, prefill, decode, rendering.router);
+  assert.equal(groups[0].processes.length, 4);
+  assert.match(groups[1].hint, /prefill \(p0\)/);
+  assert.doesNotMatch(groups[1].hint, /p[123]/);
 });
 
 test("DeepSeek-V4-Pro 950DT keeps each PP2 prefill replica at DP1", () => {
@@ -148,8 +148,8 @@ test("internal DP serves only the head; native multi-port serves each local rank
   const a = result.decode.node_commands[2].instances[0].serve_argv;
   assert.ok(a.includes("--data-parallel-multi-port-external-lb"));
   assert.equal(option(a, "--data-parallel-start-rank"), "4");
-  const stages = poolStages(result.pdLaunch, result.prefill, result.decode, result.router);
-  assert.match(stages[1].readiness, /d2:8000.*d2:8001/);
+  const groups = poolLaunchGroups(result.pdLaunch, result.prefill, result.decode, result.router);
+  assert.match(groups.at(-1).hint, /decode HTTP endpoints/);
 });
 
 test("invalid groups, actual endpoint readiness, DCP, and proxy bind fail before launch", () => {

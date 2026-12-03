@@ -15,7 +15,7 @@ import { effectivePreset, isAscendPoolOption, matchingPoolPresets, matchingPrese
 import { requestedPoolPreset, resolveSelection } from "@/lib/recipe-render";
 import { selectionMarkdown, selectionUrls } from "@/lib/recipe-markdown";
 import { poolClients } from "@/lib/recipe-clients";
-import { PoolBindings, PoolCommands } from "./PoolCommands";
+import { poolInstanceDescription, poolLaunchGroups } from "@/lib/pool-stage-view";
 import { selectPdDecode } from "@/lib/pd-decode-selection";
 import ShellCode from "@/components/recipes/ShellCode";
 import { publishSelection, onPresetRequest } from "@/lib/selection-store";
@@ -171,8 +171,9 @@ function PopoverButton({ label, code, icon: Icon, disabled, disabledNote }) {
 // is a form for editing $VAR / NODE_N substitutions. Lives on each command
 // block header next to cURL/Bench so the user finds it where they realize
 // "this curl is hitting localhost — I need to point it elsewhere."
-function EndpointsPopoverButton({ clientHostKey, clientPortKey, clientPortHint, placeholders, endpoints, onChange, onReset }) {
+function EndpointsPopoverButton({ clientHostKey, clientPortKey, clientPortHint, placeholders, endpoints, onChange, onReset, poolLayout, onApplyBindings }) {
   const [open, setOpen] = useState(false);
+  const [bindingError, setBindingError] = useState("");
   const [rect, setRect] = useState(null);
   const btnRef = useRef(null);
 
@@ -200,23 +201,29 @@ function EndpointsPopoverButton({ clientHostKey, clientPortKey, clientPortHint, 
   const extras = placeholders.filter(
     (p) => !(p.kind === "var" && (p.name === clientHostKey || p.name === clientPortKey)),
   );
-  const filledCount = Object.keys(endpoints).length;
+  const filledCount = Object.values(endpoints).filter(Boolean).length;
+  const roomBelow = rect && window.innerHeight - rect.bottom;
+  const openAbove = poolLayout && rect && rect.top > roomBelow;
 
   const popover = open && rect && typeof document !== "undefined" ? createPortal(
     <>
       <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
       <div
-        className="fixed z-50 w-[480px] max-w-[92vw] rounded-xl border border-border bg-card shadow-xl overflow-hidden"
-        style={{ top: rect.bottom + 8, left: Math.max(8, rect.right - 480) }}
+        className="fixed z-50 flex flex-col w-[480px] max-w-[92vw] rounded-xl border border-border bg-card shadow-xl overflow-hidden"
+        style={{
+          ...(openAbove ? { bottom: window.innerHeight - rect.top + 8 } : { top: rect.bottom + 8 }),
+          ...(poolLayout && { maxHeight: Math.max(0, (openAbove ? rect.top : roomBelow) - 16) }),
+          left: Math.max(8, rect.right - 480),
+        }}
       >
-        <div className="flex items-center justify-between px-3 py-2 border-b border-border bg-muted/30">
+        <div className="flex shrink-0 items-center justify-between px-3 py-2 border-b border-border bg-muted/30">
           <span className="text-xs font-semibold flex items-center gap-1.5">
             <Globe size={12} /> Cluster env
           </span>
           {filledCount > 0 && (
             <button
               type="button"
-              onClick={onReset}
+              onClick={() => { onReset(); if (poolLayout) setOpen(false); }}
               className="text-[11px] text-muted-foreground hover:text-foreground transition-colors"
             >
               Clear all
@@ -224,6 +231,25 @@ function EndpointsPopoverButton({ clientHostKey, clientPortKey, clientPortHint, 
           )}
         </div>
         <div className="px-3 py-3 space-y-3 max-h-[60vh] overflow-y-auto">
+          {poolLayout ? <form className="space-y-3" onSubmit={(event) => {
+            event.preventDefault();
+            const error = onApplyBindings(Object.fromEntries(new FormData(event.currentTarget)));
+            setBindingError(error || "");
+            if (!error) setOpen(false);
+          }}>
+            <p className="text-[11px] text-muted-foreground">Optional values for this deployment. Leave a field empty to use its shell variable.</p>
+            {poolLayout.hosts.map((host) => (
+              <fieldset key={host} className="space-y-1">
+                <legend className="mb-1 text-xs font-semibold">{host}</legend>
+                {poolLayout.inputs.filter((field) => field.host === host).map((field) => (
+                  <EndpointInput key={field.key} name={field.key} label={field.label} hint={"$" + field.variable}
+                    defaultValue={endpoints[field.key] || ""} />
+                ))}
+              </fieldset>
+            ))}
+            {bindingError && <p role="alert" className="text-xs text-amber-600">{bindingError}</p>}
+            <button type="submit" className="rounded bg-muted px-3 py-1 text-xs font-medium">Apply</button>
+          </form> : <>
           <div className="text-[11px] text-muted-foreground leading-snug">
             Saved in your browser and used in commands, env exports, cURL, and Bench. Leave the port empty to use {clientPortHint}.
           </div>
@@ -286,6 +312,7 @@ function EndpointsPopoverButton({ clientHostKey, clientPortKey, clientPortHint, 
               )}
             </div>
           )}
+          </>}
         </div>
       </div>
     </>,
@@ -296,7 +323,7 @@ function EndpointsPopoverButton({ clientHostKey, clientPortKey, clientPortHint, 
     <>
       <button
         ref={btnRef}
-        onClick={() => setOpen(!open)}
+        onClick={() => { setBindingError(""); setOpen(!open); }}
         aria-expanded={open}
         aria-haspopup="dialog"
         title="Cluster env"
@@ -2676,9 +2703,19 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
               clientPortKey={clientPortKey}
               clientPortHint={clientPort}
               placeholders={placeholdersInUse}
-              endpoints={endpoints}
+              poolLayout={result.pdLaunch}
+              endpoints={result.pdLaunch ? poolInputs : endpoints}
               onChange={updateEndpoint}
-              onReset={resetEndpoints}
+              onApplyBindings={(values) => {
+                try {
+                  const bound = resolveSelection(recipe, new URLSearchParams(shareQuery), strategies, taxonomy, { poolInputs: values });
+                  if (!bound.rendering?.pd_launch) return "These values cannot be used with this preset.";
+                } catch (error) {
+                  return error.message;
+                }
+                setSiteBindings((before) => ({ ...before, [presetPick]: values }));
+              }}
+              onReset={result.pdLaunch ? () => setSiteBindings((before) => ({ ...before, [presetPick]: {} })) : resetEndpoints}
             />
           );
           return (
@@ -2688,10 +2725,9 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
         >
           {result.deploymentError ? (
             <p role="alert" className="px-4 py-5 text-sm text-amber-600">{result.deploymentError}</p>
-          ) : result.pdLaunch ? (
-            <PoolCommands key={selectedPreset} result={result} CopyButton={CopyButton} verifyCmd={verifyCmd} benchCmd={benchCmd} onCopy={trackCommandCopy} onRankChange={setPdRank}/>
           ) : isPd ? (
             <PdClusterBlock
+              key={result.pdLaunch ? selectedPreset : undefined}
               result={displayedResult}
               verifyCmd={verifyCmd}
               benchCmd={benchCmd}
@@ -3353,7 +3389,6 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
             })()}
           </ConfigRow>
 
-          {result.pdLaunch && activePoolPreset && <ConfigRow label="Pool configuration" nested><PoolBindings plan={result.pdLaunch} preset={activePoolPreset} image={dockerMeta.image} values={poolInputs} onChange={(key, value) => setSiteBindings((before) => ({ ...before, [presetPick]: { ...before[presetPick], [key]: value } }))}/></ConfigRow>}
 
           {/* Members of the active merged pill — same idiom as Store
               Topology below; kv_offload points at a concrete member id. */}
@@ -3779,7 +3814,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
 
 // ── Sub-components ──
 
-function EndpointInput({ label, hint, value, onChange }) {
+function EndpointInput({ label, hint, name, value, defaultValue, onChange }) {
   return (
     <label className="flex items-center gap-2 min-w-0">
       <span className="text-[11px] font-mono text-muted-foreground shrink-0 w-32 truncate" title={label}>
@@ -3787,9 +3822,11 @@ function EndpointInput({ label, hint, value, onChange }) {
       </span>
       <input
         type="text"
+        name={name}
         value={value}
+        defaultValue={defaultValue}
         placeholder={hint || ""}
-        onChange={(e) => onChange(e.target.value)}
+        onChange={onChange && ((e) => onChange(e.target.value))}
         spellCheck={false}
         className="flex-1 min-w-0 px-2 py-1 text-xs font-mono rounded-md border border-border bg-background focus:outline-none focus:ring-1 focus:ring-vllm-blue/40"
       />
@@ -4564,13 +4601,17 @@ function PdClusterBlock({ result, verifyCmd, benchCmd, statusHeader, onRankChang
   // Each pool (prefill/decode) now carries its own `nodes`, `parallelism`,
   // `dpSize`, `poolGpus` meta — rendered above the command so the reader
   // knows the pool's topology and which node's distinct command is selected.
-  const [tab, setTab] = useState("prefill");
+  const layout = result.pdLaunch;
+  const groups = layout && poolLaunchGroups(layout, result.prefill, result.decode, result.router);
+  const firstRole = groups?.[0].processes[0].role || "prefill";
+  const [tab, setTab] = useState(firstRole);
+  const [processId, setProcessId] = useState("");
   const isDynamo = result.orchestrator === "dynamo";
   const isSmg = result.orchestrator === "smg";
   // Dynamo workers launch via `python3 -m dynamo.vllm`, which the
   // vllm-openai image's `vllm serve` entrypoint can't wrap — render them
   // pip-style (install hint above) regardless of install mode.
-  const isDocker = installMode === "docker" && !isDynamo;
+  const isDocker = installMode === "docker" && !isDynamo && !layout;
   // Prefill/decode use the vLLM image. SMG has its own CPU-only router
   // image; vllm-router keeps its pip command and install hint.
   const routerDocker = isDocker && result.router.dockerCommand;
@@ -4610,15 +4651,18 @@ function PdClusterBlock({ result, verifyCmd, benchCmd, statusHeader, onRankChang
   // companion tabs).
   const hasMc = !!mc;
   useEffect(() => {
-    setTab(hasMc ? "mc_config" : isDynamo && result.infra ? "dyn_infra" : "prefill");
+    setTab(hasMc ? "mc_config" : isDynamo && result.infra ? "dyn_infra" : firstRole);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hasMc, isDynamo, isSmg]);
+  }, [hasMc, isDynamo, isSmg, firstRole]);
   const active = tabs.find((t) => t.id === tab) || tabs[0];
+  const instances = layout && active.meta?.instances;
+  const instance = instances?.find((p) => p.id === processId) || instances?.[0];
+  const startHint = groups?.find(({ processes }) => processes.some((p) => p.id === (instance?.id || "proxy")))?.hint;
   // Docker mode folds env into `-e` flags inside `docker run` for prefill /
   // decode, so no prelude there. Router (and pip mode) keep the export-style
   // env lines (the SMG container command needs no environment prelude).
-  const prelude = isDocker && !active.isRouter ? "" : envToExports(active.env);
-  const fullScript = prelude ? `${prelude}\n\n${active.command}` : active.command;
+  const prelude = instance || (isDocker && !active.isRouter) ? "" : envToExports(active.env);
+  const fullScript = instance?.command || (prelude ? `${prelude}\n\n${active.command}` : active.command);
   return (
     <div>
       <div className="px-4 pt-3 pb-1">
@@ -4657,7 +4701,13 @@ function PdClusterBlock({ result, verifyCmd, benchCmd, statusHeader, onRankChang
           # {active.description}
         </div>
       )}
-      {!active.isRouter && active.meta && (
+      {layout && (
+        <div className="px-4 pt-3 text-[11px] text-[var(--command-fg)]/55 font-mono leading-snug">
+          # {instance ? `${instance.host} · ${instance.id} · ${poolInstanceDescription(instance)}` : `Proxy · ${result.router.host}:${result.router.port}`}
+          {startHint && <> · {startHint}</>}
+        </div>
+      )}
+      {!layout && !active.isRouter && active.meta && (
         <div className="px-4 pt-3 text-[11px] text-[var(--command-fg)]/55 font-mono leading-snug">
           # {result.sharedNode
             ? `Shared node · ${deviceRange(active.meta.devices)} · ${active.meta.parallelism.toUpperCase()}`
@@ -4690,7 +4740,9 @@ function PdClusterBlock({ result, verifyCmd, benchCmd, statusHeader, onRankChang
             }}
             className="w-14 px-2 py-0.5 text-xs font-mono tabular-nums rounded border border-[var(--command-fg)]/20 bg-transparent text-[var(--command-fg)] focus:outline-none focus:border-vllm-blue/60"
           />
-          {active.meta.parallelism === "dep" ? (
+          {layout ? (
+            <span className="text-[var(--command-fg)]/40">of {active.meta.nodes} · {active.meta.host}</span>
+          ) : active.meta.parallelism === "dep" ? (
             <>
               <span className="text-[var(--command-fg)]/40">
                 of 1..{active.meta.nodes} · start_rank = {active.meta.startRank}
@@ -4709,13 +4761,29 @@ function PdClusterBlock({ result, verifyCmd, benchCmd, statusHeader, onRankChang
           )}
         </div>
       )}
-      {!active.isRouter && <CommandNote note={commandNote} />}
+      {instances?.length > 1 && (
+        <label className="flex items-center gap-2 px-4 pt-2 text-[11px] text-[var(--command-fg)]/70">
+          Process
+          <select value={instance.id} onChange={(event) => setProcessId(event.target.value)}
+            className="rounded border border-[var(--command-fg)]/20 bg-[var(--command-bg)] px-2 py-1 font-mono">
+            {instances.map((p) => <option key={p.id} value={p.id}>{p.id}</option>)}
+          </select>
+          <span>Run each of the {instances.length} processes in its own shell.</span>
+        </label>
+      )}
+      {!layout && !active.isRouter && <CommandNote note={commandNote} />}
       {prelude && (
         <pre className="px-4 pt-3 pb-1 text-[12px] text-[var(--command-fg)]/70 font-mono leading-relaxed whitespace-pre overflow-x-auto">
           <ShellCode>{prelude}</ShellCode>
         </pre>
       )}
-      <CommandBody command={active.command} />
+      {instance?.preflight_command && (
+        <details className="px-4 pt-2 text-[11px] text-[var(--command-fg)]/70" key={instance.id}>
+          <summary className="cursor-pointer">Environment and startup check (included in Copy)</summary>
+          <pre className="mt-2 overflow-x-auto font-mono"><ShellCode>{instance.preflight_command}</ShellCode></pre>
+        </details>
+      )}
+      <CommandBody command={instance?.launch_command || instance?.command || active.command} />
     </div>
   );
 }

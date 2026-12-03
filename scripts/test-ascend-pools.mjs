@@ -73,7 +73,16 @@ for (const lane of lanes) test(lane.model + " on " + lane.chip, () => {
   const page = "https://recipes.vllm.ai/" + lane.model;
   const md = selectionMarkdown(recipe, resolved, { taxonomy, strategies, urls: { page, json: page + ".json" } });
   assert.deepEqual(published.router.argv, rendering.router.argv);
-  assert.ok(md.includes(rendering.router.command));
+  const workers = [...rendering.prefill.node_commands, ...rendering.decode.node_commands].flatMap((n) => n.instances);
+  const byId = new Map(workers.map((i) => [i.id, i.command]));
+  byId.set("proxy", rendering.router.command);
+  const serve = md.split("## Serve\n")[1].split("\n## ")[0];
+  const commands = Array.from(serve.matchAll(/^```bash\n([\s\S]+?)\n```$/gm), (match) => match[1]);
+  assert.deepEqual(commands, stages.flatMap((stage) => (stage.start || []).map((id) => byId.get(id))));
+  assert.doesNotMatch(serve, /^### (?:Preflight|Stage|All \d+ processes)/m);
+  if (lane.backend === mooncake && lane.chip === "ascend_910c") {
+    assert.equal(serve.split("Started DP Coordinator process").length - 1, 1);
+  }
 
   for (const [side, role] of ["prefill", "decode"].entries()) {
     const kvRole = side === 0 ? "kv_producer" : "kv_consumer";

@@ -283,8 +283,9 @@ export function validateAscendPoolLaunch(preset, hardware, architecture) {
   }
   checkProxyMode(layout, proxy.bind, protocols);
   if (usedHosts.size !== hosts.length) fail("every declared host must be used");
+  if (stages === undefined) return;
   const started = new Set();
-  if (!Array.isArray(stages) || !stages.length) fail("stages are required");
+  if (!Array.isArray(stages) || !stages.length) fail("stages must be a nonempty array");
   for (const stage of stages) {
     if (stage.start != null && !Array.isArray(stage.start)) fail("stage.start must be an array of IDs");
     if (!stage.start?.length && !stage.wait) fail("each stage needs start or wait");
@@ -365,6 +366,18 @@ function template(value, bindings, shell = false) {
   return pieces.join("");
 }
 function shellCommand(argv) { return argv.map(quote).join(" "); }
+
+// Keep each option beside its arguments on the model page. Quote each token
+// before joining so user-provided addresses and paths stay literal.
+function workerLaunchCommand(argv, bindings) {
+  const lines = [];
+  for (const arg of argv) {
+    const value = template(arg, bindings, true);
+    if (!lines.length || /^--?[a-z]/i.test(arg)) lines.push(value);
+    else lines[lines.length - 1] += " " + value;
+  }
+  return "exec " + lines.join(" \\\n  ");
+}
 
 const ssdGuard = `import re, sys
 from pathlib import Path
@@ -592,9 +605,11 @@ export function renderAscendPoolLaunch({ preset, pdNodes, poolInputs = {}, build
         }
         if (backend === "memcache") lines.push(makeCheck(paths.get(host), vars, layout.memcache_storage));
         else lines.push('test -r "$MOONCAKE_CONFIG_PATH" || { echo "Cannot read $MOONCAKE_CONFIG_PATH" >&2; exit 1; }');
-        lines.push("exec " + worker.argv.map((x) => template(x, vars, true)).join(" "));
-        const command = lines.join("\n");
-        return { ...worker, env, serve_argv: worker.argv.map((x) => template(x, vars)), command, argv: ["bash","-c",command] };
+        const preflight_command = lines.join("\n");
+        const launch_command = workerLaunchCommand(worker.argv, vars);
+        const command = preflight_command + "\n" + launch_command;
+        return { ...worker, env, serve_argv: worker.argv.map((x) => template(x, vars)),
+          preflight_command, launch_command, command, argv: ["bash","-c",command] };
       });
       if (instances.length === 1) {
         const { command, argv, env } = instances[0];

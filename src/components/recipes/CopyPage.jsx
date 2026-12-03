@@ -81,7 +81,7 @@ export function CopyPage({ hfId, labels }) {
       `Deploy ${hfId} with vLLM on this machine, following this recipe${summary ? ` (rendered for ${summary})` : ""}:`,
       `${window.location.origin}${mdPath}`,
       "",
-      (sel?.copyMarkdown ? "Use the prepared model containers and follow the preflight and launch stages under \"Serve\". " : "Fetch it, check that the GPUs here match that configuration, then run the commands under \"Install\" and \"Serve\". ")
+      (sel?.copyMarkdown ? "Run the worker and proxy commands under \"Serve\" in the specified containers. " : "Fetch it, check that the GPUs here match that configuration, then run the commands under \"Install\" and \"Serve\". ")
         + "If the hardware differs, change the URL's query string (the recipe lists the options under \"Other configurations\") and fetch it again.",
     ].join("\n");
     try {
