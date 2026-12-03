@@ -42,6 +42,48 @@ function cliOptions(argv) {
   return options;
 }
 
+test("native structured PD uses the topology to select internal and external HTTP endpoints", () => {
+  const r = recipe();
+  const { prefill } = r.presets[key].roles;
+  Object.assign(prefill, { nodes: 2, parallelism: "dep", dp: 2, pp: 2, pcp: 1, tp: 2, args: ["--port", "7200"] });
+  for (const lb of ["internal", "external"]) {
+    prefill.data_parallel_lb = lb;
+    const { prefill: rendered, router } = render(r);
+    assert.equal(rendered.instance_topology.dp, 2);
+    assert.equal(rendered.instance_topology.pp, 2);
+    assert.equal(value(rendered.argv, "--data-parallel-size"), "2");
+    assert.equal(value(rendered.argv, "--data-parallel-size-local"), "1");
+    assert.equal(rendered.node_commands[1].argv.includes("--headless"), lb === "internal");
+    assert.match(router.command, /--prefill http:\/\/\$PREFILL_NODE_1:7200/);
+    assert.equal(router.command.includes("--prefill http://$PREFILL_NODE_2:7200"), lb === "external");
+  }
+});
+
+test("both structured NIXL pools use the host network and keep their custom ports in Docker", () => {
+  const r = recipe();
+  const { prefill, decode } = r.presets[key].roles;
+  Object.assign(prefill, { nodes: 1, parallelism: "dep", dp: 2, pp: 2, pcp: 1, tp: 1,
+    data_parallel_lb: "external", args: ["--port", "7320"] });
+  decode.args = ["--port", "7400"];
+  const result = render(r);
+  assert.match(result.router.command, /\$PREFILL_NODE_1:7320/);
+  assert.match(result.router.command, /\$PREFILL_NODE_1:7321/);
+  assert.match(result.router.command, /\$DECODE_NODE_1:7400/);
+  for (const [role, port] of [[result.prefill, "7320"], [result.decode, "7400"]]) {
+    for (const node of [role, ...role.node_commands]) {
+      assert.equal(value(node.docker_argv, "--network"), "host");
+      assert.ok(!node.docker_argv.includes("-p"));
+      assert.deepEqual(node.docker_argv.slice(2 - node.argv.length), node.argv.slice(2));
+      assert.equal(value(node.docker_argv, "--port"), port);
+      assert.match(node.docker_command, /--network host/);
+      assert.match(node.docker_command, new RegExp(`--port ${port}\\b`));
+      assert.doesNotMatch(node.docker_command, / -p \d/);
+    }
+  }
+  decode.args = ["--port=7410"];
+  assert.match(render(r).router.command, /\$DECODE_NODE_1:7410/);
+});
+
 test("native NIXL uses one ordinary vLLM engine for the Mistral GB300 PCP+DCP Prefill layout", () => {
   const r = recipe();
   const structured = render(r);
