@@ -36,7 +36,8 @@ try {
     ["scripts/sync-sources.mjs"],
     ["scripts/assemble-content.mjs", "--strict"],
     ["scripts/build-recipes-api.mjs"],
-    mode === "test" ? ["--test", "scripts/test-ascend-pools.mjs", "scripts/test-ascend-pool-launch.mjs"] :
+    mode === "test" ? ["--test", ...fs.readdirSync(path.join(ROOT, "scripts"))
+      .filter((file) => file.startsWith("test-ascend-pool") && file.endsWith(".mjs")).sort().map((file) => "scripts/" + file)] :
       [createRequire(import.meta.url).resolve("next/dist/bin/next"), mode, ...process.argv.slice(3)],
   ];
   for (const argv of steps) {

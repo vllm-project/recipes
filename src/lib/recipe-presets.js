@@ -64,14 +64,14 @@ const ROLES = ["prefill", "decode"];
 
 // Pool instances own the physical host and mask. A role-level mask or
 // shared_node would introduce a second allocation for the same processes.
-export function validatePoolPreset(preset, hardware) {
+export function validatePoolPreset(preset, hardware, architecture) {
   if (preset.shared_node) throw new RangeError("shared_node cannot allocate devices for a pd_launch preset");
   for (const role of ROLES) {
     if (preset.roles?.[role]?.devices !== undefined) {
       throw new RangeError(`roles.${role}.devices conflicts with pd_launch; set devices on its instances`);
     }
   }
-  validateAscendPoolLaunch(preset, hardware);
+  validateAscendPoolLaunch(preset, hardware, architecture);
 }
 
 const presetApplies = (p, hwId, strategyName, variantKey) =>
@@ -152,7 +152,7 @@ function mergeDelta(a = {}, b = {}) {
   if (env) out.env = env;
   if (remove) out.remove_args = remove;
   if (json) out.json_args = json;
-  for (const k of ["nodes", "parallelism", "tp", "pp", "pcp", "data_parallel_lb", "devices"]) if (b[k] !== undefined) out[k] = b[k];
+  for (const k of ["nodes", "parallelism", "tp", "pp", "pcp", "dcp", "data_parallel_lb", "devices"]) if (b[k] !== undefined) out[k] = b[k];
   return out;
 }
 
@@ -483,7 +483,7 @@ export function validatePresets(recipe, taxonomy, strategyIds, kvStoreIds = [], 
       }
       if (p.default || !p.variants?.length) errors.push(`${where}: fixed pool layouts must be opt-in and name the qualified variants`);
       if (p.pd_launch) {
-        try { validatePoolPreset(p, taxonomy?.hardware_profiles?.[p.hardware]); }
+        try { validatePoolPreset(p, taxonomy?.hardware_profiles?.[p.hardware], recipe.model?.architecture); }
         catch (error) { errors.push(`${where}.pd_launch: ${error.message}`); }
       }
     }
@@ -570,6 +570,7 @@ export function validatePresets(recipe, taxonomy, strategyIds, kvStoreIds = [], 
         checkDelta(d, rolePath);
         if (delta !== p && (d.instances || d.rank_arg)) errors.push(`${rolePath}: define the launch instances and rank mode on the preset`);
         if (d?.pcp > 1 && role !== "prefill") errors.push(`${rolePath}.pcp: only the prefill pool sets pcp`);
+        if (d?.dcp !== undefined && (!p.pd_launch || role !== "decode")) errors.push(`${rolePath}.dcp: only the decode role of a pd_launch preset sets dcp`);
         if (d?.devices === undefined) continue;
         if (delta.shared_node ?? p.shared_node) {
           errors.push(`${rolePath}.devices: shared_node assigns this role's devices automatically`);
@@ -613,7 +614,7 @@ export function validatePresets(recipe, taxonomy, strategyIds, kvStoreIds = [], 
       if (p.pd_launch) {
         const active = effectivePreset(p, pt.key, undefined, gpus);
         if (active.select.kv_offload !== p.select?.kv_offload) errors.push(`${at}: a pool point must keep its preset backend`);
-        try { validatePoolPreset(active, taxonomy?.hardware_profiles?.[p.hardware]); }
+        try { validatePoolPreset(active, taxonomy?.hardware_profiles?.[p.hardware], recipe.model?.architecture); }
         catch (error) { errors.push(`${at}.pd_launch: ${error.message}`); }
       }
       if (pt.roles && !isPd) errors.push(`${at}.roles: only a pd_cluster preset has roles`);

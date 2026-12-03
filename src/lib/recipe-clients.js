@@ -32,15 +32,22 @@ function shellQuote(value) {
     : `'${str.replace(/'/g, "'\\''")}'`;
 }
 
-// These examples run in the proxy container, where loopback reaches the staged service.
+// A proxy bound to one interface must be contacted on that interface, even locally.
 export function poolClients(recipe, result, poolInputs = {}) {
   const argv = result.prefill.instances[0].serve_argv;
   const servedName = argv.indexOf("--served-model-name");
   const client = recipe.client || { endpoint: "/v1/chat/completions",
     request_body: { messages: [{ role: "user", content: "Hello" }], max_tokens: 16 },
     benchmark: { backend: "openai-chat", dataset_name: "random" } };
+  const bind = result.pdLaunch?.proxy.bind;
+  const ref = bind && /^\$(?:\{(HOST_[A-Z0-9_]+)\}|(HOST_[A-Z0-9_]+))$/.exec(bind);
+  const hostVariable = ref?.[1] || ref?.[2];
+  const boundHost = hostVariable && (poolInputs["hosts." + hostVariable.slice(5).toLowerCase() + ".address"] || poolInputs[hostVariable]);
+  const wildcard = !bind || bind === "0.0.0.0" || bind === "::";
+  const host = wildcard ? poolInputs["hosts." + result.router.host + ".address"] || (bind === "::" ? "::1" : "localhost")
+    : boundHost || bind;
   return renderJsonClient({ client, modelId: servedName < 0 ? argv[2] : argv[servedName + 1],
-    host: poolInputs["hosts." + result.router.host + ".address"] || "localhost", port: String(result.router.port) });
+    host, port: String(result.router.port), hostVariable: boundHost ? undefined : hostVariable });
 }
 
 /** null preserves the legacy text and Omni paths for recipes without client. */
@@ -53,7 +60,7 @@ export function renderRecipeClients(recipe, variantKey, result, endpoints = {}) 
 }
 
 /** Format a declared client using the selected checkpoint and deployment target. */
-export function renderJsonClient({ client, modelId, host, port }) {
+export function renderJsonClient({ client, modelId, host, port, hostVariable }) {
   // Also enforce the selected-target invariants for programmatic callers.
   if (Object.prototype.hasOwnProperty.call(client.request_body, "model")) {
     throw new Error("client.request_body must not declare model; the selected variant supplies it");
@@ -63,10 +70,14 @@ export function renderJsonClient({ client, modelId, host, port }) {
     throw new Error("client.benchmark.args must not override the selected model, target, endpoint, backend or dataset");
   }
   const body = JSON.stringify({ model: modelId, ...client.request_body }, null, 2);
+  // Only a declared proxy host variable may expand. Bound addresses and request data stay literal.
+  const variable = /^HOST_[A-Z0-9_]+$/.test(hostVariable ?? "") ? '"${' + hostVariable + '}"' : null;
+  const urlHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+  const url = variable ? "http://" + variable + shellQuote(`:${port}${client.endpoint}`) : shellQuote(`http://${urlHost}:${port}${client.endpoint}`);
   // Keep the join at runtime: Next 15's minifier folds a literal array into
   // a template whose backslash-newlines become JavaScript line continuations.
   const verifyLines = [
-    `curl --fail-with-body -sS -X POST ${shellQuote(`http://${host}:${port}${client.endpoint}`)}`,
+    `curl --fail-with-body -sS -X POST ${url}`,
     "  -H 'Content-Type: application/json'",
   ];
   verifyLines.push(`  --data-raw ${shellQuote(body)}`);
@@ -80,7 +91,8 @@ export function renderJsonClient({ client, modelId, host, port }) {
     ["--endpoint", client.endpoint],
     ...(extraArgs.length ? [extraArgs] : []),
   ];
-  const benchmarkCommand = ["vllm bench serve", ...args.map((parts) => `  ${parts.map(shellQuote).join(" ")}`)].join(" \\\n");
+  const benchmarkCommand = ["vllm bench serve", ...args.map((parts) =>
+    parts[0] === "--host" && variable ? "  --host " + variable : `  ${parts.map(shellQuote).join(" ")}`)].join(" \\\n");
   return {
     endpoint: client.endpoint,
     model_id: modelId,
