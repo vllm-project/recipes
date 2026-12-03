@@ -84,6 +84,8 @@ test("port and rank collisions report the role and field", () => {
   assert.throws(() => render(preset), /decode.*rpc-port/);
   preset.roles.decode.args = ["--data-parallel-rpc-port=30001"];
   preset.roles.prefill.args = ["--data_parallel_rpc_port", "30001"];
+  assert.doesNotThrow(() => render(preset)); // DP1 uses IPC even with an explicit RPC port
+  preset.roles.decode.args = ["--data-parallel-rpc-port", String(preset.router_port)];
   assert.throws(() => render(preset), /rpc-port/);
   delete preset.roles.decode.args;
   preset.roles.decode.instances[1].dp_start = 4;

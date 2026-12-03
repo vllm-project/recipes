@@ -1039,9 +1039,9 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
   const servingPreset = useMemo(() => effectivePreset(rawPreset, pointPick), [rawPreset, pointPick]);
   const pdSelect = servingPreset?.select;
   const sharedNode = activeServingStrategy === "pd_cluster" && servingPreset?.shared_node === true;
-  const pcpDeployment = activeServingStrategy === "pd_cluster" ? pdPcpDeployment(pdRecipe, hwProfile, hwId, pdSelect) : null;
-  const ascendPcp = pcpDeployment?.router === "ascend";
   const activePoolPreset = activeServingStrategy === "pd_cluster" ? poolPick : null;
+  const pcpDeployment = activeServingStrategy === "pd_cluster" && !activePoolPreset ? pdPcpDeployment(pdRecipe, hwProfile, hwId, pdSelect) : null;
+  const ascendPcp = pcpDeployment?.router === "ascend";
   const workerRouter = activePoolPreset?.select.pd_router ?? pcpDeployment?.router ?? pdRouter;
   const workerConnector = activePoolPreset?.select.pd_connector ?? pcpDeployment?.connector ?? pdConnector;
   const kvOffloadAllowedByStrategy = !pcpDeployment && strategyAllowsKvOffload(strategies[activeServingStrategy]);
@@ -1049,7 +1049,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
   // option off (and force the effective selection to Off further down).
   const kvOffloadDisabledByHw = hwProfile?.generation === "xpu";
   const kvOptAllowed = (key) =>
-    !pcpDeployment && !kvOffloadDisabledByHw
+    (!pcpDeployment || isAscendPoolOption(key)) && !kvOffloadDisabledByHw
     && (!isAscendPoolOption(key) || !!poolPresetForSelection(recipe, hwId, activeServingStrategy, variant, key, presetPick))
     && isKvOffloadAllowedForStrategy(kvOffloadOptions[key], activeServingStrategy, strategies[activeServingStrategy])
     && isKvOffloadSupportedForRecipe(kvOffloadOptions[key], key, recipe)
@@ -1058,7 +1058,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
   // Disabled reason, most-fixed-first (hardware, recipe, hardware-brand,
   // install path, strategy). Shared by the row pills and the group sub-row.
   const kvDisabledReason = (key) => {
-    if (pcpDeployment) return pcpDeployment.offloadReason;
+    if (pcpDeployment && !isAscendPoolOption(key)) return pcpDeployment.offloadReason;
     const opt = kvOffloadOptions[key];
     const name = opt?.display_name || key;
     if (isAscendPoolOption(key)) return "Select a matching Prefill/Decode preset for this hardware and variant.";
@@ -1340,7 +1340,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
       if (kvInstances != null) q.set("kv_instances", String(kvInstances));
       if (kvInstanceIdx > 0) q.set("kv_instance", String(kvInstanceIdx));
     }
-    if (dcpSize != null) q.set("dcp", String(dcpSize));
+    if (!result.pdLaunch && dcpSize != null) q.set("dcp", String(dcpSize));
     if (activeStrategy === "pd_cluster") {
       if (!result.pdLaunch) {
         q.set("prefill_nodes", String(effPdPrefillNodes));
