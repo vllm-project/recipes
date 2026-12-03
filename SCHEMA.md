@@ -776,6 +776,8 @@ Name the qualified hardware and variants. Selecting the backend in KV Offload
 chooses the applicable preset. Ordinary PD and other hardware retain their
 existing defaults.
 
+- Use `pd_launch.setup_url` to link to the model tutorial's pool prerequisites.
+  The KV Offload row and Markdown use the backend's `docs_url` when the preset omits this link.
 - `pd_launch.hosts` lists the physical host IDs. A host may serve both roles.
   `proxy.host` selects the host that runs the proxy. `proxy.bind` selects its
   listening interface, e.g. `$HOST_P0` for host ID `p0`, and defaults to
