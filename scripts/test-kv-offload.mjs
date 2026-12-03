@@ -28,6 +28,63 @@ const recipe = (extra = {}) => ({
 const run = (r, hwId, kvOffload, tax = taxonomy) =>
   resolveCommand(r, "default", "single_node_tp", hwId, [], strategies, tax, [], 1, null, {}, kvOffload);
 const flag = (argv, key) => (argv.includes(key) ? argv[argv.lastIndexOf(key) + 1] : undefined);
+const urls = { page: "https://x.test/test/kv-offload", md: "https://x.test/test/kv-offload.md", json: "https://x.test/test/kv-offload.json" };
+
+test("FS offload persists Docker data on the head and every worker only when selected", () => {
+  const r = recipe({
+    meta: { title: "test" }, strategy_min_gpus: { multi_node_tp: 32 },
+    kv_offload_support: { offloading_cpu: "verified", offloading_fs: "verified" },
+  });
+  const page = (selection, model = r) => resolveSelection(model, new URLSearchParams(selection), strategies, taxonomy);
+  const mount = "type=volume,src=vllm-kv-cache,dst=/mnt/kv_cache";
+  const single = page("hardware=h100&strategy=single_node_tp&kv_offload=offloading_fs");
+  const assertMount = (command, argv) => {
+    assert.ok(command.includes(`--mount ${mount}`));
+    assert.equal(flag(argv, "--mount"), mount);
+    assert.equal(argv.filter((token) => token === "--mount").length, 1);
+    assert.ok(argv.indexOf("--mount") < argv.indexOf("--kv-transfer-config"));
+  };
+  assertMount(single.rendering.docker_command, single.rendering.docker_argv);
+  assert.ok(!single.rendering.argv.includes("--mount"));
+  assert.equal(single.rendering.env.PYTHONHASHSEED, "0");
+  const md = selectionMarkdown(r, single, { strategies, taxonomy, urls });
+  assert.ok(md.includes(`--mount ${mount}`));
+
+  const multi = page("hardware=h100&strategy=multi_node_tp&nodes=4&kv_offload=offloading_fs").rendering;
+  assert.equal(multi.node_count, 4);
+  assertMount(multi.head_docker_command, multi.head_docker_argv);
+  assertMount(multi.worker_docker_command, multi.worker_docker_argv);
+  assert.equal(multi.worker_docker_argvs.length, 3);
+  multi.worker_docker_argvs.forEach((argv, i) => assertMount(multi.worker_docker_commands[i], argv));
+
+  for (const opt of ["off", "simple", "offloading_cpu"]) {
+    const rendered = page(`hardware=h100&strategy=single_node_tp&kv_offload=${opt}`).rendering;
+    assert.ok(!rendered.docker_argv.includes("--mount"), opt);
+    if (opt === "offloading_cpu") assert.equal(JSON.parse(flag(rendered.argv, "--kv-transfer-config")).kv_connector, "OffloadingConnector");
+  }
+  const gated = page("hardware=h100&strategy=single_node_tp&kv_offload=offloading_fs", recipe());
+  assert.ok(!gated.rendering.docker_argv.includes("--mount"));
+});
+
+test("a preset can change the FS container destination without naming a host path", () => {
+  const root = "/fast storage/cache, tier";
+  const r = recipe({
+    meta: { title: "test" },
+    kv_offload_support: { offloading_fs: "verified" },
+    presets: {
+      nvme: {
+        label: "NVMe", source: "https://example.com/run", hardware: "h100", strategy: "single_node_tp",
+        select: { kv_offload: "offloading_fs" },
+        json_args: { "--kv-transfer-config": { kv_connector_extra_config: { secondary_tiers: [{ type: "fs", root_dir: root }] } } },
+      },
+    },
+  });
+  const { rendering } = resolveSelection(r, new URLSearchParams("hardware=h100&strategy=single_node_tp&preset=nvme"), strategies, taxonomy);
+  assert.equal(JSON.parse(flag(rendering.argv, "--kv-transfer-config")).kv_connector_extra_config.secondary_tiers[0].root_dir, root);
+  const mount = `type=volume,src=vllm-kv-cache,"dst=${root}"`;
+  assert.equal(flag(rendering.docker_argv, "--mount"), mount);
+  assert.ok(rendering.docker_command.includes(`--mount '${mount}'`));
+});
 
 test("hardware_overrides replace top-level keys and merge env", () => {
   const opt = { description: "base", install: "base", env: { A: "1", B: "1" }, hardware_overrides: { cpu: { install: "cpu", env: { B: "2" } } } };
@@ -134,7 +191,6 @@ test("agent renderings carry IAXL's setup and install steps, and no docker comma
   assert.equal(iaxl.docker_command, null);
   assert.equal(iaxl.docker_image, null);
 
-  const urls = { page: "https://x.test/test/kv-offload", md: "https://x.test/test/kv-offload.md", json: "https://x.test/test/kv-offload.json" };
   const md = selectionMarkdown(r, page("hardware=xeon6&strategy=single_node_tp&kv_offload=iaxl"), { strategies, taxonomy, urls });
   const exp = md.indexOf("export DEVICE=cpu"), src = md.indexOf("source setvars.sh"), serve = md.indexOf("vllm serve");
   assert.ok(exp >= 0 && exp < src && src < serve, "exports, then setvars.sh, then vllm serve");
