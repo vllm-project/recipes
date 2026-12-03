@@ -706,10 +706,12 @@ function kvOptionConfig(option) {
 // destination follows the final serving config, including preset JSON edits.
 function kvFilesystemMounts(option, args) {
   if (!option?.docker_volume) return [];
-  const config = kvOptionConfig({ args });
+  const config = rawTransferConfigOf(args);
   if (config?.kv_connector !== "OffloadingConnector") return [];
-  const tiers = config.kv_connector_extra_config?.secondary_tiers || [];
-  const roots = [...new Set(tiers.filter((tier) => tier.type === "fs").map((tier) => tier.root_dir))];
+  const tiers = config.kv_connector_extra_config?.secondary_tiers;
+  if (!Array.isArray(tiers)) return [];
+  const roots = [...new Set(tiers.filter((tier) => tier?.type === "fs" && typeof tier.root_dir === "string" && tier.root_dir.startsWith("/"))
+    .map((tier) => tier.root_dir))];
   return roots.map((root, index) => {
     const volume = index ? `${option.docker_volume}-${index + 1}` : option.docker_volume;
     // Docker reads --mount as CSV, even when it is passed as one argv entry.

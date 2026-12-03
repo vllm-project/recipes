@@ -86,6 +86,20 @@ test("a preset can change the FS container destination without naming a host pat
   assert.ok(rendering.docker_command.includes(`--mount '${mount}'`));
 });
 
+test("incomplete FS configuration cannot add a Docker mount", () => {
+  const r = recipe({ meta: { title: "test" }, kv_offload_support: { offloading_fs: "verified" } });
+  const query = new URLSearchParams("hardware=h100&strategy=single_node_tp&kv_offload=offloading_fs");
+  const withTiers = (tiers) => JSON.stringify({ kv_connector: "OffloadingConnector", kv_connector_extra_config: { secondary_tiers: tiers } });
+  const incomplete = [null, { type: "fs" }, { type: "fs", root_dir: "" }, { type: "fs", root_dir: "relative" }];
+  for (const raw of ["{", withTiers({}), withTiers(incomplete)]) {
+    const option = { ...taxonomy.kv_offload.offloading_fs, args: ["--kv-transfer-config", raw] };
+    const tax = { ...taxonomy, kv_offload: { ...taxonomy.kv_offload, offloading_fs: option } };
+    const { rendering } = resolveSelection(r, query, strategies, tax);
+    assert.equal(flag(rendering.argv, "--kv-transfer-config"), raw);
+    assert.ok(!rendering.docker_argv.includes("--mount"));
+  }
+});
+
 test("hardware_overrides replace top-level keys and merge env", () => {
   const opt = { description: "base", install: "base", env: { A: "1", B: "1" }, hardware_overrides: { cpu: { install: "cpu", env: { B: "2" } } } };
   const cpu = resolveKvOffloadOption(opt, hw("xeon6"), "xeon6");
