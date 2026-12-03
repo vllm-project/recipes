@@ -345,6 +345,7 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
         });
         const pdLaunch = obj({
           hosts: ids,
+          setup_url: { type: "string", pattern: "^https://[^\\s<>]+$", description: "Pool prerequisites in the model's deployment guide" },
           memcache_storage: { enum: ["ssd", "dram"] },
           model_path: { type: "string", minLength: 1, description: "Prepared model location inside the serving container" },
           unset_env: { type: "array", uniqueItems: true, items: { type: "string", pattern: "^[A-Za-z_][A-Za-z0-9_]*$" } },

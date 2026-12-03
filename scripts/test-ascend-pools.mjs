@@ -72,6 +72,10 @@ for (const lane of lanes) test(lane.model + " on " + lane.chip, () => {
   const published = JSON.parse(fs.readFileSync(path.join(publicDir, lane.model, "presets", key + ".json"), "utf8")).points.default;
   const page = "https://recipes.vllm.ai/" + lane.model;
   const md = selectionMarkdown(recipe, resolved, { taxonomy, strategies, urls: { page, json: page + ".json" } });
+  const guide = new URL(published.pd_launch.setup_url);
+  assert.equal(guide.pathname, "/projects/ascend/en/v0.32.0rc/tutorials/models/" + lane.model.split("/")[1] + ".html");
+  assert.equal(guide.hash, lane.backend === mooncake ? "#541-prerequisites" : "#43-docker-for-three-tier-pd-pooling");
+  assert.ok(md.includes(`[Pool setup guide](<${guide.href}>)`));
   assert.deepEqual(published.router.argv, rendering.router.argv);
   const workers = [...rendering.prefill.node_commands, ...rendering.decode.node_commands].flatMap((n) => n.instances);
   const byId = new Map(workers.map((i) => [i.id, i.command]));

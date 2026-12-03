@@ -85,6 +85,7 @@ test("GLM 950DT schema, selected rendering, proxy and Markdown agree on the serv
   assert.equal(children[2].kv_connector_extra_config.cpu_bytes_to_use_per_rank, 4294967296);
   const page = "https://recipes.vllm.ai/test/Ascend-PD";
   const md = selectionMarkdown(recipe, resolved, { taxonomy, strategies, urls: { page, json: page + ".json" } });
+  assert.ok(md.includes(`[Pool setup guide](<${taxonomy.kv_offload.ascend_store_memcache.docs_url}>)`));
   assert.match(md, /prefill_pp node rank 1 · Headless/);
   const serve = md.split("## Serve\n")[1].split("\n## ")[0];
   const commands = Array.from(serve.matchAll(/^```bash\n([\s\S]+?)\n```$/gm), (match) => match[1]);
