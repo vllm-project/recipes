@@ -350,7 +350,7 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
           unset_env: { type: "array", uniqueItems: true, items: { type: "string", pattern: "^[A-Za-z_][A-Za-z0-9_]*$" } },
           proxy: obj({ host: id, bind: { type: "string", minLength: 1 }, mode: { enum: ["standard", "layerwise"] }, args: strings }, { required: ["host"] }),
           stages: { type: "array", minItems: 1, items: { ...stage, minProperties: 1 } },
-        }, { required: ["hosts", "proxy", "stages"] });
+        }, { required: ["hosts", "proxy"] });
         const role = obj({ ...delta, nodes: { type: "integer", minimum: 1 }, parallelism: pdMode,
           instances: { type: "array", minItems: 1, items: instance }, rank_arg: { enum: ["rank", "start_rank"] },
           data_parallel_lb: pdDpLb,

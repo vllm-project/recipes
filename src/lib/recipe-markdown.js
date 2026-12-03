@@ -7,7 +7,7 @@ import { maxVersion, hardwareInstall, hwPipOverride, isFeatureSupportedOnHardwar
 import { whenMatches } from "./recipe-context.js";
 import { SELECTION_PARAMS, defaultFeaturesFor, synthesizeInstall } from "./recipe-render.js";
 import { envToExports } from "./env-format.js";
-import { poolInstanceDescription, poolStages } from "./pool-stage-view.js";
+import { poolInstanceDescription, poolLaunchGroups } from "./pool-stage-view.js";
 
 const fence = (code, lang = "bash") => {
   const ticks = /```/.test(code) ? "````" : "```";
@@ -61,23 +61,16 @@ function serveSection(r) {
   }
   if (r.deploy_type === "pd_cluster") {
     if (r.pd_launch) {
-      out.push("Run the commands in the prepared model containers. Use the model tutorial to initialize the runtime and its library paths in each terminal.",
-        "", "Physical hosts: " + r.pd_launch.hosts.join(", ") + ".");
-      for (const check of r.pd_launch.preflight || []) {
-        out.push("", "### Preflight on " + check.host, "", fence(check.command));
-      }
-      for (const stage of poolStages(r.pd_launch, r.prefill, r.decode, r.router)) {
-        out.push("", "### Stage " + stage.number);
-        for (const p of stage.processes) {
-          out.push("", "#### " + p.id + " on " + p.host, "",
-            ...(p.devices ? [poolInstanceDescription(p), ""] : []),
-            fence(p.command));
+      out.push("Use a separate shell for each process in the prepared containers.");
+      for (const { processes, hint } of poolLaunchGroups(r.pd_launch, r.prefill, r.decode, r.router)) {
+        for (const p of processes) {
+          const label = p.role === "proxy" ? (r.router.label || "Router")
+            : (p.role === "prefill" ? "Prefill" : "Decode") + (p.id === p.host ? "" : " · " + p.id);
+          out.push("", `### ${label} on ${p.host}`, "");
+          if (p === processes[0] && hint) out.push(hint, "");
+          if (p.devices) out.push(poolInstanceDescription(p), "");
+          out.push(fence(p.command));
         }
-        if (stage.readiness) out.push("", stage.readiness);
-      }
-      for (const block of [r.prefill, r.decode]) for (const node of block.node_commands) {
-        if (node.instances.length > 1) out.push("", "### All " + node.instances.length + " processes on " + node.host, "",
-          "Use this entry to supervise the full node when all its processes are ready to be started together.", "", fence(node.command));
       }
       return out;
     }

@@ -8,26 +8,33 @@ export function poolInstanceDescription(instance) {
   return parts.join(" · ");
 }
 
-export function poolStages(layout, prefill, decode, router) {
-  const targets = new Map([["proxy", { ...router, id: "proxy", role: "proxy" }]]);
-  for (const [role, block] of [["prefill", prefill], ["decode", decode]]) {
-    for (const node of block.node_commands) {
-      for (const instance of node.instances) targets.set(instance.id, { ...instance, role });
+function roleNames(processes) {
+  return [...new Set(processes.map((p) => p.role))].join(" and ");
+}
+
+export function poolLaunchGroups(layout, prefill, decode, router) {
+  const workers = [...prefill.node_commands, ...decode.node_commands].flatMap((node) => node.instances);
+  const proxy = { ...router, id: "proxy", role: "proxy" };
+  if (!layout.stages) return [{ processes: workers, hint: "" }, { processes: [proxy], hint: "" }];
+
+  const byId = new Map([...workers, proxy].map((p) => [p.id, p]));
+  const groups = [];
+  let prerequisites = [];
+  for (const { start = [], wait } of layout.stages) {
+    const processes = start.map((id) => byId.get(id));
+    if (processes.length) {
+      const hint = prerequisites.length ? prerequisites.join(" ")
+        : processes.length > 1 ? `Start the ${roleNames(processes)} workers in this group together.` : "";
+      groups.push({ processes, hint });
+      prerequisites = [];
+    }
+    if (wait?.log_contains) {
+      prerequisites.push(`Wait for ${wait.instance} to log “${wait.log_contains}”.`);
+    } else if (wait) {
+      const serving = wait === "http_ready" ? processes.filter((p) => !p.headless) : wait.http_ready.map((id) => byId.get(id));
+      const target = serving.length === 1 ? `${serving[0].role} (${serving[0].id})` : roleNames(serving);
+      prerequisites.push(`Wait for the ${target} HTTP endpoints to be ready.`);
     }
   }
-  return layout.stages.map((stage, index) => {
-    const processes = (stage.start || []).map((id) => targets.get(id));
-    let readiness = "";
-    if (stage.wait?.log_contains) {
-      readiness = "Wait for " + stage.wait.instance + " to log “" + stage.wait.log_contains + "”.";
-    } else if (stage.wait) {
-      const ready = stage.wait === "http_ready" ? stage.start.filter((id) => !targets.get(id).headless) : stage.wait.http_ready;
-      readiness = "Wait for the model API at " + ready.flatMap((id) => {
-        const p = targets.get(id);
-        if (id === "proxy") return [id + " (" + p.host + ":" + p.port + "/healthcheck)"];
-        return poolHttpPorts(p).map((port) => id + " (" + p.host + ":" + port + "/v1/models)");
-      }).join(", ") + ".";
-    }
-    return { number: index + 1, processes, readiness };
-  });
+  return groups;
 }
