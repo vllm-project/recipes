@@ -193,3 +193,128 @@ test("Ascend PCP validates the final connector and addresses after preset edits"
   preset.roles.prefill.args = ["--data-parallel-rank", "0"];
   assert.throws(() => render(recipe), /conflict with the selected DP mode/);
 });
+
+test("Ascend TP and TEP Prefill renders four PP+PCP nodes and one serving head", () => {
+  for (const [hardware, mode, tp, pcp, decodeTp, partition] of [
+    ["ascend_910c", "tp", 4, 4, 16, "25,25,24,19"],
+    ["ascend_950dt", "tep", 1, 8, 8, "24,24,24,21"],
+  ]) {
+    const r = fixture(hardware);
+    r.compatible_strategies.push("multi_node_tp", "multi_node_tep");
+    const preset = r.presets.ascend_pd;
+    delete preset.json_args;
+    preset.roles.prefill = { nodes: 4, parallelism: mode, tp, pp: 4, pcp,
+      args: ["--master-port", "29501"], env: { VLLM_PP_LAYER_PARTITION: partition, VLLM_HOST_IP: "$PREFILL_NODE_1" } };
+    preset.roles.decode = { nodes: 4, parallelism: "dep", tp: decodeTp,
+      args: ["--port", "7200", "--decode-context-parallel-size", String(decodeTp)] };
+    const { prefill, decode, router } = render(r);
+    assert.equal(prefill.node_commands.length, 4);
+    for (const node of prefill.node_commands) {
+      assert.equal(option(node.argv, "--tensor-parallel-size"), String(tp));
+      assert.equal(option(node.argv, "--pipeline-parallel-size"), "4");
+      assert.equal(option(node.argv, "--prefill-context-parallel-size"), String(pcp));
+      assert.equal(option(node.argv, "--nnodes"), "4");
+      assert.equal(option(node.argv, "--node-rank"), String(node.node_rank));
+      assert.equal(option(node.argv, "--master-addr"), "$PREFILL_NODE_1");
+      assert.equal(option(node.argv, "--master-port"), "29501");
+      assert.equal(node.argv.includes("--headless"), node.node_rank > 0);
+      assert.equal(node.docker_argv.includes("--headless"), node.node_rank > 0);
+      assert.equal(node.env.VLLM_PP_LAYER_PARTITION, partition);
+      assert.equal(node.env.VLLM_HOST_IP, `$PREFILL_NODE_${node.node_rank + 1}`);
+    }
+    for (const node of [...prefill.node_commands, ...decode.node_commands]) {
+      const kv = JSON.parse(option(node.argv, "--kv-transfer-config"));
+      assert.equal(kv.kv_connector, "MooncakeConnectorV2");
+      assert.deepEqual(kv.kv_connector_extra_config, {
+        prefill: { dp_size: 1, tp_size: tp, pp_size: 4, pcp_size: pcp, dcp_size: 1 },
+        decode: { dp_size: 4, tp_size: decodeTp, pp_size: 1, pcp_size: 1, dcp_size: decodeTp },
+      });
+    }
+    assert.deepEqual(router.argv.slice(router.argv.indexOf("--prefiller-hosts")), [
+      "--prefiller-hosts", "$PREFILL_NODE_1", "--prefiller-ports", "7100", "--decoder-hosts",
+      "$DECODE_NODE_1", "$DECODE_NODE_2", "$DECODE_NODE_3", "$DECODE_NODE_4",
+      "--decoder-ports", "7200", "7200", "7200", "7200",
+    ]);
+    const query = new URLSearchParams({ hardware, strategy: "pd_cluster", preset: "ascend_pd", prefill_mode: "dep", prefill_rank: "3" });
+    const resolved = resolveSelection(r, query, strategies, taxonomy);
+    assert.equal(resolved.selection.pd.prefill.parallelism, mode);
+    assert.deepEqual(resolved.rendering.prefill.argv, prefill.node_commands[3].argv);
+    const url = "https://recipes.vllm.ai/test/Ascend-PD";
+    const md = selectionMarkdown(r, resolved, { strategies, taxonomy, urls: { page: url, json: `${url}.json` } });
+    assert.match(md, /PP[ =]4/);
+    assert.match(md, /\$PREFILL_NODE_4 \(node rank 3\)/);
+    preset.json_args = { "--kv-transfer-config": { kv_connector: "MooncakeHybridConnector" } };
+    assert.throws(() => render(r), /MooncakeHybridConnector cannot combine PP and PCP/);
+  }
+});
+
+test("one structured DP group can span four nodes with PP, PCP and TP on every replica", () => {
+  const r = fixture("ascend_910c");
+  const preset = r.presets.ascend_pd;
+  delete preset.json_args;
+  preset.roles.prefill = { nodes: 4, parallelism: "dep", dp: 2, pp: 2, pcp: 2, tp: 2, devices: [0, 1, 2, 3] };
+  preset.roles.decode = { nodes: 2, parallelism: "dep", dp: 2, tp: 16, args: ["--port", "7200"] };
+  for (const lb of ["external", "internal"]) {
+    preset.roles.prefill.data_parallel_lb = lb;
+    const { prefill, router } = render(r);
+    assert.deepEqual(prefill.instance_topology, { dp: 2, pp: 2, pcp: 2, tp: 2,
+      dpLocal: 1, nodesPerReplica: 2, devicesPerReplica: 8, devicesPerNodeUsed: 4 });
+    for (const node of prefill.node_commands) {
+      const rank = node.node_rank;
+      assert.equal(option(node.argv, "--data-parallel-size"), "2");
+      assert.equal(option(node.argv, "--data-parallel-size-local"), "1");
+      assert.equal(option(node.argv, "--nnodes"), "4");
+      assert.equal(option(node.argv, "--node-rank"), String(rank));
+      assert.equal(option(node.argv, "--master-addr"), "$PREFILL_NODE_1");
+      assert.equal(option(node.argv, "--data-parallel-address"), "$PREFILL_NODE_1");
+      assert.equal(node.argv.includes("--headless"), lb === "external" ? rank % 2 !== 0 : rank > 0);
+      if (lb === "external") {
+        assert.ok(node.argv.includes("--data-parallel-external-lb"));
+        assert.equal(option(node.argv, "--data-parallel-rank"), String(Math.floor(rank / 2)));
+      } else if (rank > 0) {
+        assert.equal(option(node.argv, "--data-parallel-start-rank"), String(Math.floor(rank / 2)));
+      } else {
+        assert.ok(!node.argv.includes("--data-parallel-start-rank"));
+      }
+    }
+    assert.deepEqual(router.argv.slice(router.argv.indexOf("--prefiller-hosts") + 1, router.argv.indexOf("--prefiller-ports")),
+      lb === "external" ? ["$PREFILL_NODE_1", "$PREFILL_NODE_3"] : ["$PREFILL_NODE_1"]);
+  }
+  preset.roles.prefill.args = ["-n=2"];
+  assert.throws(() => render(r), /launch flags conflict with the structured pool topology/);
+  preset.roles.prefill.args = ["--device-ids=0,1"];
+  assert.throws(() => render(r), /PD prefill: --device-ids must supply at least 4 distinct/);
+  preset.roles.prefill.args = ["--device-ids", "1,0,2,3"];
+  assert.throws(() => render(r), /conflicts with the role's ordered device list/);
+  delete preset.roles.prefill.args;
+  r.model.architecture = "dense";
+  assert.throws(() => render(r), /dense DP replica spanning hosts/);
+  r.model.architecture = "moe";
+  preset.roles.prefill.devices = [0, 1, 2];
+  assert.throws(() => render(r), /exceeds the capacity/);
+});
+
+test("shared internal PD supports four-rank Decode and two local PP replicas on Prefill", () => {
+  const r = fixture("ascend_910c");
+  const preset = r.presets.ascend_pd;
+  delete preset.json_args;
+  preset.shared_node = true;
+  preset.args = ["--port", "7100"];
+  preset.roles.prefill = { nodes: 1, parallelism: "dep", dp: 2, pp: 2, tp: 2, data_parallel_lb: "internal" };
+  preset.roles.decode = { nodes: 1, parallelism: "dep", dp: 4, tp: 2, data_parallel_lb: "internal", args: ["--port", "7200"] };
+  const { prefill, decode, router } = render(r);
+  assert.equal(prefill.env.ASCEND_RT_VISIBLE_DEVICES, "0,1,2,3,4,5,6,7");
+  assert.equal(decode.env.ASCEND_RT_VISIBLE_DEVICES, "8,9,10,11,12,13,14,15");
+  assert.equal(option(prefill.argv, "--pipeline-parallel-size"), "2");
+  assert.equal(option(prefill.argv, "--data-parallel-size-local"), "2");
+  assert.equal(option(decode.argv, "--data-parallel-size-local"), "4");
+  assert.deepEqual(router.argv.slice(router.argv.indexOf("--prefiller-hosts")), [
+    "--prefiller-hosts", "$PD_WORKER_HOST", "--prefiller-ports", "7100",
+    "--decoder-hosts", "$PD_WORKER_HOST", "--decoder-ports", "7200",
+  ]);
+  preset.roles.decode.json_args = { "--kv-transfer-config": { kv_connector_extra_config: { prefill: { dp_size: 1 } } } };
+  assert.throws(() => render(r), /prefill dp_size must match the role topology/);
+  delete preset.roles.decode.json_args;
+  preset.roles.decode.args.push("-dcp=3");
+  assert.throws(() => render(r), /DCP 3 is incompatible with TP 2 and PCP 1/);
+});

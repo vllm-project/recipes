@@ -656,6 +656,45 @@ test("preset validation: points, select, arg ops and variants", () => {
   assert.ok(one({ points: { a: { label: "a", tp: 99 } } }).some((e) => /exceeds/.test(e)));
 });
 
+test("explicit parallel widths merge at points and mount only for the selected hardware", () => {
+  const preset = { label: "A3", hardware: "ascend_910c", strategy: "multi_node_dep", dp: 8, tp: 1, pcp: 4,
+    points: { long: { label: "Long context", dp: 2, pcp: 16 }, pipeline: { label: "Pipeline", pp: 2, pcp: 2 } } };
+  const recipe = { presets: { a3: preset } };
+  const errors = (p) => validatePresets({ presets: { a3: p } }, taxonomy, Object.keys(strategies));
+  const schema = new Ajv({ strict: false }).compile(buildRecipeSchema({ taxonomy, strategies }).properties.presets);
+  assert.ok(schema(recipe.presets));
+  assert.deepEqual(errors(preset), []);
+  const key = preset.hardware;
+  const high = withPreset(recipe, "a3", key, preset.strategy, { point: "pipeline" }).strategy_overrides.multi_node_dep;
+  const long = withPreset(recipe, "a3", key, preset.strategy, { point: "long" }).strategy_overrides.multi_node_dep;
+  assert.deepEqual(high.dp, { [key]: 8 });
+  assert.deepEqual(high.pp, { [key]: 2 });
+  assert.deepEqual(long.dp, { [key]: 2 });
+  assert.deepEqual(long.pcp, { [key]: 16 });
+  assert.equal(long.pp, undefined);
+  assert.equal(withPreset(recipe, BASELINE, key, preset.strategy), recipe);
+  assert.equal(schema({ bad: { ...preset, dp: 0 } }), false);
+  assert.equal(schema({ bad: { ...preset, points: { p: { label: "Bad", pp: 0.5 } } } }), false);
+  assert.ok(errors({ ...preset, strategy: "single_node_dpa_tp" }).some((e) => e.includes(".dp:")));
+  assert.ok(errors({ ...preset, dp: undefined, pp: 2, points: {} }).some((e) => e.includes(".pp:")));
+});
+
+test("a PD role's explicit DP width follows the point's effective mode", () => {
+  const preset = { label: "A3 PD", hardware: "ascend_910c", strategy: "pd_cluster",
+    roles: { prefill: { parallelism: "dep", dp: 2, pp: 2, tp: 2 } },
+    points: { p: { label: "One replica", roles: { prefill: { parallelism: "tp", dp: 1 } } } } };
+  const recipe = { presets: { a3: preset } };
+  const schema = new Ajv({ strict: false }).compile(buildRecipeSchema({ taxonomy, strategies }).properties.presets);
+  assert.ok(schema(recipe.presets));
+  assert.deepEqual(validatePresets(recipe, taxonomy, ["pd_cluster"]), []);
+  assert.deepEqual(withPreset(recipe, "a3", preset.hardware, preset.strategy).strategy_overrides.pd_cluster.prefill.dp,
+    { ascend_910c: 1 });
+  delete preset.points.p.roles.prefill.dp;
+  assert.ok(validatePresets(recipe, taxonomy, ["pd_cluster"]).some((e) => e.includes("points.p.roles.prefill.dp")));
+  preset.roles.prefill.dp = -1;
+  assert.equal(schema(recipe.presets), false);
+});
+
 test("an overlay adds only presets for its own hardware, and split moves them back", () => {
   const ctx = resolveScope({ brands: ["Huawei"] }, taxonomy);
   const opts = { ctx, source: "vllm-ascend" };
@@ -668,17 +707,17 @@ test("an overlay adds only presets for its own hardware, and split moves them ba
   const { core, overlay } = splitOverlay(merged.recipe, opts);
   assert.deepEqual(overlay.presets, ascend.presets);
   assert.deepEqual(core.presets, recipe.presets);
-  const topology = (tp, pp) => ({ strategy_overrides: { pd_cluster: { decode: { tp, pp } } } });
-  const owner = topology({ default: 1 }, { default: 1 });
-  const addition = topology({ ascend_950dt: 4 }, { ascend_950dt: 1 });
+  const topology = (tp, pp, dp) => ({ strategy_overrides: { pd_cluster: { decode: { tp, pp, dp } } } });
+  const owner = topology({ default: 1 }, { default: 1 }, { default: 1 });
+  const addition = topology({ ascend_950dt: 4 }, { ascend_950dt: 1 }, { ascend_950dt: 2 });
   const extended = applyOverlay(owner, addition, opts);
   assert.deepEqual(extended.errors, []);
   const split = splitOverlay(extended.recipe, opts);
   assert.deepEqual(split.core, owner);
   assert.deepEqual(split.overlay.strategy_overrides, addition.strategy_overrides);
   assert.deepEqual(applyOverlay(split.core, split.overlay, opts).recipe, extended.recipe);
-  assert.ok(applyOverlay(owner, topology({ h200: 4 }, { h200: 1 }), opts).errors.length);
-  assert.ok(applyOverlay(topology(1, 1), addition, opts).errors.length, "overlays must not promote owner scalars to maps");
+  assert.ok(applyOverlay(owner, topology({ h200: 4 }, { h200: 1 }, { h200: 2 }), opts).errors.length);
+  assert.ok(applyOverlay(topology(1, 1, 2), addition, opts).errors.length, "overlays must not promote owner scalars to maps");
 });
 
 // A UMBP lane on MI355X whose server runs with an SSD tier: the preset

@@ -7,8 +7,9 @@ import { useSearchParams } from "next/navigation";
 import { replaceQuery } from "@/lib/url-state";
 import { Copy, Check, Terminal, Gauge, Sparkles, ChevronDown, Package, Info, Zap, Globe, Wrench, Brain, ExternalLink } from "lucide-react";
 import { checkpointLink } from "@/lib/checkpoint-link";
+import { formatInstanceTopology } from "@/lib/instance-topology";
 import { HuggingFaceIcon, ModelScopeIcon } from "@/components/icons/PlatformLogos";
-import { hubPipInstall, maxVersion, resolveInstall, nvidiaNightlyPipInstall, isFeatureAllowedForVariant, restoreVariantDefaults, FEATURE_MUTEX, hardwareInstall, hwPipOverride, multiNodeFloor, resolveCommand, recommendStrategy, isPrecisionCompatible, isHardwareSupported, isVariantHardwareSupported, fitsSingleNode, isHardwareScalable, isKvStoreBrandSupported, variantRunsOnHardware, variantVramMinimumGb, pickFittingVariant, pickLinkedVariant, pickDefaultHardware, resolveSingleNodeTp, lastIntFlag, computeDockerMeta, dockerMetaForDevices, cu129DockerImage, LAST_CU129_RELEASE, buildDockerRun, resolveOmniCommand, pdPoolModes, pdPcpDeployment, pdPoolDefaultNodes, pdRoleParallelism, defaultModeFor, isModeSupported, isModeAllowedForVariant, resolveModeKey, isFeatureAllowedForStrategy, isFeatureSupportedOnHardware, isKvOffloadAllowedForStrategy, isKvOffloadSupportedForRecipe, isKvOffloadBrandSupported, isKvOffloadInstallable, isPipInstallAvailable, kvOffloadInstallSteps, resolveKvOffloadOption, strategyAllowsKvOffload, MAX_NODES, nodesForStrategy, isStrategyReachable, isStrategySupportedOnHardware, effectiveCompatibleStrategies, needsMultiNode, multiNodeUnavailable, resolveFrontend, isFrontendSupported, isDynamoSupportedOnHardware, smgUnsupportedReason, pdConnectorUnavailableReason, ascendPdUnavailableReason } from "@/lib/command-synthesis";
+import { hubPipInstall, maxVersion, resolveInstall, nvidiaNightlyPipInstall, isFeatureAllowedForVariant, restoreVariantDefaults, FEATURE_MUTEX, hardwareInstall, hwPipOverride, multiNodeFloor, resolveCommand, recommendStrategy, isPrecisionCompatible, isHardwareSupported, isVariantHardwareSupported, fitsSingleNode, isHardwareScalable, isKvStoreBrandSupported, variantRunsOnHardware, variantVramMinimumGb, pickFittingVariant, pickLinkedVariant, pickDefaultHardware, resolveSingleNodeTp, lastIntFlag, computeDockerMeta, dockerMetaForDevices, cu129DockerImage, LAST_CU129_RELEASE, buildDockerRun, resolveOmniCommand, pdPoolModes, pdPcpDeployment, pdPoolDefaultNodes, fixedPdRoleMode, pdRoleParallelism, defaultModeFor, isModeSupported, isModeAllowedForVariant, resolveModeKey, isFeatureAllowedForStrategy, isFeatureSupportedOnHardware, isKvOffloadAllowedForStrategy, isKvOffloadSupportedForRecipe, isKvOffloadBrandSupported, isKvOffloadInstallable, isPipInstallAvailable, kvOffloadInstallSteps, resolveKvOffloadOption, strategyAllowsKvOffload, MAX_NODES, nodesForStrategy, isStrategyReachable, isStrategySupportedOnHardware, effectiveCompatibleStrategies, needsMultiNode, multiNodeUnavailable, resolveFrontend, isFrontendSupported, isDynamoSupportedOnHardware, smgUnsupportedReason, pdConnectorUnavailableReason, ascendPdUnavailableReason } from "@/lib/command-synthesis";
 import { envToExports } from "@/lib/env-format";
 import { resolveOmniTasks, resolveOmniTaskForHardware } from "@/lib/omni-tasks";
 import { effectivePreset, matchingPresets, presetPoints, presetSelect, resolvePresetKey, withPreset } from "@/lib/recipe-presets";
@@ -1218,11 +1219,14 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
   const hasDeviceSelection = sharedNode || !!(prefillDevices || decodeDevices);
   const prefillPerNode = sharedNode ? perNode / 2 : prefillDevices?.length ?? perNode;
   const decodePerNode = sharedNode ? perNode / 2 : decodeDevices?.length ?? perNode;
+  const fixedPrefillMode = activeServingStrategy === "pd_cluster" && fixedPdRoleMode(pdRecipe, "prefill", hwProfile, hwId);
+  const fixedDecodeMode = activeServingStrategy === "pd_cluster" && fixedPdRoleMode(pdRecipe, "decode", hwProfile, hwId);
   const pdAvailableModes = useMemo(() => {
     const supported = (count) => pdModes.filter((m) =>
       isStrategyReachable(recipe, m, sharedNode ? "single_node" : "multi_node", count, hwId));
-    return { prefill: supported(prefillPerNode), decode: supported(decodePerNode) };
-  }, [pdModes, recipe, prefillPerNode, decodePerNode, hwId, sharedNode]);
+    return { prefill: fixedPrefillMode ? [fixedPrefillMode] : supported(prefillPerNode),
+      decode: fixedDecodeMode ? [fixedDecodeMode] : supported(decodePerNode) };
+  }, [pdModes, recipe, prefillPerNode, decodePerNode, hwId, sharedNode, fixedPrefillMode, fixedDecodeMode]);
   const prefillModes = pcpDeployment?.prefillMode ? [pcpDeployment.prefillMode] : pdAvailableModes.prefill;
   const pickPoolMode = (requested, modes, fallback) => modes.includes(requested) ? requested
     : hasDeviceSelection && modes.includes(fallback) ? fallback : (modes[0] || "tp");
@@ -1252,19 +1256,21 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
         return selectPdDecode(pdNodes, options, (pools) =>
           resolveCommand(recipe, variant, activeStrategy, hwId, features, strategies, taxonomy, advArgs, nodeCount, pools, featureModes, activeKvOffload || null, { count: kvInstances ?? undefined, current: kvInstanceIdx }, frontend, workerRouter, pdTransport, dcpSize, presetPick, pointPick, workerConnector));
       } catch (error) {
-        if (error instanceof RangeError && error.message.startsWith("PCP ")) {
-          return { result: { deployType: strategies[activeStrategy]?.deploy_type, nodeCount, deploymentError: error.message } };
+        // A preset can select more nodes than the current row. Keep its
+        // selection available so the normal effect can apply that count.
+        const failedPreset = servingPreset && {
+          selected: servingPresetKey, select: servingPreset.select,
+          options: matchingPresets(recipe, hwId, activeStrategy, variant),
+          point: servingPreset.point ? { selected: servingPreset.point, options: presetPoints(rawPreset) } : null,
+        };
+        if (error instanceof RangeError && /^(PCP |Instance topology: )/.test(error.message)) {
+          return { result: { deployType: strategies[activeStrategy]?.deploy_type, nodeCount, deploymentError: error.message, preset: failedPreset } };
         }
         if (!(error instanceof RangeError) || !error.message.startsWith("PD ")) throw error;
         return { result: { deployType: "pd_cluster", nodeCount, prefill: {}, decode: {}, router: {},
           pdRouter: workerRouter, orchestrator: workerRouter === "ascend" ? "ascend-proxy" : workerRouter,
           deploymentError: error.message,
-          // Keep the preset and its points selectable when a device layout fails.
-          ...(hasDeviceSelection && { preset: {
-            selected: servingPresetKey, select: pdSelect,
-            options: matchingPresets(recipe, hwId, activeStrategy, variant),
-            point: servingPreset.point ? { selected: servingPreset.point, options: presetPoints(rawPreset) } : null,
-          } }),
+          preset: failedPreset,
         } };
       }
     },
@@ -2219,6 +2225,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
   // summary; the KV layer rides along as a suffix.
   const strategyPart = result.deployType === "pd_cluster"
     ? (sharedNode ? "PD on one shared node" : "PD cluster")
+    : result.instanceTopology ? formatInstanceTopology(result.instanceTopology)
     : result.pcp > 1 ? `TP=${result.tp} · PCP=${result.pcp}`
     : result.deployType === "multi_node" || (result.deployType === "kv_store_lb" && nodeCount > 1)
       ? (strategies[activeStrategy]?.display_name || activeStrategy)
@@ -2779,7 +2786,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
                   </PillGroup>
                 </div>
               ))}
-              {showTpUsageHint && !result.pcp && !result.deploymentError && (
+              {showTpUsageHint && !result.pcp && !result.instanceTopology && !result.deploymentError && (
                 <p className="text-[11px] text-muted-foreground/80 pt-1.5">
                   {hwProfile?.generation === "cpu"
                     ? `This recipe runs on ${effectiveTp} CPU NUMA ${effectiveTp === 1 ? "node" : "nodes"} on the selected node — add`
@@ -4455,7 +4462,7 @@ function MultiNodeBlock({ result, verifyCmd, benchCmd, statusHeader, installMode
   const isDocker = installMode === "docker";
   const wrap = (cmd) =>
     isDocker
-      ? buildDockerRun({ ...dockerMeta, command: cmd, env: result.env })
+      ? buildDockerRun({ ...dockerMeta, command: cmd, env: result.env, hostNetwork: !!result.instanceTopology })
       : cmd;
   // One tab per node: Head (rank 0) then every follower rank, each with its own
   // --node-rank / --data-parallel-start-rank. `workerCommands` carries them all;
@@ -4526,7 +4533,7 @@ function PdClusterBlock({ result, verifyCmd, benchCmd, statusHeader, onRankChang
   const wrap = ({ command, env, devices }) =>
     isDocker
       ? buildDockerRun({ ...dockerMetaForDevices(dockerMeta, devices), command, env, setupCommand: result.workerDockerSetup,
-        // RDMA connectors (Mooncake, MoRI-IO) need host networking and locked memory.
+        // The deployment supplies host networking for RDMA or structured PD workers.
         hostNetwork: result.transport === "grpc" || !!result.kvConnector?.docker?.host_network,
         extraFlags: result.kvConnector?.docker?.flags || [] })
       : command;
@@ -4614,9 +4621,9 @@ function PdClusterBlock({ result, verifyCmd, benchCmd, statusHeader, onRankChang
             ? `Co-located half-node · ${active.meta.poolGpus} GPU · ${active.meta.parallelism.toUpperCase()}`
             : `${active.meta.nodes} node${active.meta.nodes === 1 ? "" : "s"} × ${(active.meta.poolGpus / Math.max(1, active.meta.nodes))} GPU = ${active.meta.poolGpus} GPU · ${active.meta.parallelism.toUpperCase()}`}
           {!result.sharedNode && active.meta.devices && ` · ${deviceRange(active.meta.devices)} per node`}
-          {` · TP=${active.meta.tp}${active.meta.pp > 1 ? ` · PP=${active.meta.pp}` : ""}`}
-          {result.prefill.pcp > 1 && ` · PCP=${active.meta.pcp}`}
-          {active.meta.parallelism === "dep" && (active.meta.devices || active.meta.nodes > 1 || result.prefill.pcp > 1) && (
+          {active.meta.instanceTopology ? ` · ${formatInstanceTopology(active.meta.instanceTopology)}`
+            : ` · TP=${active.meta.tp}${active.meta.pp > 1 ? ` · PP=${active.meta.pp}` : ""}${result.prefill.pcp > 1 ? ` · PCP=${active.meta.pcp}` : ""}`}
+          {!active.meta.instanceTopology && active.meta.parallelism === "dep" && (active.meta.devices || active.meta.nodes > 1 || result.prefill.pcp > 1) && (
             <> {" · DP="}{active.meta.dpSize}{" (dp_local="}{active.meta.dpLocal}{", one vllm serve per node)"}</>
           )}
         </div>
@@ -4639,7 +4646,16 @@ function PdClusterBlock({ result, verifyCmd, benchCmd, statusHeader, onRankChang
             }}
             className="w-14 px-2 py-0.5 text-xs font-mono tabular-nums rounded border border-[var(--command-fg)]/20 bg-transparent text-[var(--command-fg)] focus:outline-none focus:border-vllm-blue/60"
           />
-          {active.meta.parallelism === "dep" ? (
+          {active.meta.instanceTopology ? (
+            <>
+              <span className="text-[var(--command-fg)]/40">
+                of 1..{active.meta.nodes} · DP rank {active.meta.startRank}
+              </span>
+              <span className="text-[var(--command-fg)]/40 ml-auto">
+                {active.meta.structuredLaunch.headless ? "runs --headless" : "serves HTTP"}
+              </span>
+            </>
+          ) : active.meta.parallelism === "dep" ? (
             <>
               <span className="text-[var(--command-fg)]/40">
                 of 1..{active.meta.nodes} · start_rank = {active.meta.startRank}
@@ -4680,7 +4696,7 @@ function KvStoreLbBlock({ result, verifyCmd, benchCmd, statusHeader, onInstanceC
   const isDocker = installMode === "docker";
   const wrap = (cmd, env) =>
     isDocker
-      ? buildDockerRun({ ...dockerMeta, command: cmd, env })
+      ? buildDockerRun({ ...dockerMeta, command: cmd, env, hostNetwork: !!result.instanceTopology && result.nodeCount > 1 })
       : cmd;
 
   const instances = result.instances || 2;

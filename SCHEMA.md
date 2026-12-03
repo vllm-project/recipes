@@ -466,8 +466,8 @@ Top-level keys, in this order:
 - `strategy_hardware` (optional) — per-serving-strategy hardware overrides, `{ <strategy_id>: { <hw_key>: unsupported | supported } }`, layered on the membership default from `compatible_strategies` (listed = supported everywhere, unlisted = nowhere). Each per-strategy map takes the variant-`tp` keyspace — **exact GPU id > generation > brand (lowercase) > `default`**, first key present wins, an explicit `default:` beating the membership baseline — so both directions are one line per hardware key: `unsupported` opts a listed strategy out of a GPU/generation/brand; `supported` opts an unlisted strategy in, which also adds it to the offered set (no `compatible_strategies` entry needed — e.g. Kimi-K3 offers `multi_node_tp_dp` only via `{ h200: supported, gb200: supported, gb300: supported }`). `unsupported` renders the Strategy pill disabled with a tooltip, keeps it out of the recommended/active fallback, and makes the JSON API skip that strategy on that GPU. Use `unsupported` when a listed strategy is genuinely unusable on specific hardware (e.g. multi-node pure-TP on Hopper, which has no cross-node NVLink) — not for "untested". Helpers: `isStrategySupportedOnHardware` + `effectiveCompatibleStrategies` in `command-synthesis.js` (shared by the builder and the JSON API).
 - `hardware_overrides` — optional per-hardware tweaks, each `{ extra_args[], extra_env{} }`. Every `hardware_overrides` map at the recipe, variant and strategy level takes the same keys and resolves them the same way (`hardwareOverrideEntries` in `command-synthesis.js`): one **family** entry, the most specific of `arch:<compute_arch>` > generation (`hopper`, `blackwell`, `rubin`, `amd`, …) > lowercase brand (`nvidia`, …) > `default`, so a `hopper` block takes precedence over an `nvidia` fallback; then the GPU's **exact** id entry, which adds to the family entry rather than replacing it; where both set the same flag or variable, the exact value wins. A `blackwell` block does not apply on Rubin (`vr200`): add a `rubin` block for what the recipe has qualified there. A per-strategy family entry (`strategy_overrides.<s>.hardware_overrides.<family>`) replaces the recipe and variant family entries; exact-GPU entries always add. PD role overrides (`strategy_overrides.pd_cluster.<role>.hardware_overrides`) take exact GPU ids only.
 - `decode_context_parallel` (optional) — `{ sizes, comm_backend?, match_tp? }` adds a **Decode Context Parallelism** control to the command builder: its own row for aggregated strategies, and a `DCP` line inside the **Nodes** row (beside the Prefill/Decode TP/TEP/DEP controls) under `pd_cluster`, where one shared pick covers both roles. `sizes` lists the DCP sizes qualified for the recipe, either a bare list or a hardware-keyed map of lists (exact GPU id > generation > brand > `default`), so a size is never offered on hardware it was not run on. The row offers **Off** and each configured size valid for every role. At PCP1 a size must divide TP. With structured PCP greater than one, vLLM accepts DCP equal to PCP or TP × PCP. The selected connector may further restrict these choices. `match_tp: true` narrows that to sizes *equal* to TP, for recipes qualified only at DCP = TP. For pools with different TP widths, this leaves no shared DCP size above one. The default follows each role's qualified `--decode-context-parallel-size`. A PCP preset can retain different Prefill and Decode values. Selecting a size overrides both roles, and selecting Preset restores their individual values. A pick rewrites that flag in every role's command (and adds it, with `comm_backend` as `--dcp-comm-backend`, when absent); **Off** drops both flags. Hardware with no `sizes` entry shows no row and is left untouched. The pick syncs to the URL as `?dcp=<size>` (`1` = Off) and is exposed on the resolved command as `dcp: { sizes, baseline, selected, tp }`. PCP layouts also expose `pcp`, and asymmetric defaults expose `roleDefaults`.
-- `strategy_overrides` — optional per-strategy tweaks (rare). For `pd_cluster` specifically: `prefill`/`decode` sub-objects set each pool's `nodes`, `parallelism` (`tp`|`tep`|`dep`, or a hardware-keyed map of them like `nodes`), and `tp` / `pp` / `pcp` (positive integers or hardware-keyed maps). TP/TEP derives `pool_devices / (pp × pcp)` when the role has no applicable TP width. DEP requires PP1 and derives local DP as `devices_per_node / (tp × pcp)`. The [native PCP section](#native-prefill-context-parallelism-pcp) describes how presets and points inherit role widths. `router.intra_node_data_parallel_size` pins the router flag that otherwise derives from the pools' `max(dp_local)`; plus optional `pool_modes: [<mode>, …]` — narrows the PD-pool parallelism pills INDEPENDENTLY of the Strategy row. PD-pool modes are otherwise derived from `compatible_strategies[]` suffixes (via `pdPoolModes`), so `pool_modes` is how you offer TP/TEP as standalone serving strategies while locking disaggregated PD to a subset (e.g. `pool_modes: [dep]` → both pools DEP-only, single mode hides the pills; synthesis snaps any resolved mode not in the set to the first allowed one, so the JSON API stays consistent too).
-- `presets` (optional) — tuned presets, `{ <key>: { label, hardware, strategy?, variants?, workload?, description?, default?, source?, image?, tp?, pcp?, shared_node?, select?, args?, env?, remove_args?, json_args?, companion_overrides?, roles?, points?, runbook? } }`: a named configuration qualified on one exact GPU — and, with `strategy` / `variants`, one serving strategy and some checkpoints — such as a benchmark lane. It is a **delta on the baseline command**, applied after every other override layer: `args`/`env` reach every node (both roles under PD); `roles.<prefill|decode>` adds per-role `args`/`env` (and `remove_args`/`json_args`) and sets that pool's `nodes` / `parallelism` / `tp` / `pp` / `pcp` on this GPU, so the lane's topology travels with its flags. Synthesis mounts the active preset into the exact-GPU layers (`strategy_overrides.<s>.hardware_overrides.<gpu>`, `strategy_overrides.pd_cluster.<role>.hardware_overrides.<gpu>` and the role's `nodes`/`parallelism`/`tp`/`pp`/`pcp` maps). **`remove_args`** drops a flag (and its value) whichever layer emitted it, base args and features included — for flags with no `--no-` form. **`json_args`** edits keys inside a JSON-valued flag (`--speculative-config`, `--compilation-config`, `--attention-config`, `--kv-transfer-config`, …): the edit deep-merges into the flag's last occurrence, whose value must be a JSON object; an absent flag is added, except one a toggle owns (any feature's or KV Offload option's flag, e.g. `--speculative-config`), which is only edited while its toggle is on, so switching spec decoding off never leaves a half-built config; `null` deletes a key, and `_`/`-` spellings match alike — so a lane changes `num_speculative_tokens` without restating the feature's whole JSON, or sizes the Simple offload through its `--kv-transfer-config`; a KV connector's name as a key (`MoRIIOConnector: {…}`, `SimpleCPUOffloadConnector: {…}`) edits that connector, the value itself or the matching child of a MultiConnector, so a PD lane tunes one connector of the composed config. A connector edit applies only while that connector is in the config, like a toggle-owned flag: the builder skips it while the reader has switched the connector's KV Offload option off. The build renders each preset with its own `select` applied, and there a connector missing from the config is an error, whether the name is misspelled or the `select` doesn't turn on the option that adds it. **`points`** are named operating points (one per benchmark concurrency, or arms such as eval vs throughput), keyed by id because concurrency values can repeat: each has a `label`, optional `concurrency` / `description` / `default` (the builder titles the row **Concurrency** when every point sets `concurrency`, else **Point**, so give each concurrency point its own integer rather than a range; label a concurrency point with the bare number, plus what else it changes in parentheses, e.g. `8` or `8 (TP4)`, since the row title already says concurrency), and the preset's own delta fields (`args`, `env`, `remove_args`, `json_args`, `companion_overrides`, `tp`, `pcp`, `shared_node`, `roles` incl. `nodes`/`parallelism`/`tp`/`pp`/`pcp`, `select`, `image`), layered on the preset; a point can't change the hardware, strategy or variants (that is another preset). On `single_node_tp` and `multi_node_tp` presets and points, `tp` sets the engine's total tensor-parallel width and `pcp` sets its Prefill context-parallel width. PD presets set these widths under `roles`. **`select`** names the builder choices the preset implies — `nodes` (multi_node_* presets: the node count, e.g. TP16 over four 4-GPU trays), `pd_router`, `pd_connector` (the PD KV transfer connector, a `strategies/pd_cluster.yaml` `connectors` key: `nixl` default, `mooncake`, `mooncake_ascend`, `moriio`; validated against the preset's hardware brand and `pd_router`), `frontend`, `features` (`true`/`false`, or a mode key, which also turns the feature on), `dcp`, `kv_offload` — and is applied when the preset (or point) becomes active, except for what a shared URL sets explicitly; the JSON API renders with them too. **`image`** (a string, or `{ vllm, dynamo?, pip?, model_revision? }`) pins the docker command on this GPU for the variants the preset covers; the rest is shown with the preset and published. **`companion_overrides`** (single_node_* presets) reconfigures a companion process the configuration already runs, such as the UMBP server of a lane with an SSD tier; see [Reconfiguring a companion process](#reconfiguring-a-companion-process). When the selected hardware has presets, its pill says so ("preset" / "N presets") and the builder shows a Preset row (nested under Strategy) listing all of them — presets of another strategy or variant are tagged and switch it when picked — plus **Baseline**; the selection syncs to `?preset=<key>` and `?point=<key>` (`baseline` opts out). A `default: true` preset is selected on its GPU + strategy until the user picks Baseline, and the JSON API's renderings bake it in and name it as `preset` / `preset_point`; every preset is also rendered at each point under `/<hf_id>/presets/<key>.json`, and a preset or point that fails to render fails the build (and the source repo's PR check). At most one default per GPU + strategy + variants; `baseline` is a reserved key; `roles` needs `strategy: pd_cluster`. Mark a preset `default: true` only when it is the configuration this GPU should serve with by default — a benchmark lane with benchmark-only settings stays opt-in. Put what the builder can't express — services, multi-engine placement, site specifics, benchmark parameters, evidence — in `runbook` (markdown), rendered server-side on its card in the Presets tab (anchor `#preset-<key>`), never launch commands or builder instructions; a companion's launch command for the lane goes in `companion_overrides`. Use a preset for an evidence-backed configuration with a `source`, not for general hardware support: kernels or flags every workload on that GPU needs stay in `hardware_overrides`. An overlay source may add presets whose `hardware` is in its scope. Helpers: `src/lib/recipe-presets.js`.
+- `strategy_overrides` — optional per-strategy tweaks (rare). For `pd_cluster` specifically: `prefill`/`decode` sub-objects set each pool's `nodes`, `parallelism` (`tp`|`tep`|`dep`, or a hardware-keyed map of them like `nodes`), and `dp` / `tp` / `pp` / `pcp` (positive integers or hardware-keyed maps). TP/TEP derives `pool_devices / (pp × pcp)` when the role has no applicable TP width. When a DEP role omits `dp`, the renderer derives local DP as `devices_per_node / (tp × pcp)` at PP1. See [explicit parallel layouts](#explicit-parallel-layouts) to combine DEP and PP. The [native PCP section](#native-prefill-context-parallelism-pcp) describes how presets and points inherit role widths. `router.intra_node_data_parallel_size` pins the router flag that otherwise derives from the pools' `max(dp_local)`; plus optional `pool_modes: [<mode>, …]` — narrows the PD-pool parallelism pills INDEPENDENTLY of the Strategy row. PD-pool modes are otherwise derived from `compatible_strategies[]` suffixes (via `pdPoolModes`), so `pool_modes` is how you offer TP/TEP as standalone serving strategies while locking disaggregated PD to a subset (e.g. `pool_modes: [dep]` → both pools DEP-only, single mode hides the pills; synthesis snaps any resolved mode not in the set to the first allowed one, so the JSON API stays consistent too).
+- `presets` (optional) — tuned presets, `{ <key>: { label, hardware, strategy?, variants?, workload?, description?, default?, source?, image?, dp?, tp?, pp?, pcp?, shared_node?, select?, args?, env?, remove_args?, json_args?, companion_overrides?, roles?, points?, runbook? } }`: a named configuration qualified on one exact GPU — and, with `strategy` / `variants`, one serving strategy and some checkpoints — such as a benchmark lane. It is a **delta on the baseline command**, applied after every other override layer: `args`/`env` reach every node (both roles under PD); `roles.<prefill|decode>` adds per-role `args`/`env` (and `remove_args`/`json_args`) and sets that pool's `nodes` / `parallelism` / `dp` / `tp` / `pp` / `pcp` on this GPU, so the lane's topology travels with its flags. Synthesis mounts the active preset into the exact-GPU layers (`strategy_overrides.<s>.hardware_overrides.<gpu>`, `strategy_overrides.pd_cluster.<role>.hardware_overrides.<gpu>` and the role's `nodes`/`parallelism`/`dp`/`tp`/`pp`/`pcp` maps). **`remove_args`** drops a flag (and its value) whichever layer emitted it, base args and features included — for flags with no `--no-` form. **`json_args`** edits keys inside a JSON-valued flag (`--speculative-config`, `--compilation-config`, `--attention-config`, `--kv-transfer-config`, …): the edit deep-merges into the flag's last occurrence, whose value must be a JSON object; an absent flag is added, except one a toggle owns (any feature's or KV Offload option's flag, e.g. `--speculative-config`), which is only edited while its toggle is on, so switching spec decoding off never leaves a half-built config; `null` deletes a key, and `_`/`-` spellings match alike — so a lane changes `num_speculative_tokens` without restating the feature's whole JSON, or sizes the Simple offload through its `--kv-transfer-config`; a KV connector's name as a key (`MoRIIOConnector: {…}`, `SimpleCPUOffloadConnector: {…}`) edits that connector, the value itself or the matching child of a MultiConnector, so a PD lane tunes one connector of the composed config. A connector edit applies only while that connector is in the config, like a toggle-owned flag: the builder skips it while the reader has switched the connector's KV Offload option off. The build renders each preset with its own `select` applied, and there a connector missing from the config is an error, whether the name is misspelled or the `select` doesn't turn on the option that adds it. **`points`** are named operating points (one per benchmark concurrency, or arms such as eval vs throughput), keyed by id because concurrency values can repeat: each has a `label`, optional `concurrency` / `description` / `default` (the builder titles the row **Concurrency** when every point sets `concurrency`, else **Point**, so give each concurrency point its own integer rather than a range; label a concurrency point with the bare number, plus what else it changes in parentheses, e.g. `8` or `8 (TP4)`, since the row title already says concurrency), and the preset's own delta fields (`args`, `env`, `remove_args`, `json_args`, `companion_overrides`, `dp`, `tp`, `pp`, `pcp`, `shared_node`, `roles` incl. `nodes`/`parallelism`/`dp`/`tp`/`pp`/`pcp`, `select`, `image`), layered on the preset; a point can't change the hardware, strategy or variants (that is another preset). On `single_node_tp` and `multi_node_tp` presets and points, `tp` sets the engine's total tensor-parallel width and `pcp` sets its Prefill context-parallel width. PD presets set these widths under `roles`. **`select`** names the builder choices the preset implies — `nodes` (multi_node_* presets: the node count, e.g. TP16 over four 4-GPU trays), `pd_router`, `pd_connector` (the PD KV transfer connector, a `strategies/pd_cluster.yaml` `connectors` key: `nixl` default, `mooncake`, `mooncake_ascend`, `moriio`; validated against the preset's hardware brand and `pd_router`), `frontend`, `features` (`true`/`false`, or a mode key, which also turns the feature on), `dcp`, `kv_offload` — and is applied when the preset (or point) becomes active, except for what a shared URL sets explicitly; the JSON API renders with them too. **`image`** (a string, or `{ vllm, dynamo?, pip?, model_revision? }`) pins the docker command on this GPU for the variants the preset covers; the rest is shown with the preset and published. **`companion_overrides`** (single_node_* presets) reconfigures a companion process the configuration already runs, such as the UMBP server of a lane with an SSD tier; see [Reconfiguring a companion process](#reconfiguring-a-companion-process). When the selected hardware has presets, its pill says so ("preset" / "N presets") and the builder shows a Preset row (nested under Strategy) listing all of them — presets of another strategy or variant are tagged and switch it when picked — plus **Baseline**; the selection syncs to `?preset=<key>` and `?point=<key>` (`baseline` opts out). A `default: true` preset is selected on its GPU + strategy until the user picks Baseline, and the JSON API's renderings bake it in and name it as `preset` / `preset_point`; every preset is also rendered at each point under `/<hf_id>/presets/<key>.json`, and a preset or point that fails to render fails the build (and the source repo's PR check). At most one default per GPU + strategy + variants; `baseline` is a reserved key; `roles` needs `strategy: pd_cluster`. Mark a preset `default: true` only when it is the configuration this GPU should serve with by default — a benchmark lane with benchmark-only settings stays opt-in. Put what the builder can't express — services, multi-engine placement, site specifics, benchmark parameters, evidence — in `runbook` (markdown), rendered server-side on its card in the Presets tab (anchor `#preset-<key>`), never launch commands or builder instructions; a companion's launch command for the lane goes in `companion_overrides`. Use a preset for an evidence-backed configuration with a `source`, not for general hardware support: kernels or flags every workload on that GPU needs stay in `hardware_overrides`. An overlay source may add presets whose `hardware` is in its scope. Helpers: `src/lib/recipe-presets.js`.
   **Dynamo-only parser overrides** (`--dyn-tool-call-parser` / `--dyn-reasoning-parser`) belong in a preset with `select.pd_router: dynamo`. Do not put them in general feature or model args: those also reach native `vllm serve`, which does not accept these flags. Strict preset rendering fails if a parser has no Dynamo mapping.
 - `omni` (optional) — vllm-omni online-serving config. Required when `meta.tasks` includes `omni`. Shape: `{ serve_binary?, port?, task_label?, task_hint?, tasks: [...] }`. `tasks` accepts bare ids from the catalog (`t2i`, `i2i`, `t2v`, `i2v`, `ti2v`, `t2a`) or `{ id, key?, model_id?, vram_minimum_gb?, description?, extra_args?, curl?, benchmark? }` overrides — Wan2.2 uses overrides to swap the served checkpoint per task. `benchmark` is a static command override for diffusion or other non-LLM endpoints that cannot use the default `vllm bench serve` command. `serve_binary: "vllm-omni serve"` swaps the binary; currently unused, and needed only for recipes pinned below vLLM 0.20.0, where the `vllm` console-script does not yet delegate to vllm-omni on `--omni`. Catalog lives at `src/lib/omni-tasks.js`.
   `key` is the unique selector and URL identity when multiple request presets share one catalog `id`; absent `key` falls back to `id`. `task_label` and `task_hint` customize that selector row.
@@ -557,6 +557,70 @@ count to use vLLM's default. Each follower still receives its calculated
 `--data-parallel-start-rank`. Omitting `data_parallel_lb` keeps the strategy's
 existing load-balancing behavior.
 
+### Explicit parallel layouts
+
+A serving preset or point can declare the global `dp` of one vLLM instance
+along with its `pp`, `pcp`, and `tp` widths. Each DP replica uses
+`pp × pcp × tp` devices. All four widths must be positive integers. The
+renderer checks that the ranks fit the selected allocation and divide evenly
+across its hosts. A host can hold multiple whole replicas, or one replica
+can span an equal number of hosts per replica. DCP partitions work within
+existing ranks and does not add devices to this product.
+
+Use the documented vLLM flag names or their documented aliases in raw args.
+Numeric `--device-ids` index the host's ordered visible devices. A role with
+an explicit device list already sets that order. Use the platform visibility
+environment when the host supplies device IDs at launch.
+
+For dense models with multiple DP replicas, place whole replicas on each
+host. vLLM resets each dense DP engine to an independent instance. A dense
+replica spanning hosts requires a separate MP rendezvous per instance.
+
+For a standalone service, use these fields on a `single_node_tp`,
+`single_node_tep`, `single_node_dep`, `multi_node_tp`, `multi_node_tep`,
+`multi_node_dep`, `multi_node_tp_dp`, or `multi_node_tp_pp` preset. A point
+inherits each width unless it overrides it. Explicit `dp` selects this layout,
+including `dp: 1`. Any omitted TP, PP or PCP width inherits its applicable
+strategy override and otherwise defaults to 1. The standalone service uses
+internal load balancing. Node 0 serves the API and subsequent hosts join
+headless. The GLM A3 high-throughput configuration uses two nodes.
+[GLM tutorial](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/GLM5.html#52-multi-node-deployment)
+
+```yaml
+label: A3 high throughput
+hardware: ascend_910c
+strategy: multi_node_dep
+select: { nodes: 2 }
+dp: 8
+pp: 1
+pcp: 4
+tp: 1
+```
+
+Each of the two 16-device hosts runs four DP replicas with four devices per
+replica. The second host starts at DP rank 4.
+
+For `pd_cluster`, write the widths in `roles.prefill` and `roles.decode`.
+Set `parallelism: dep` for `dp > 1`. On one 16-device A3 host, the following
+layout assigns eight devices to each role. Each internal-DP role serves
+one HTTP endpoint, and the connector receives each role's global DP width.
+
+```yaml
+label: A3 shared-host PD
+hardware: ascend_910c
+strategy: pd_cluster
+shared_node: true
+select: { pd_router: ascend, pd_connector: mooncake_ascend }
+roles:
+  prefill: { parallelism: dep, dp: 2, pp: 2, pcp: 1, tp: 2, data_parallel_lb: internal }
+  decode:
+    parallelism: dep
+    dp: 4
+    tp: 2
+    data_parallel_lb: internal
+    args: ["--port", "7200"]
+```
+
 ### Native prefill context parallelism (PCP)
 
 Use `tp` and `pcp` in a preset or point for `single_node_tp` or `multi_node_tp`.
@@ -567,7 +631,7 @@ even at PCP1. For example, on two eight-GPU H200 nodes,
 derived TP16 from the full allocation. vLLM splits a prompt across the PCP
 ranks and shards model weights across the TP ranks. Each replica needs
 `TP × PCP × PP` devices.
-Standalone TEP strategies use the full-node TP layout. For a qualified TP1/PCP4
+Standalone TEP presets without an explicit `dp` use the full-node TP layout. For a qualified TP1/PCP4
 engine with expert parallelism, select a TP strategy and include
 `--enable-expert-parallel` in its args. PD roles also support the TEP mode.
 Qualify the model, attention backend and runner in the recipe. For example,
@@ -637,8 +701,16 @@ in published presets and points.
 A dedicated external-DP Prefill pool can declare `roles.prefill: { nodes: 1,
 parallelism: dep, tp: 1, pcp: 4 }` with Ascend Router and Mooncake (Ascend).
 The renderer emits one `vllm serve` per node. The runtime's multi-port
-supervisor must assign `tp × pcp` NPUs to each local Prefill rank (DEP uses PP1).
+supervisor must assign `tp × pcp` NPUs to each local Prefill rank for this PP1 configuration.
 Pin the exact image tag or digest tested with that layout in `presets.<key>.image`.
+
+A Prefill role can span hosts with pipeline and context parallelism under
+direct `MooncakeConnectorV2` transfer. For example,
+`{ nodes: 4, parallelism: tp, dp: 1, pp: 4, pcp: 8, tp: 1 }` starts one
+Prefill service on four eight-device hosts. Rank 0 serves HTTP and the
+other three nodes run headless. A preset can set `--master-port` and
+`VLLM_PP_LAYER_PARTITION` on the role. See the
+[Kimi 950DT example](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Kimi-K3.1-Pro.html#51-pd-deployment).
 
 Ascend uses the same Prefill/Decode pools and node commands as other PD routers.
 **Ascend Router** and **Mooncake (Ascend)** appear only on Ascend hardware under
@@ -681,7 +753,7 @@ not raw arguments, so commands, connector metadata and router endpoints agree.
 Use the existing preset role
 `remove_args` and `json_args` for role-specific flag and speculative-config
 changes; a speculative-config edit remains inactive when that feature is off.
-Overlays may add in-scope hardware keys to role `tp`, `pp`, and `data_parallel_lb`
+Overlays may add in-scope hardware keys to role `dp`, `tp`, `pp`, `pcp`, and `data_parallel_lb`
 maps. If the owner uses a scalar for a field, set it through a preset.
 
 With global DP1, the role runs a single TP/EP service without DP rank or
@@ -696,10 +768,11 @@ connector. Keep child HTTP ports clear of the supervisor health port (9256 by
 default), and use the Ascend proxy script from the matching runtime. This example
 is not an NPU validation claim.
 
-With the Ascend Router, a DEP role may set `data_parallel_lb: internal` only
-when its pool uses one dedicated node. All local DP ranks share one HTTP
+With inferred DP, an Ascend DEP role may use `data_parallel_lb: internal` on
+one host. All local DP ranks share one HTTP
 endpoint, so the command omits rank and load-balancing flags. DP sizes and KV
-metadata still describe the full pool. Use `external` for multi-node pools.
+metadata still describe the full pool. With explicit `dp`, a multi-host
+internal-DP role uses one HTTP entry for the instance.
 The mode resolves from point → preset → role config → catalog default
 (`external`). Other routers ignore it.
 
@@ -720,7 +793,8 @@ supported by the model's runtime. External-DP Prefill with PCP > 1 supports
 direct `MooncakeConnectorV2` and `MooncakeHybridConnector`. These are the two
 implementations whose producer/consumer roles and DP/TP/PP metadata the
 renderer validates for PCP.
-Hybrid also requires DCP1 and Prefill TP ≥ Decode TP. Apply this edit to each
+Hybrid requires DCP1 and Prefill TP ≥ Decode TP. When Prefill uses PCP > 1,
+Hybrid requires PP1. Apply this edit to each
 role that needs Hybrid and complete its settings from the model's verified source.
 
 ```yaml
