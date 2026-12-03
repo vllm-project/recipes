@@ -825,11 +825,17 @@ existing defaults.
   disk-initialization switches must be `false`. Unknown settings, duplicate
   entries and disk-backed configurations fail the DRAM check. Both modes
   read the existing files before launching a worker.
-- `pd_launch.stages` orders the launch cards. A `start` list names instances
-  or `proxy`. `wait: http_ready` checks the serving instances in that stage.
+- Optionally set `pd_launch.stages` when a model requires a particular
+  startup order. A `start` list names instances or `proxy`.
+  `wait: http_ready` specifies which serving instances need to be ready.
   Use `wait: {http_ready: [d1, d2]}` for named services or
   `wait: {instance: d1, log_contains: "Started DP Coordinator process"}`
   for a coordinator prerequisite.
+
+The model page uses the existing Prefill, Decode and router tabs. Select the
+host and, when several workers of the same role share a host, the process.
+Copy includes the environment, the read-only configuration check and the
+displayed serve command. Markdown lists each process and the proxy once.
 
 The JSON rendering includes `pd_launch` and per-role
 `node_commands[].instances[]`. Use a node's `command/argv` to start all its

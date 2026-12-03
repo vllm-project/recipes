@@ -8,6 +8,7 @@ import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { renderAscendPoolLaunch, validateAscendPoolLaunch } from "../src/lib/ascend-pool-launch.js";
 import { resolveCommand } from "../src/lib/command-synthesis.js";
+import { poolLaunchGroups } from "../src/lib/pool-stage-view.js";
 import { loadStrategies } from "../src/lib/strategies.js";
 import { loadTaxonomy } from "../src/lib/taxonomy.js";
 import { ascendPdRecipe } from "./fixtures/ascend-pd.mjs";
@@ -92,6 +93,15 @@ test("port and rank collisions report the role and field", () => {
   assert.throws(() => render(preset), /decode.*DP rank/);
 });
 
+test("a prepared pool can render every service without declaring startup stages", () => {
+  const preset = layout();
+  delete preset.pd_launch.stages;
+  const { pdLaunch, prefill, decode, router } = render(preset);
+  const groups = poolLaunchGroups(pdLaunch, prefill, decode, router);
+  assert.deepEqual(groups.map((group) => group.processes.map((p) => p.id)), [["p", "d0", "d1"], ["proxy"]]);
+  assert.ok(groups.every((group) => !group.hint));
+});
+
 const linux = { skip: process.platform !== "linux" && "worker processes run on Linux", timeout: 15_000 };
 const fakeWorker = `#!/usr/bin/env python3
 import json, os, signal, subprocess, sys, time
@@ -139,6 +149,11 @@ test("each Memcache worker checks every colocated config before invoking the mod
   fs.writeFileSync(p, good);
   fs.writeFileSync(d, bad);
   const instance = result.prefill.instances[0];
+  assert.match(instance.preflight_command, /ubsio\.standalone\.force_new_disk/);
+  assert.match(instance.launch_command, /^exec vllm serve /);
+  assert.doesNotMatch(instance.launch_command, /python3|force_new_disk/);
+  assert.equal(instance.command, instance.preflight_command + "\n" + instance.launch_command);
+  assert.deepEqual(instance.argv, ["bash", "-c", instance.command]);
   const run = (argv) => spawnSync(argv[0], argv.slice(1), { env, encoding: "utf8" });
   for (const argv of [instance.argv, result.prefill.argv, result.decode.instances[0].argv, result.decode.argv]) {
     const attempt = run(argv);

@@ -53,7 +53,6 @@ function glmPool() {
   };
   p.pd_launch = {
     hosts: ["p0", "p1", "d0", "d1", "proxy"], proxy: { host: "proxy" }, memcache_storage: "dram",
-    stages: [{ start: [...prefill, ...decode].map((i) => i.id), wait: "http_ready" }, { start: ["proxy"], wait: "http_ready" }],
   };
   return recipe;
 }
@@ -87,11 +86,11 @@ test("GLM 950DT schema, selected rendering, proxy and Markdown agree on the serv
   const page = "https://recipes.vllm.ai/test/Ascend-PD";
   const md = selectionMarkdown(recipe, resolved, { taxonomy, strategies, urls: { page, json: page + ".json" } });
   assert.match(md, /prefill_pp node rank 1 · Headless/);
-  const wait = md.split("\n").find((line) => line.startsWith("Wait for the model API"));
-  assert.ok(wait?.includes("rank15 (d1:8007/v1/models)"));
-  assert.doesNotMatch(wait, /p1:/);
-  assert.ok(md.includes("proxy (proxy:8000/healthcheck)"));
-  assert.ok(md.includes(r.router.command));
+  const serve = md.split("## Serve\n")[1].split("\n## ")[0];
+  const commands = Array.from(serve.matchAll(/^```bash\n([\s\S]+?)\n```$/gm), (match) => match[1]);
+  const workers = [...r.prefill.node_commands, ...r.decode.node_commands].flatMap((node) => node.instances);
+  assert.deepEqual(commands, [...workers.map((instance) => instance.command), r.router.command]);
+  assert.doesNotMatch(serve, /### (?:Preflight|Stage|All \d+ processes)|Wait for /);
 });
 
 test("clients use the proxy's listening interface and keep site-supplied values literal", () => {
