@@ -333,6 +333,7 @@ function presetSection(recipe, rendering, strategies, origin) {
 // resolved: resolveSelection's result; urls: { page, md, json } (absolute).
 export function selectionMarkdown(recipe, resolved, { strategies, taxonomy, urls }) {
   const { rendering, options, selection } = resolved;
+  const poolSetupUrl = rendering?.pd_launch?.setup_url || taxonomy.kv_offload?.[rendering?.kv_offload]?.docs_url;
   const hardwareProfiles = taxonomy.hardware_profiles || {};
   const origin = new URL(urls.page).origin;
   const defaultFeatures = defaultFeaturesFor(recipe, selection.hardware, selection.variant);
@@ -367,7 +368,7 @@ export function selectionMarkdown(recipe, resolved, { strategies, taxonomy, urls
     "## Install",
     "",
     ...(rendering?.pd_launch ? ["Use the existing container with the qualified image `" + rendering.docker_image + "`.",
-      ...(taxonomy.kv_offload?.[rendering.kv_offload]?.docs_url ? ["", "[Backend setup guide](" + taxonomy.kv_offload[rendering.kv_offload].docs_url + ")"] : []), ""] :
+      ...(poolSetupUrl ? ["", "[Pool setup guide](<" + poolSetupUrl + ">)"] : []), ""] :
       installSection(recipe, resolved, taxonomy)),
     "## Serve",
     "",

@@ -22,6 +22,7 @@ presets:
       revision: 8b228fa503bc96f08cad151c90ab0c4b5b2f1dcf
     router_port: 25570
     pd_launch:
+      setup_url: https://docs.vllm.ai/projects/ascend/en/v0.32.0rc/tutorials/models/Qwen3.8-Flash-Next.html#43-docker-for-three-tier-pd-pooling
       hosts: [p, d]
       proxy: {host: p}
       stages:
@@ -146,6 +147,7 @@ presets:
       revision: 8b228fa503bc96f08cad151c90ab0c4b5b2f1dcf
     router_port: 25570
     pd_launch:
+      setup_url: https://docs.vllm.ai/projects/ascend/en/v0.32.0rc/tutorials/models/Qwen3.8-Flash-Next.html#43-docker-for-three-tier-pd-pooling
       hosts: [pd0]
       proxy: {host: pd0}
       stages:
@@ -266,6 +268,7 @@ presets:
       revision: 8b228fa503bc96f08cad151c90ab0c4b5b2f1dcf
     router_port: 8249
     pd_launch:
+      setup_url: https://docs.vllm.ai/projects/ascend/en/v0.32.0rc/tutorials/models/Qwen3.8-Flash-Next.html#43-docker-for-three-tier-pd-pooling
       hosts: [pd0]
       proxy: {host: pd0, args: [--workers, '1']}
       stages:

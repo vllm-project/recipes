@@ -22,6 +22,7 @@ presets:
       revision: 8b228fa503bc96f08cad151c90ab0c4b5b2f1dcf
     router_port: 19080
     pd_launch:
+      setup_url: https://docs.vllm.ai/projects/ascend/en/v0.32.0rc/tutorials/models/MiniMax-M3.1-Flash.html#541-prerequisites
       hosts: [p, d1, d2]
       model_path: /models/MiniMax-M3.1-Flash-W8A8
       proxy: {host: p}
@@ -176,6 +177,7 @@ presets:
       revision: 8b228fa503bc96f08cad151c90ab0c4b5b2f1dcf
     router_port: 19080
     pd_launch:
+      setup_url: https://docs.vllm.ai/projects/ascend/en/v0.32.0rc/tutorials/models/MiniMax-M3.1-Flash.html#541-prerequisites
       hosts: [p, d1, d2]
       model_path: /models/MiniMax-M3.1-Flash-W8A8-MXFP8
       proxy: {host: p, args: [--max-retries, '0', --workers, '4']}
