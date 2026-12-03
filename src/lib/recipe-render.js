@@ -239,14 +239,15 @@ export function renderCommand(recipe, variantKey, strategy, hwId, nodeCount, fea
     dcp: pick("dcp", sel.dcp, opts.dcp) ?? null,
     pdConnector: pick("pd_connector", sel.pd_connector, opts.pdConnector) ?? null,
   };
-  if (recipe.presets?.[presetKey]?.pd_launch) {
+  const poolPreset = recipe.presets?.[presetKey]?.pd_launch && effectivePreset(recipe.presets[presetKey], pointPick);
+  if (poolPreset) {
     applied.pdRouter = sel.pd_router;
     applied.pdConnector = sel.pd_connector;
-    applied.dcp = null;
+    applied.dcp = poolPreset.roles.decode.dcp ?? sel.dcp ?? 1;
   }
   // Preview the usable configuration after applying the preset's defaults.
   // Strict builds still validate exactly what the author declared.
-  if (!strict && strategy === "pd_cluster" && applied.kvOffload) {
+  if (!poolPreset && !strict && strategy === "pd_cluster" && applied.kvOffload) {
     const pdRecipe = withPreset(recipe, presetKey, hwId, strategy, { variantKey, point: pointPick });
     if (pdPcpDeployment(pdRecipe, taxonomy.hardware_profiles?.[hwId], hwId, sel)) {
       applied.unavailableKvOffload = applied.kvOffload;
@@ -817,7 +818,7 @@ export function resolveSelection(recipe, query, strategies, taxonomy, { poolInpu
     sharedNode = eff?.shared_node === true;
     selectedDeviceRoles = ["prefill", "decode"].filter((r) => eff?.roles?.[r]?.devices != null);
     if (sharedNode) nodeCount = 1;
-    pcpDeployment = pdPcpDeployment(pdRecipe, hwProfile, hwId, eff?.select);
+    if (!eff?.pd_launch) pcpDeployment = pdPcpDeployment(pdRecipe, hwProfile, hwId, eff?.select);
     const poolModes = pdPoolModes(recipe);
     const role = (r) => {
       const devices = eff?.roles?.[r]?.devices;
@@ -921,7 +922,7 @@ export function resolveSelection(recipe, query, strategies, taxonomy, { poolInpu
   if (rendering?.pd_launch) {
     note("nodes", get("nodes"), applied.nodeCount, "physical hosts declared by the pool preset");
     note("pd_connector", get("pd_connector"), applied.pdConnector, "fixed by the pool preset");
-    note("dcp", get("dcp"), 1, "fixed by the pool preset");
+    note("dcp", get("dcp"), rendering.decode.dcp ?? 1, "fixed by the pool preset");
   } else if (pcpDeployment) {
     note("pd_connector", get("pd_connector"), applied.pdConnector, "incompatible with the selected PCP deployment");
   } else if (get("pd_connector") === "mooncake_ascend") {

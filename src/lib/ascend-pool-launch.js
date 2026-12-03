@@ -1,5 +1,6 @@
-// Explicit host and rank assignments for Ascend PD presets. These are model
-// processes inside existing containers, not vLLM multi-node TP workers.
+import { layerwisePush, poolConnector, reservePoolConnector } from "./ascend-pool-connectors.js";
+// An instance starts one command in a prepared container. Multiple commands
+// can participate in one model-parallel group or serve separate DP ranks.
 const roles = ["prefill", "decode"];
 const backends = { ascend_store_mooncake: "mooncake", ascend_store_memcache: "memcache" };
 const validName = /^[a-z][a-z0-9_]*$/;
@@ -11,6 +12,41 @@ const fail = (message) => { throw new RangeError(`pd_launch: ${message}`); };
 
 export const poolHostVariable = (host) => "HOST_" + host.toUpperCase();
 export const isAscendPoolOption = (key) => Object.hasOwn(backends, key);
+export const poolHttpPorts = (instance) => instance.headless ? [] : instance.http_ports ?? [instance.http_port];
+
+function groupMembers(instances, instance) {
+  return instance.group == null ? [instance] : instances.filter((other) => other.group === instance.group);
+}
+
+function roleDcp(preset, role) {
+  return preset.roles[role].dcp ?? (role === "decode" ? preset.select.dcp : null) ?? 1;
+}
+
+function validBind(bind, hosts) {
+  if (typeof bind !== "string" || !bind) return false;
+  if (hosts.some((host) => bind === "$" + poolHostVariable(host) || bind === "${" + poolHostVariable(host) + "}")) return true;
+  // URL's hostname parser validates IPv4/IPv6 (including compressed IPv6).
+  if (bind.includes(":")) {
+    if (!/^[a-fA-F0-9:.]+$/.test(bind)) return false;
+    try { return Boolean(new URL("http://[" + bind + "]").hostname); } catch { return false; }
+  }
+  if (/^[.\d]+$/.test(bind)) return bind.split(".").length === 4 && bind.split(".").every((v) => /^(?:0|[1-9]\d{0,2})$/.test(v) && Number(v) <= 255);
+  return bind.length <= 253 && bind.split(".").every((v) => /^[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?$/i.test(v));
+}
+
+// Decode calls the layerwise proxy back on its advertised listening address.
+function checkProxyMode(layout, bind, protocols) {
+  const mode = layout.proxy.mode ?? "standard";
+  if (mode === "standard") return;
+  if (mode !== "layerwise" || !protocols.has(layerwisePush))
+    fail("proxy.mode layerwise requires MooncakeConnectorV2 live layerwise push");
+  if (layout.proxy.args?.includes("--workers")) fail("the layerwise proxy does not accept --workers");
+  if (!validBind(bind, layout.hosts)) fail("the layerwise proxy requires a reachable proxy.bind address");
+  const address = bind.includes(":") ? new URL("http://[" + bind + "]").hostname : bind.toLowerCase();
+  if (address === "0.0.0.0" || address === "[::]" || (layout.hosts.length > 1 &&
+      (address === "localhost" || address === "[::1]" || address.startsWith("127."))))
+    fail("the layerwise proxy requires a proxy.bind address reachable by Decode");
+}
 
 function reserve(used, key, where) {
   if (used.has(key)) fail(`${where} conflicts with ${used.get(key)} (${key})`);
@@ -26,28 +62,102 @@ function rpcPort(args) {
   return port;
 }
 
-function reserveRpcPort(ports, role, instances, args) {
-  const value = rpcPort(args);
-  if (value == null) return;
-  if (!tcpPort(value)) fail(role + ".--data-parallel-rpc-port is invalid");
-  // Every rank connects to the one listener on the DP coordinator.
-  const head = instances.find((inst) => inst.dp_start === 0);
-  reserve(ports, head.host + ":" + Number(value), role + ".--data-parallel-rpc-port");
+function cliValue(args, flag, alias) {
+  let value;
+  for (const [i, token] of args.entries()) {
+    const [name] = token.split("=", 1);
+    if (name.replaceAll("_", "-") === flag || name === alias)
+      value = token.length > name.length ? token.slice(name.length + 1) : args[i + 1];
+  }
+  return value;
 }
 
-export function validateAscendPoolLaunch(preset, hardware) {
+function normalizeHostRefs(value, host, preset) {
+  return String(value).replace(/\$\{(PREFILL|DECODE)_NODE_(\d+)\}|\$(PREFILL|DECODE)_NODE_(\d+)\b/g,
+    (full, bracedRole, bracedRank, role, rank) => {
+      const lane = preset.roles[(bracedRole || role).toLowerCase()];
+      const target = unique(lane.instances.map((i) => i.host))[Number(bracedRank || rank) - 1];
+      if (!target) fail("unknown role host variable " + full);
+      return "$" + poolHostVariable(target);
+    }).replace(/\$\{HOST_IP\}|\$HOST_IP\b/g, "$" + poolHostVariable(host));
+}
+
+// Compare both the authored role/instance values and the fully merged commands.
+// Each independent MP replica owns its own master. DP peers rendezvous on the
+// coordinator shared by that role, including when the frontend is headless.
+function checkRendezvous(preset, role, instances, argvFor, bind) {
+  const expected = new Map();
+  const dpHead = instances.find((inst) => inst.dp_start === 0 && (!inst.group || inst.node_rank === 0));
+  function check(inst, slot, address, port) {
+    const host = normalizeHostRefs(address, inst.host, preset);
+    const resolved = bind ? bind(host, inst.host) : host;
+    const canonical = resolved.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (_, name) => "$" + name);
+    const key = canonical + ":" + Number(port);
+    // When editing the site inputs, peers may still contain placeholders.
+    // Compare like values until the remaining shared address has been filled.
+    const phase = bind && canonical.includes("$") ? "template " + slot : slot;
+    if (expected.has(phase) && expected.get(phase) !== key)
+      fail(role + "." + inst.id + ": " + slot + " rendezvous address/port conflicts with its peers");
+    expected.set(phase, key);
+  }
+  for (const inst of instances) {
+    const argv = argvFor(inst);
+    if (inst.group) {
+      const leader = instances.find((peer) => peer.group === inst.group && peer.node_rank === 0);
+      check(inst, "MP group " + inst.group, cliValue(argv, "--master-addr") ?? "$" + poolHostVariable(leader.host),
+        cliValue(argv, "--master-port") ?? 29501);
+    } else if (instances.length > 1) {
+      check(inst, "DP", cliValue(argv, "--data-parallel-address", "-dpa") ?? "$" + poolHostVariable(dpHead.host), rpcPort(argv) ?? 29550);
+    }
+  }
+}
+
+function reserveControlPorts(ports, role, inst, meta, args) {
+  function listener(port, label) {
+    if (!tcpPort(port)) fail(label + ": invalid port");
+    reserve(ports, inst.host + ":" + Number(port), label);
+  }
+  const rpc = rpcPort(args);
+  if (rpc != null && !tcpPort(rpc)) fail(role + ".--data-parallel-rpc-port is invalid");
+  if (inst.http_ports) listener(cliValue(args, "--data-parallel-supervisor-port") ?? 9256, inst.id + " DP supervisor");
+  if (inst.group && inst.node_rank === 0)
+    listener(cliValue(args, "--master-port") ?? 29501, inst.id + " MP master");
+  // A multi-port supervisor starts one engine per child process. A single
+  // frontend that owns the entire DP world instead uses a local IPC handshake.
+  const localEngines = inst.http_ports ? 1 : inst.local_dp;
+  if (inst.dp_start === 0 && (!inst.group || inst.node_rank === 0) && localEngines < meta.dpSize)
+    listener(rpc ?? 29550, role + ".--data-parallel-rpc-port");
+}
+
+function checkListeners(ports, ipc, config, inst, meta, env) {
+  reservePoolConnector(config, inst, meta, env,
+    (port, label) => reserve(ports, inst.host + ":" + port, label),
+    (parts, label) => reserve(ipc, JSON.stringify([inst.host, ...parts]), label));
+}
+
+function topologyOf(preset, architecture) {
+  return Object.fromEntries(roles.map((role) => [role, { ...poolRoleMeta(preset, role), architecture }]));
+}
+
+export function validateAscendPoolLaunch(preset, hardware, architecture) {
   const layout = preset.pd_launch;
   if (!layout) return;
   const selection = preset.select || {};
   if (!isAscendPoolOption(selection.kv_offload) || selection.pd_router !== "ascend"
       || selection.pd_connector !== "mooncake_ascend" || preset.strategy !== "pd_cluster"
       || hardware?.brand !== "Huawei") fail("requires an Ascend Store backend and Ascend PD router/connector on Huawei hardware");
-  if ((selection.frontend && selection.frontend !== "python") || (selection.dcp ?? 1) !== 1)
-    fail("requires the Python frontend and DCP1");
+  if (selection.frontend && selection.frontend !== "python") fail("requires the Python frontend");
+  if (selection.dcp != null && preset.roles?.decode?.dcp != null && selection.dcp !== preset.roles.decode.dcp)
+    fail("select.dcp conflicts with roles.decode.dcp");
+  if (Object.hasOwn(layout, "memcache_storage") &&
+      (selection.kv_offload !== "ascend_store_memcache" || !["dram", "ssd"].includes(layout.memcache_storage))) {
+    fail("memcache_storage must be dram or ssd on a Memcache preset");
+  }
   const { hosts, proxy, stages } = layout;
   if (!Array.isArray(hosts) || !hosts.length || hosts.some((h) => typeof h !== "string" || !validName.test(h)) || unique(hosts).length !== hosts.length)
     fail("hosts must be unique physical host IDs");
   if (!hosts.includes(proxy?.host) || !tcpPort(preset.router_port)) fail("proxy host or router_port is invalid");
+  if (proxy.bind != null && !validBind(proxy.bind, hosts)) fail("proxy.bind requires a valid IP, hostname, or declared host reference");
   if (layout.model_path != null && (typeof layout.model_path !== "string"
       || !/^(?:\/|\${[A-Za-z_][A-Za-z0-9_]*}(?:\/|$))/.test(layout.model_path)))
     fail("model_path must be absolute or start with a container variable");
@@ -57,7 +167,7 @@ export function validateAscendPoolLaunch(preset, hardware) {
   const essential = new Set(["PYTHONHASHSEED", "ASCEND_RT_VISIBLE_DEVICES", "HCCL_IF_IP", "VLLM_HOST_IP",
     selection.kv_offload === "ascend_store_mooncake" ? "MOONCAKE_CONFIG_PATH" : "MMC_LOCAL_CONFIG_PATH",
     ...hosts.map(poolHostVariable)]);
-  const layers = [preset, ...roles.map((role) => preset.roles?.[role])];
+  const layers = [preset, ...roles.flatMap((role) => [preset.roles?.[role], ...(preset.roles?.[role]?.instances || [])])];
   for (const value of [layout.model_path, ...layers.flatMap((layer) => [...(layer?.args || []), ...Object.values(layer?.env || {})])]) {
     for (const match of String(value).matchAll(reference)) essential.add(match[1] || match[2]);
   }
@@ -72,16 +182,28 @@ export function validateAscendPoolLaunch(preset, hardware) {
     proxyFlags.add(flag);
   }
   const ids = new Set(["proxy"]);
+  const serving = new Set(["proxy"]);
+  const groupsByInstance = new Map();
   const usedHosts = new Set([proxy.host]);
   const devices = new Map(), ports = new Map(), ipc = new Map();
   reserve(ports, proxy.host + ":" + preset.router_port, "proxy");
   for (const role of roles) {
     const cfg = preset.roles?.[role];
-    if (!cfg || !positive(cfg.tp) || !positive(cfg.pp ?? 1) || (cfg.pcp ?? 1) !== 1 || !cfg.instances?.length)
-      fail(role + " requires tp, PCP1, and at least one instance");
+    if (!cfg || !positive(cfg.tp) || !positive(cfg.pp ?? 1) || !positive(cfg.pcp ?? 1) || !cfg.instances?.length)
+      fail(role + " requires positive TP, PP, PCP and at least one instance");
+    const dcp = roleDcp(preset, role);
+    if (!positive(dcp) || cfg.tp % dcp !== 0) fail(role + ": DCP must divide TP");
+    if (role === "decode" && (cfg.pcp ?? 1) > 1) fail("decode cannot set PCP");
     if (!["tp", "tep", "dep"].includes(cfg.parallelism)) fail(role + " requires an explicit parallelism");
     if (cfg.rank_arg && !["rank", "start_rank"].includes(cfg.rank_arg)) fail(role + ".rank_arg is invalid");
-    if (!cfg.rank_arg && cfg.instances.length > 1) fail(role + " needs rank_arg for multiple instances");
+    if (cfg.data_parallel_lb === "internal" && cfg.rank_arg === "rank") fail(role + ": internal DP peers use start_rank");
+    const leaders = cfg.instances.filter((inst) => !inst.group || inst.node_rank === 0);
+    // DeepSeek-V4-Pro has two independent DP1 prefill replicas, each a
+    // multi-node PP group. Each replica advertises DP1 to the same decode pool.
+    const replicas = !cfg.rank_arg && leaders.length > 1
+      && cfg.instances.every((inst) => inst.group && inst.dp_start === 0 && inst.local_dp === 1);
+    if (!cfg.rank_arg && leaders.length > 1 && !replicas)
+      fail(role + " needs rank_arg for multiple DP instances");
     const ranks = new Map();
     for (const inst of cfg.instances) {
       const where = role + "." + inst.id;
@@ -89,29 +211,77 @@ export function validateAscendPoolLaunch(preset, hardware) {
       ids.add(inst.id);
       if (!hosts.includes(inst.host)) fail(where + ": unknown host");
       usedHosts.add(inst.host);
+      const group = groupMembers(cfg.instances, inst);
+      if (inst.group != null) {
+        if (typeof inst.group !== "string" || !validName.test(inst.group) || group.length < 2
+            || !Number.isSafeInteger(inst.node_rank) || inst.node_rank < 0 || inst.node_rank >= group.length
+            || unique(group.map((i) => i.node_rank)).length !== group.length
+            || unique(group.map((i) => i.host)).length !== group.length
+            || group.some((i) => i.dp_start !== inst.dp_start || i.local_dp !== inst.local_dp))
+          fail(where + ": group members need unique hosts, node ranks 0..nnodes-1, and the same DP range");
+        if (inst.node_rank > 0 && !inst.headless) fail(where + ": a model-parallel follower must be headless");
+        groupsByInstance.set(inst.id, group);
+      } else if (inst.node_rank != null) fail(where + ": node_rank requires a group");
+      if (inst.headless && !inst.group && (cfg.data_parallel_lb !== "internal" || cfg.rank_arg !== "start_rank" || inst.dp_start === 0))
+        fail(where + ": a headless DP peer needs internal load balancing and a nonzero start rank");
+      if (cfg.data_parallel_lb === "internal" && inst.dp_start > 0 && !inst.headless)
+        fail(where + ": nonzero internal DP peers must be headless");
       if (!Number.isSafeInteger(inst.dp_start) || inst.dp_start < 0 || !positive(inst.local_dp)
           || (cfg.rank_arg === "rank" && inst.local_dp !== 1)) fail(where + ": invalid DP range");
-      if (!Array.isArray(inst.devices) || inst.devices.length !== cfg.tp * (cfg.pp ?? 1) * inst.local_dp)
-        fail(where + ": devices must match TP × PP × local_dp");
+      if (!Array.isArray(inst.devices) || inst.devices.length * group.length !== cfg.tp * (cfg.pp ?? 1) * (cfg.pcp ?? 1) * inst.local_dp)
+        fail(where + ": devices across the group must match TP × PP × PCP × local_dp");
       for (const device of inst.devices) {
         if (!Number.isInteger(device) || device < 0 || device >= hardware.gpu_count) fail(where + ": device out of range");
         reserve(devices, inst.host + ":" + device, where);
       }
-      if (!positive(inst.http_port) || !tcpPort(inst.http_port) || !tcpPort(inst.kv_port)) fail(where + ": invalid HTTP or KV port");
-      reserve(ports, inst.host + ":" + inst.http_port, where + ".http_port");
-      reserve(ports, inst.host + ":" + Number(inst.kv_port), where + ".kv_port");
-      if (!((Number.isSafeInteger(inst.lookup_id) && inst.lookup_id >= 0)
-            || (typeof inst.lookup_id === "string" && /^[A-Za-z0-9_.-]+$/.test(inst.lookup_id)))) fail(where + ": invalid lookup_id");
-      const rpcDir = cfg.env?.VLLM_RPC_BASE_PATH ?? preset.env?.VLLM_RPC_BASE_PATH ?? "";
+      if ((!inst.headless || inst.http_port != null) && (!positive(inst.http_port) || !tcpPort(inst.http_port)))
+        fail(where + ": invalid HTTP port");
+      // vLLM's native supervisor partitions devices by TP × PP per
+      // child. PCP launchers must declare their worker processes individually.
+      if (inst.http_ports != null && (inst.headless || inst.group || (cfg.pcp ?? 1) !== 1 || cfg.rank_arg === "rank" || cfg.data_parallel_lb === "internal"
+          || inst.local_dp < 2 || !Array.isArray(inst.http_ports) || inst.http_ports.length !== inst.local_dp
+          || inst.http_ports.some((p, index) => p !== inst.http_port + index || !tcpPort(p))))
+        fail(where + ": multi-port external DP needs one consecutive HTTP port per local rank starting at http_port");
+      if (inst.kv_port != null && !tcpPort(inst.kv_port)) fail(where + ": invalid KV port");
+      for (const port of poolHttpPorts(inst)) reserve(ports, inst.host + ":" + port, where + ".http_port");
+      if (!inst.headless) serving.add(inst.id);
       for (let rank = inst.dp_start; rank < inst.dp_start + inst.local_dp; rank++) {
-        reserve(ranks, rank, where);
-        reserve(ipc, [inst.host, rpcDir, String(inst.lookup_id), rank].join(":"), where + ".lookup_id");
+        if (replicas) ranks.set(rank, where);
+        else if (!inst.group || inst.node_rank === 0) reserve(ranks, rank, where);
       }
     }
     if (Math.max(...ranks.keys()) !== ranks.size - 1) fail(role + ": DP rank ranges must cover 0..DP-1");
+    if (ranks.size > 1 && cfg.instances.some((inst) => inst.group)) {
+      // The documented --nnodes world is a single DP1 replica. A distributed
+      // DP rank changes nnodes_within_dp and needs a different node mapping.
+      fail(role + ": model-parallel groups spanning hosts require independent DP1 replicas");
+    }
+    if (!cfg.instances.some((inst) => !inst.headless)) fail(role + " requires a serving endpoint");
+    if (cfg.instances.some((inst) => inst.http_ports && ranks.size % inst.local_dp)) fail(role + ": external multi-port local_dp must divide global DP");
     if (cfg.nodes != null && cfg.nodes !== unique(cfg.instances.map((i) => i.host)).length) fail(role + ".nodes conflicts with the physical layout");
-    reserveRpcPort(ports, role, cfg.instances, [...(preset.args || []), ...(cfg.args || [])]);
+    checkRendezvous(preset, role, cfg.instances, (inst) => [...(preset.args || []), ...(cfg.args || []), ...(inst.args || [])]);
   }
+  const topology = topologyOf(preset, architecture), protocols = new Set();
+  for (const role of roles) {
+    const cfg = preset.roles[role];
+    for (const inst of cfg.instances) {
+      const layers = [preset, cfg, inst];
+      const args = layers.flatMap((entry) => entry.args || []);
+      reserveControlPorts(ports, role, inst, topology[role], args);
+      const value = cliValue(args, "--kv-transfer-config");
+      // Defaults and JSON patch operations depend on the assembled catalog.
+      // The final argv check in renderAscendPoolLaunch covers those cases.
+      if (value == null || layers.some((entry) => Object.keys(entry.json_args || {})
+          .some((key) => key.replaceAll("_", "-") === "--kv-transfer-config"))) continue;
+      let input;
+      try { input = JSON.parse(value); }
+      catch { fail(inst.id + ": invalid --kv-transfer-config JSON"); }
+      const env = Object.assign({}, ...layers.map((entry) => entry.env));
+      const config = poolConnector(backends[selection.kv_offload], role, inst, input, topology, protocols);
+      checkListeners(ports, ipc, config, inst, topology[role], env);
+    }
+  }
+  checkProxyMode(layout, proxy.bind, protocols);
   if (usedHosts.size !== hosts.length) fail("every declared host must be used");
   const started = new Set();
   if (!Array.isArray(stages) || !stages.length) fail("stages are required");
@@ -123,8 +293,10 @@ export function validateAscendPoolLaunch(preset, hardware) {
       started.add(id);
     }
     const wait = stage.wait;
-    if (wait == null || (wait === "http_ready" && stage.start?.length)) continue;
-    if (Array.isArray(wait.http_ready) && wait.http_ready.length && wait.http_ready.every((id) => started.has(id) && id !== "proxy")) continue;
+    if (wait == null) continue;
+    const ready = wait === "http_ready" ? stage.start?.filter((id) => serving.has(id)) : wait.http_ready;
+    if (Array.isArray(ready) && ready.length && ready.every((id) => started.has(id) && serving.has(id)
+        && (groupsByInstance.get(id) || []).every((peer) => started.has(peer.id)))) continue;
     if (started.has(wait.instance) && typeof wait.log_contains === "string" && wait.log_contains.trim()) continue;
     fail("invalid readiness condition or reference to a process that has not started");
   }
@@ -138,19 +310,36 @@ export function poolRoleMeta(preset, role, rank = 0) {
   const hosts = unique(cfg.instances.map((i) => i.host));
   const currentNode = Math.max(0, Math.min(hosts.length - 1, Number.isInteger(rank) ? rank : 0));
   const local = cfg.instances.filter((i) => i.host === hosts[currentNode]);
-  return { nodes: hosts.length, parallelism: cfg.parallelism, tp: cfg.tp, pp: cfg.pp ?? 1, pcp: 1,
-    dpSize: cfg.instances.reduce((n, i) => n + i.local_dp, 0), dpLocal: local.reduce((n, i) => n + i.local_dp, 0),
+  return { nodes: hosts.length, parallelism: cfg.parallelism, tp: cfg.tp, pp: cfg.pp ?? 1, pcp: cfg.pcp ?? 1, dcp: roleDcp(preset, role),
+    dpSize: Math.max(...cfg.instances.map((i) => i.dp_start + i.local_dp)), dpLocal: local.reduce((n, i) => n + i.local_dp, 0),
     poolGpus: cfg.instances.reduce((n, i) => n + i.devices.length, 0), currentNode,
-    startRank: Math.min(...local.map((i) => i.dp_start)), internalDp: !cfg.rank_arg };
+    startRank: Math.min(...local.map((i) => i.dp_start)), internalDp: cfg.data_parallel_lb === "internal" || (!cfg.rank_arg && !cfg.instances.some((i) => i.http_ports)) };
 }
 
 export function poolInstanceFlags(preset, role, instance) {
   const cfg = preset.roles[role], meta = poolRoleMeta(preset, role);
-  const flags = ["--port", String(instance.http_port), "--tensor-parallel-size", String(meta.tp),
+  const flags = ["--tensor-parallel-size", String(meta.tp),
     "--pipeline-parallel-size", String(meta.pp)];
+  if (instance.http_port != null) flags.unshift("--port", String(instance.http_port));
+  if (meta.pcp > 1) flags.push("--prefill-context-parallel-size", String(meta.pcp));
+  if (meta.dcp > 1) flags.push("--decode-context-parallel-size", String(meta.dcp));
+  if (instance.group) {
+    const members = groupMembers(cfg.instances, instance);
+    const head = members.find((peer) => peer.node_rank === 0);
+    flags.push("--nnodes", String(members.length), "--node-rank", String(instance.node_rank), "--master-addr", "$" + poolHostVariable(head.host));
+  }
   if (meta.dpSize > 1) flags.push("--data-parallel-size", String(meta.dpSize));
-  if (cfg.rank_arg) flags.push("--data-parallel-size-local", String(instance.local_dp));
-  if (cfg.rank_arg) flags.push(cfg.rank_arg === "rank" ? "--data-parallel-rank" : "--data-parallel-start-rank", String(instance.dp_start));
+  if (meta.dpSize > 1 && meta.nodes > 1) {
+    const head = cfg.instances.find((inst) => inst.dp_start === 0);
+    flags.push("--data-parallel-address", "$" + poolHostVariable(head.host));
+  }
+  if (cfg.rank_arg || instance.http_ports) flags.push("--data-parallel-size-local", String(instance.local_dp));
+  if (instance.http_ports) {
+    flags.push("--data-parallel-start-rank", String(instance.dp_start), "--data-parallel-multi-port-external-lb");
+  } else if (cfg.rank_arg && !(cfg.data_parallel_lb === "internal" && instance.dp_start === 0)) {
+    flags.push(cfg.rank_arg === "rank" ? "--data-parallel-rank" : "--data-parallel-start-rank", String(instance.dp_start));
+  }
+  if (instance.headless) flags.push("--headless");
   if (cfg.parallelism !== "tp") flags.push("--enable-expert-parallel");
   return flags;
 }
@@ -177,7 +366,7 @@ function template(value, bindings, shell = false) {
 }
 function shellCommand(argv) { return argv.map(quote).join(" "); }
 
-const guard = `import re, sys
+const ssdGuard = `import re, sys
 from pathlib import Path
 key = "ubsio.standalone.force_new_disk"
 setting = re.compile(r"\\s*" + re.escape(key) + r"(?=[\\s:=]|$)", re.IGNORECASE)
@@ -188,6 +377,45 @@ for filename in dict.fromkeys(sys.argv[1:]):
         entries = [line for line in config if setting.match(line)]
     if len(entries) != 1 or not safe.fullmatch(entries[0]):
         sys.exit(f"{path}: existing pool requires exactly one explicit '{key} = false'")
+`;
+// The SDK defaults storage.enabled to false. Only infer that default from an
+// identifiable LocalService file containing documented memory-only settings.
+const dramGuard = String.raw`import re, sys
+from pathlib import Path
+
+local = "ock.mmc.local_service."
+storage = local + "storage.enabled"
+force = "ubsio.standalone.force_new_disk"
+settings = {
+    "ock.mmc.meta_service_url", "ock.mmc.log_level", "ock.mmc.log_output_target",
+    local + "config_store_url", local + "world_size", local + "hcom_url", local + "protocol",
+    local + "dram.size", local + "max.dram.size", local + "hbm.size", local + "max.hbm.size",
+    storage, force,
+}
+protocols = {"host_rdma", "host_urma", "host_tcp", "host_shm",
+             "device_sdma", "device_rdma", "device_urma", "device_uboe"}
+
+for filename in dict.fromkeys(sys.argv[1:]):
+    path = Path(filename)
+    values = {}
+    with path.open() as config:
+        for number, line in enumerate(config, 1):
+            line = line.strip()
+            if not line or line.startswith(("#", ";")):
+                continue
+            key, equals, value = (part.strip() for part in line.partition("="))
+            if key not in settings or not equals:
+                sys.exit(f"{path}:{number}: unsupported DRAM-only LocalService setting: {key}")
+            if key in values or not re.fullmatch(r"[\w.:/%+@,<>\[\]-]+", value):
+                sys.exit(f"{path}:{number}: duplicate or ambiguous setting: {key}")
+            values[key] = value
+    for key in (storage, force):
+        if key in values and values[key] != "false":
+            sys.exit(f"{path}: DRAM-only mode requires {key} = false when present")
+    if values.get(local + "protocol") not in protocols or not re.fullmatch(
+        r"[0-9]+(?:B|KB|MB|GB|TB)", values.get(local + "dram.size", "")
+    ):
+        sys.exit(f"{path}: DRAM-only LocalService requires a known protocol and an explicit DRAM size")
 `;
 const supervisor = `import os, signal, subprocess, sys, time
 workers = []
@@ -232,7 +460,8 @@ finally:
     for worker in workers:
         worker.wait()`;
 
-function makeCheck(paths, bindings) {
+function makeCheck(paths, bindings, storage) {
+  const guard = storage === "dram" ? dramGuard : ssdGuard;
   return "python3 - " + unique(paths).map((p) => template(p, bindings, true)).join(" ") + " <<'PY'\n" + guard + "PY";
 }
 
@@ -242,7 +471,7 @@ function instanceEnv(preset, role, inst, env, unset) {
   const values = { ...env };
   for (const key of unset) {
     // A role may set a clean hardware-specific value after the shared unset.
-    const explicit = preset.roles[role].env?.[key] ?? preset.env?.[key];
+    const explicit = inst.env?.[key] ?? preset.roles[role].env?.[key] ?? preset.env?.[key];
     if (explicit == null) delete values[key];
     else values[key] = explicit;
   }
@@ -262,32 +491,6 @@ function instanceEnv(preset, role, inst, env, unset) {
   return values;
 }
 
-function poolConnector(preset, role, inst, transfer) {
-  const backend = backends[preset.select.kv_offload], kvRole = role === "prefill" ? "kv_producer" : "kv_consumer";
-  if (!["MooncakeConnectorV1", "MooncakeConnectorV2"].includes(transfer?.kv_connector))
-    fail(role + "." + inst.id + ": --kv-transfer-config must name the live Mooncake transfer connector");
-  if (transfer.kv_role !== kvRole) fail(role + "." + inst.id + ": conflicting transfer kv_role");
-  const extra = { ...transfer.kv_connector_extra_config };
-  if (transfer.kv_port != null && transfer.kv_port !== inst.kv_port)
-    fail(role + "." + inst.id + ": transfer kv_port conflicts with its instance layout");
-  for (const lane of roles) {
-    const meta = poolRoleMeta(preset, lane);
-    const topology = { dp_size: meta.dpSize, tp_size: meta.tp };
-    if (meta.pp !== 1 || extra[lane]?.pp_size != null) topology.pp_size = meta.pp;
-    for (const [key, expected] of Object.entries(topology)) {
-      const value = extra[lane]?.[key];
-      if (value != null && value !== expected) fail(role + "." + inst.id + ": conflicting transfer " + lane + "." + key);
-    }
-    extra[lane] = { ...extra[lane], ...topology };
-  }
-  return { kv_connector: "MultiConnector", kv_role: kvRole, kv_connector_extra_config: { connectors: [
-    { ...transfer, kv_role: kvRole, kv_port: inst.kv_port, kv_connector_extra_config: extra },
-    { kv_connector: "AscendStoreConnector", kv_role: kvRole, kv_connector_extra_config: {
-      backend, lookup_rpc_port: inst.lookup_id, ...(backend === "memcache" && { use_layerwise: false }),
-    } },
-  ] } };
-}
-
 const ownedArgs = new Set(["--port", "--tensor-parallel-size", "--pipeline-parallel-size", "--prefill-context-parallel-size",
   "--decode-context-parallel-size", "--dcp-comm-backend",
   "--data-parallel-size", "--data-parallel-size-local", "--data-parallel-rank", "--data-parallel-start-rank",
@@ -297,17 +500,20 @@ export function verifyPoolInstanceFlags(preset, role, inst, flags) {
   const required = poolInstanceFlags(preset, role, inst);
   const expected = new Map([["--prefill-context-parallel-size", "1"], ["--decode-context-parallel-size", "1"],
     ["--data-parallel-size", "1"], ["--data-parallel-size-local", String(inst.local_dp)]]);
-  for (let i = 0; i < required.length; i += 2) {
-    if (ownedArgs.has(required[i])) expected.set(required[i], required[i+1]);
+  if (roleDcp(preset, role) > 1 && ["ag_rs", "a2a"].includes(flags.get("--dcp-comm-backend")))
+    expected.set("--dcp-comm-backend", flags.get("--dcp-comm-backend"));
+  const switches = new Set(["--headless", "--data-parallel-multi-port-external-lb"]);
+  for (const [i, flag] of required.entries()) {
+    if (ownedArgs.has(flag)) expected.set(flag, switches.has(flag) ? true : required[i + 1]);
   }
   for (const key of ownedArgs) {
-    if (flags.has(key) && (!expected.has(key) || String(flags.get(key)) !== expected.get(key)))
+    if (flags.has(key) && (!expected.has(key) || (!switches.has(key) && String(flags.get(key)) !== expected.get(key))))
       fail(role + "." + inst.id + ": " + key + " conflicts with its instance layout");
   }
   for (const key of required.filter((flag) => ownedArgs.has(flag))) if (!flags.has(key)) fail(role + "." + inst.id + ": missing " + key);
 }
 
-export function renderAscendPoolLaunch({ preset, pdNodes, poolInputs = {}, build, proxy, selectedConnector }) {
+export function renderAscendPoolLaunch({ preset, pdNodes, poolInputs = {}, build, proxy, selectedConnector, architecture }) {
   const layout = preset.pd_launch, backend = backends[preset.select.kv_offload];
   const unset = unique([...(backend === "mooncake" ? ["MOONCAKE_MASTER", "MOONCAKE_GLOBAL_SEGMENT_SIZE"] : []), ...(layout.unset_env || [])]);
   const bindings = {}, addresses = {}, inputs = [];
@@ -319,12 +525,7 @@ export function renderAscendPoolLaunch({ preset, pdNodes, poolInputs = {}, build
     addresses[host] = "$" + variable;
     inputs.push({ key, host, variable, label: host + " address" });
   }
-  const normalize = (text, host) => String(text)
-    .replace(/\$\{?(PREFILL|DECODE)_NODE_(\d+)\}?/g, (full, role, n) => {
-      const target = unique(preset.roles[role.toLowerCase()].instances.map((i) => i.host))[Number(n) - 1];
-      if (!target) fail("unknown role host variable " + full);
-      return addresses[target];
-    }).replace(/\$\{HOST_IP\}|\$HOST_IP\b/g, addresses[host]);
+  const normalize = (value, host) => normalizeHostRefs(value, host, preset);
   for (const [key, value] of Object.entries(poolInputs)) {
     if (/^[A-Z_][A-Z0-9_]*$/.test(key) && value !== "" && value != null) bindings[key] = String(value);
   }
@@ -343,33 +544,37 @@ export function renderAscendPoolLaunch({ preset, pdNodes, poolInputs = {}, build
   }
   const workers = [], paths = new Map(layout.hosts.map((h) => [h, []]));
   const ports = new Map([[layout.proxy.host + ":" + preset.router_port, "proxy"]]);
+  const ipc = new Map(), topology = topologyOf(preset, architecture), protocols = new Set();
   for (const role of roles) for (const inst of preset.roles[role].instances) {
     const base = build(role, inst);
     const serve = [...base.argv];
     if (layout.model_path != null) serve[2] = layout.model_path;
     const at = serve.lastIndexOf("--kv-transfer-config");
     if (at < 0) fail(role + "." + inst.id + ": missing transfer connector");
-    serve[at + 1] = JSON.stringify(poolConnector(preset, role, inst, JSON.parse(serve[at + 1])));
+    const connector = poolConnector(backend, role, inst, JSON.parse(serve[at + 1]), topology, protocols);
+    serve[at + 1] = JSON.stringify(connector);
     const argv = serve.map((token) => normalize(token, inst.host));
     const env = Object.fromEntries(Object.entries(instanceEnv(preset, role, inst, base.env, unset)).map(([k, v]) => [k, normalize(v, inst.host)]));
     collectSiteFields(inst.host, [...Object.values(env), ...argv]);
     const key = backend === "memcache" ? "MMC_LOCAL_CONFIG_PATH" : "MOONCAKE_CONFIG_PATH";
     if (!env[key]) fail(role + "." + inst.id + ": missing " + key);
     paths.get(inst.host).push(env[key]);
-    reserve(ports, inst.host + ":" + Number(inst.http_port), inst.id + ".http_port");
-    reserve(ports, inst.host + ":" + Number(inst.kv_port), inst.id + ".kv_port");
+    for (const port of poolHttpPorts(inst)) reserve(ports, inst.host + ":" + port, inst.id + ".http_port");
+    const resolvedEnv = Object.fromEntries(Object.entries(env).map(([k, v]) => [k, template(v, hostBindings.get(inst.host))]));
+    reserveControlPorts(ports, role, inst, topology[role], argv);
+    checkListeners(ports, ipc, connector, inst, topology[role], resolvedEnv);
     workers.push({ ...inst, role, argv, env });
   }
   for (const role of roles) {
-    const lane = workers.filter((worker) => worker.role === role);
-    reserveRpcPort(ports, role, lane, lane[0].argv);
+    checkRendezvous(preset, role, workers.filter((worker) => worker.role === role), (worker) => worker.argv,
+      (value, host) => template(value, hostBindings.get(host)));
   }
   const preflight = [];
   if (backend === "memcache") for (const [host, entries] of paths) {
     if (!entries.length) continue;
     const files = unique(entries);
     const vars = hostBindings.get(host);
-    const script = "set -eu\n" + makeCheck(files, vars);
+    const script = "set -eu\n" + makeCheck(files, vars, layout.memcache_storage);
     preflight.push({ host, paths: files.map((p) => template(p, vars)), command: script, argv: ["bash","-c",script] });
   }
   const result = {};
@@ -385,7 +590,7 @@ export function renderAscendPoolLaunch({ preset, pdNodes, poolInputs = {}, build
           env[key] = template(value, vars);
           lines.push("export " + key + "=" + template(value, vars, true));
         }
-        if (backend === "memcache") lines.push(makeCheck(paths.get(host), vars));
+        if (backend === "memcache") lines.push(makeCheck(paths.get(host), vars, layout.memcache_storage));
         else lines.push('test -r "$MOONCAKE_CONFIG_PATH" || { echo "Cannot read $MOONCAKE_CONFIG_PATH" >&2; exit 1; }');
         lines.push("exec " + worker.argv.map((x) => template(x, vars, true)).join(" "));
         const command = lines.join("\n");
@@ -403,14 +608,18 @@ export function renderAscendPoolLaunch({ preset, pdNodes, poolInputs = {}, build
   }
   const endpointArgs = roles.flatMap((role) => {
     const label = role === "prefill" ? "prefiller" : "decoder";
-    const instances = preset.roles[role].instances;
-    return ["--" + label + "-hosts", ...instances.map((i) => addresses[i.host]),
-      "--" + label + "-ports", ...instances.map((i) => String(i.http_port))];
+    const endpoints = preset.roles[role].instances.flatMap((i) => poolHttpPorts(i).map((port) => ({ host: i.host, port })));
+    return ["--" + label + "-hosts", ...endpoints.map((e) => addresses[e.host]),
+      "--" + label + "-ports", ...endpoints.map((e) => String(e.port))];
   });
-  const proxyArgv = ["python", proxy.script, "--host", "0.0.0.0", "--port", String(preset.router_port), ...endpointArgs, ...(layout.proxy.args || [])];
+  const bind = layout.proxy.bind ?? "0.0.0.0";
+  checkProxyMode(layout, template(bind, bindings), protocols);
+  const script = layout.proxy.mode === "layerwise" ? proxy.layerwise_script : proxy.script;
+  if (!script) fail("missing proxy script for the selected mode");
+  const proxyArgv = ["python", script, "--host", bind, "--port", String(preset.router_port), ...endpointArgs, ...(layout.proxy.args || [])];
   return { deployType: "pd_cluster", nodeCount: layout.hosts.length, pdRouter: "ascend", orchestrator: "ascend-proxy",
     frontendRequired: "python", kvConnector: { selected: selectedConnector, install: [], unavailableReason: null },
     pdLaunch: { ...layout, backend: preset.select.kv_offload, preflight, inputs },
-    router: { host: layout.proxy.host, label: proxy.display_name, port: preset.router_port,
+    router: { host: layout.proxy.host, bind: template(bind, bindings), label: proxy.display_name, port: preset.router_port,
       argv: proxyArgv.map((x) => template(x, bindings)), command: proxyArgv.map((x) => template(x, bindings, true)).join(" ") }, ...result };
 }

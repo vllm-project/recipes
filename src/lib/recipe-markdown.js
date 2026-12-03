@@ -7,7 +7,7 @@ import { maxVersion, hardwareInstall, hwPipOverride, isFeatureSupportedOnHardwar
 import { whenMatches } from "./recipe-context.js";
 import { SELECTION_PARAMS, defaultFeaturesFor, synthesizeInstall } from "./recipe-render.js";
 import { envToExports } from "./env-format.js";
-import { poolStages } from "./pool-stage-view.js";
+import { poolInstanceDescription, poolStages } from "./pool-stage-view.js";
 
 const fence = (code, lang = "bash") => {
   const ticks = /```/.test(code) ? "````" : "```";
@@ -70,7 +70,7 @@ function serveSection(r) {
         out.push("", "### Stage " + stage.number);
         for (const p of stage.processes) {
           out.push("", "#### " + p.id + " on " + p.host, "",
-            ...(p.devices ? ["NPU " + p.devices.join(", ") + " · DP start " + p.dp_start + " · local DP " + p.local_dp + " · HTTP " + p.http_port, ""] : []),
+            ...(p.devices ? [poolInstanceDescription(p), ""] : []),
             fence(p.command));
         }
         if (stage.readiness) out.push("", stage.readiness);

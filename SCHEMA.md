@@ -776,39 +776,66 @@ Name the qualified hardware and variants. Selecting the backend in KV Offload
 chooses the applicable preset. Ordinary PD and other hardware retain their
 existing defaults.
 
-- `pd_launch.hosts` lists physical host IDs. Names are lowercase identifiers.
-  Hosts may contribute to both roles. `proxy.host` selects a host and optional
-  `proxy.args` supplies proxy tuning flags. `router_port` is the proxy HTTP port.
-  An optional `model_path` points to weights already mounted in the container.
-  Otherwise the role uses the variant's checkpoint.
-  Use `unset_env` to clear inherited environment overrides identified by the tutorial.
-- In each role, set `tp`, `pp` and list one `instances` entry per independent
-  `vllm serve`. Each entry has a unique `id`, `host`, visible `devices`,
-  `dp_start`, `local_dp`, `http_port`, transfer `kv_port` and store `lookup_id`.
-  The latter is a local IPC identifier. Preserve the tutorial's JSON types.
-  The number of visible devices equals TP × PP × local DP. Set role `rank_arg`
-  to `rank` for individually launched external ranks or `start_rank` for
-  a process serving a slice of the distributed DP group.
-  With `pd_launch`, assign devices on each instance and omit the ordinary PD
-  role-level `devices` and `shared_node: true` settings. Assign P and D instances
-  to the same host ID to describe a shared host.
-- Role `args/env/json_args` carry model tuning and the **transfer** connector.
-  The renderer adds the selected store and emits a single role-specific
-  `MultiConnector`. Model configurations live inside the prepared containers.
-  Before launching Memcache, check each local role's approved INI has an
-  explicit `ubsio.standalone.force_new_disk=false`.
-- `pd_launch.stages` orders the launch cards. A `start` list names instances or
-  `proxy`. `wait: http_ready` refers to that stage's instances.
-  `wait: {http_ready: [d1, d2]}` checks named services and
+- `pd_launch.hosts` lists the physical host IDs. A host may serve both roles.
+  `proxy.host` selects the host that runs the proxy. `proxy.bind` selects its
+  listening interface, e.g. `$HOST_P0` for host ID `p0`, and defaults to
+  `0.0.0.0`. `router_port` sets its HTTP port and `proxy.args` accepts
+  `--workers` and `--max-retries` for the standard proxy. With
+  MooncakeConnectorV2 live layerwise push, `proxy.mode: layerwise` selects the
+  Decode-first proxy. Set `proxy.bind` to an address reachable from Decode for
+  its callback. This proxy supports `--max-retries` and runs a single worker.
+  A layerwise **Store** alone does not change the proxy. An optional `model_path` points to mounted
+  weights. Otherwise each role uses the variant's checkpoint. Use `unset_env`
+  to clear inherited environment variables.
+- In each role, set `tp`, optional `pp`, Prefill `pcp` or Decode `dcp`, and
+  one `instances` entry per launched process. DCP must divide TP. Each entry
+  has a unique `id`, a `host`, visible `devices`, `dp_start` and `local_dp`.
+  To share a physical host, assign P and D instances to the same host ID.
+  With `pd_launch`, specify devices on instances and omit `shared_node`.
+- Use the same `group` across members of a multi-host model-parallel replica.
+  Assign `node_rank` from zero, with the group's master on rank zero and
+  `headless: true` on its followers. Group members share a DP range and have
+  equal device counts. Their combined device count is TP × PP × PCP × local DP.
+  Each independent multi-host PP replica uses DP1 and its own master. Use role `rank_arg: rank`
+  for individually launched external DP ranks or `rank_arg: start_rank`
+  for a process serving a slice of a distributed DP group.
+  Use `data_parallel_lb: internal` for a DP head with headless DP peers.
+- Each serving process declares its `http_port`. A native multi-port external
+  DP process additionally declares `http_ports`, one consecutive port per local
+  rank starting at `http_port`. For PCP greater than one, declare the worker
+  processes individually. Headless members may omit `http_port`.
+  Proxy registration and HTTP readiness use the advertised endpoints.
+- Role `args/env/json_args` carry model tuning. Instances can override role
+  arguments or environment variables with `args` or `env`. Supply the live
+  connector alone in `--kv-transfer-config` to compose it with the selected
+  Store, or provide the complete role-specific `MultiConnector` JSON to
+  preserve outer fields, ordered children and Store options. A complete tree
+  includes one live Mooncake V1, V2 or Hybrid connector and one
+  `AscendStoreConnector` for the selected backend. Additional children such as
+  `PreemptOffloadConnector` retain their order. Optional instance `kv_port`
+  (transfer base) and `lookup_id` (Store IPC identifier) override the
+  corresponding fields. Preserve the tutorial's JSON types. Multiple ranks
+  can use the same transfer base when their actual listening ports differ.
+- Memcache defaults to `pd_launch.memcache_storage: ssd`. Every local
+  configuration used by P or D on the host must contain exactly one explicit
+  `ubsio.standalone.force_new_disk=false`. Choose `dram` only for memory-only
+  engine LocalService configurations. Each file must declare a recognized
+  protocol and DRAM size (including `0GB` for clients of a separate provider).
+  The SDK's default disabled storage is accepted. Explicit storage or
+  disk-initialization switches must be `false`. Unknown settings, duplicate
+  entries and disk-backed configurations fail the DRAM check. Both modes
+  read the existing files before launching a worker.
+- `pd_launch.stages` orders the launch cards. A `start` list names instances
+  or `proxy`. `wait: http_ready` checks the serving instances in that stage.
+  Use `wait: {http_ready: [d1, d2]}` for named services or
   `wait: {instance: d1, log_contains: "Started DP Coordinator process"}`
-  documents a coordinator prerequisite before starting its peers.
+  for a coordinator prerequisite.
 
 The JSON rendering includes `pd_launch` and per-role
-`node_commands[].instances[]`. Use the node's `command/argv` to start all
-its processes, or an instance's `command/argv` to start just that instance.
-`serve_argv` exposes its model arguments for inspection. Run the commands in
-the indicated existing containers. The proxy lists one HTTP endpoint per
-instance. Site-specific values entered in the builder stay out of shared URLs.
+`node_commands[].instances[]`. Use a node's `command/argv` to start all its
+processes, or an instance's `command/argv` to start one. `serve_argv` exposes
+the model arguments for inspection. Run the commands in the indicated existing
+containers. Site bindings entered in the builder stay out of shared URLs.
 
 The [sample overlays](scripts/fixtures/ascend-pools/overlays) exercise MiniMax
 M3.1 Flash on A3 and 950DT and Qwen3.8 Flash Next on A2, A3 and 950DT. Run

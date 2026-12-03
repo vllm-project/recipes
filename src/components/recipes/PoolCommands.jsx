@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { poolStages } from "@/lib/pool-stage-view";
+import { poolInstanceDescription, poolStages } from "@/lib/pool-stage-view";
 import ShellCode from "./ShellCode";
 
 export function PoolBindings({ plan, preset, image, values, onChange }) {
@@ -54,9 +54,9 @@ export function PoolCommands({ result, CopyButton, verifyCmd, benchCmd, onCopy, 
         {commands.map((p) => <option key={p.id} value={p.id}>{p.label || p.id}</option>)}</select></label>}
     </div>
     {chosen && <p className="text-xs">Host <strong>{chosen.host}</strong>
-      {chosen.devices && <> · {chosen.id} · NPU {chosen.devices.join(", ")} · DP start {chosen.dp_start} · local DP {chosen.local_dp} · HTTP {chosen.http_port}</>}</p>}
+      {chosen.devices && <> · {chosen.id} · {poolInstanceDescription(chosen)}</>}</p>}
     {stage?.readiness && <p className="text-xs">{stage.readiness}</p>}
-    {role && <p className="text-xs">TP {role.tp} · PP {role.pp} · DP {role.dpSize} · {role.poolGpus} NPUs</p>}
+    {role && <p className="text-xs">TP {role.tp} · PP {role.pp} · DP {role.dpSize}{role.pcp > 1 && <> · PCP {role.pcp}</>}{role.dcp > 1 && <> · DCP {role.dcp}</>} · {role.poolGpus} NPUs</p>}
     {["verify", "benchmark"].includes(view) && <p className="text-xs">Client target · proxy on {result.router.host}:{result.router.port}</p>}
     {command && <pre className="max-h-[36rem] overflow-auto text-xs"><ShellCode>{command}</ShellCode></pre>}
   </div>;
