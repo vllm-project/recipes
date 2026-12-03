@@ -28,6 +28,38 @@ test("bare commands preserve unset, set and empty host variables", () => {
   }
 });
 
+test("Kimi's Ascend config and other JSON env values survive shell and Docker rendering", () => {
+  const env = {
+    ASCEND_LOCAL_COMM_RES: '{"version":"1.3"}',
+    EXTRA_CONFIG: `[{"labels":["O'Brien", "$HOME", "two words"], "host":"$ROUTER_HOST"}]`,
+  };
+  const routerHost = "192.0.2.10";
+  const expandedConfig = env.EXTRA_CONFIG.replace("$ROUTER_HOST", routerHost);
+  function runShell(script) {
+    const result = spawnSync("sh", ["-eu", "-c", script], {
+      encoding: "utf8", env: { ...process.env, ROUTER_HOST: routerHost },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.split("\0").slice(0, -1);
+  }
+
+  const exports = envToExports(env);
+  const readEnv = `sh -c 'printf "%s\\0" "$ASCEND_LOCAL_COMM_RES" "$EXTRA_CONFIG"'`;
+  assert.deepEqual(runShell(`${exports}\n${readEnv}`), [env.ASCEND_LOCAL_COMM_RES, expandedConfig]);
+
+  const meta = { image: "example/image:tag" };
+  const serve = ["vllm", "serve", "org/model"];
+  const command = buildDockerRun({ command: serve.join(" "), env, ...meta });
+  const shellArgs = runShell(`docker() { printf "%s\\0" "$@"; }\n${command}`);
+  const argv = buildDockerArgv({ argv: serve, env, meta });
+  const expected = (config) => [
+    "-e", `ASCEND_LOCAL_COMM_RES=${env.ASCEND_LOCAL_COMM_RES}`,
+    "-e", `EXTRA_CONFIG=${config}`, meta.image, "org/model",
+  ];
+  assert.deepEqual(shellArgs.slice(shellArgs.indexOf("-e")), expected(expandedConfig));
+  assert.deepEqual(argv.slice(argv.indexOf("-e")), expected(env.EXTRA_CONFIG));
+});
+
 test("810E multi-node roles pass through HCA without overriding explicit values", () => {
   const recipe = {
     model: { model_id: "org/model" },
