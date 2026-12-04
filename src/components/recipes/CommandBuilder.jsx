@@ -2245,8 +2245,10 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
   // A preset's engine image pins this GPU's docker command (an exact
   // variant × GPU image, which computeDockerMeta already prefers).
   const presetImage = result?.preset?.image?.vllm || null;
+  const kvFilesystemMounts = result?.kvFilesystemMounts;
   const dockerMeta = useMemo(() => {
     const meta = computeDockerMeta(recipe, currentVariant, hwProfile, hwId, taxonomy, presetImage);
+    meta.kvFilesystemMounts = kvFilesystemMounts;
     if (!meta.image || meta.brandKey !== "nvidia") return meta;
 
     // Explicit CUDA map (e.g. `{cu129: ..., cu130: ...}`) — pick the matching
@@ -2267,7 +2269,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
       return { ...meta, image: cu129Image, vllmVersion: undefined, cu129Image };
     }
     return { ...meta, cu129Image };
-  }, [recipe, currentVariant, presetImage, hwProfile, hwId, taxonomy, dockerCudaVariant, altCudaSuffix, installMinVersion]);
+  }, [recipe, currentVariant, presetImage, hwProfile, hwId, taxonomy, dockerCudaVariant, altCudaSuffix, installMinVersion, kvFilesystemMounts]);
 
   // `installMode` carries the user's tab choice; `effectiveInstallMode` folds
   // in constraints that would hide a tab entirely (pip: recipe opt-out or TPU

@@ -299,6 +299,7 @@ export function renderCommand(recipe, variantKey, strategy, hwId, nodeCount, fea
   const pinned = result.preset?.image?.vllm;
   const variant = baseVariant;
   const dockerMeta = computeDockerMeta(recipe, variant, hwProfile, hwId, taxonomy, pinned);
+  dockerMeta.kvFilesystemMounts = result.kvFilesystemMounts;
   const env = result.env || {};
   const clients = renderRecipeClients(recipe, variantKey, result);
 
