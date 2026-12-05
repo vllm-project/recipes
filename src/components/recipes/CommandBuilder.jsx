@@ -1966,6 +1966,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
     syncUrl({ advanced: next.length > 0 ? next.join(",") : "" });
   };
 
+  const hubBenchPrefix = Object.entries(hub?.env || {}).map(([key, value]) => `${key}=${value} `).join("");
   const isPd = result.deployType === "pd_cluster";
   const isMultiNode = result.deployType === "multi_node";
   const isKvStore = result.deployType === "kv_store_lb";
@@ -1986,16 +1987,6 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
   const clientPortKey = (isPd || kvHasRouter) ? "ROUTER_PORT" : "VLLM_PORT";
   const clientHost = endpoints[clientHostKey] || "localhost";
   const clientPortStr = endpoints[clientPortKey] || clientPort;
-
-  const { verifyCmd, benchCmd: clientBenchCmd } = resolveClientCommands({
-    client: recipe.client,
-    argv: result.argv ?? result.headArgv ?? result.decode?.argv ?? result.vllm?.argv,
-    tasks: recipe.meta?.tasks,
-    modelId,
-    host: clientHost,
-    port: clientPortStr,
-  });
-  const benchCmd = clientBenchCmd && `${Object.entries(hub?.env || {}).map(([key, value]) => `${key}=${value} `).join("")}${clientBenchCmd}`;
 
   // Apply cluster-endpoint substitution to all rendered command/env strings.
   // Detection runs on the *un*substituted commands so the panel can list
@@ -2354,19 +2345,16 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
     const omniSubbedCommand = substitute(omniRendered.command, effectiveEndpoints);
     const omniSubbedEnv = substituteEnv(omniRendered.env, effectiveEndpoints);
 
-    // Per-task verify command. `activeTask.example` knows the right endpoint
-    // (e.g. /v1/images/generations vs /v1/chat/completions multimodal) and
-    // payload shape; no chance for the generic /v1/chat/completions curl to
-    // mislead the user into hitting the wrong route.
-    const omniCurl = activeTask?.example
-      ? activeTask.example({
-          host: clientHost,
-          port: clientPortStr,
-          modelId: omniRendered.modelId,
-          prompt: undefined,
-        })
-      : verifyCmd;
-    const omniBench = activeTask?.benchmark || benchCmd;
+    const { verifyCmd: omniCurl, benchCmd: omniClientBench } = resolveClientCommands({
+      argv: omniRendered.argv,
+      modelId: omniRendered.modelId,
+      host: clientHost,
+      port: clientPortStr,
+      endpoints: effectiveEndpoints,
+      omniTask: activeTask,
+    });
+
+    const omniBench = activeTask?.benchmark || (omniClientBench && hubBenchPrefix + omniClientBench);
 
     // Recompute placeholders against the omni command set rather than the
     // (unused-here) `result` from resolveCommand.
@@ -2580,6 +2568,18 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
       </TooltipProvider>
     );
   }
+
+  const { verifyCmd, benchCmd: clientBenchCmd } = resolveClientCommands({
+    client: recipe.client,
+    argv: result.argv ?? result.headArgv ?? result.decode?.argv ?? result.vllm?.argv,
+    prefillArgv: result.prefill?.argv,
+    endpoints: effectiveEndpoints,
+    tasks: recipe.meta?.tasks,
+    modelId,
+    host: clientHost,
+    port: clientPortStr,
+  });
+  const benchCmd = clientBenchCmd && hubBenchPrefix + clientBenchCmd;
 
   return (
     <TooltipProvider>

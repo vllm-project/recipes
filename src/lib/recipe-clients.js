@@ -32,17 +32,28 @@ function shellQuote(value) {
     : `'${str.replace(/'/g, "'\\''")}'`;
 }
 
+export function optionValue(argv = [], flag) {
+  for (let i = argv.length - 1; i >= 0; i--) {
+    if (typeof argv[i] !== "string") continue;
+    if (argv[i] === flag) return argv[i + 1];
+    if (argv[i].startsWith(`${flag}=`)) return argv[i].slice(flag.length + 1);
+  }
+  return undefined;
+}
+
 /** null preserves the legacy text and Omni paths for recipes without client. */
 export function renderRecipeClients(recipe, variantKey, result, endpoints = {}) {
   const client = recipe.client;
   if (!client || (recipe.meta?.tasks || []).includes("omni")) return null;
   const target = resolveClientTarget(result, endpoints);
   const modelId = recipe.variants?.[variantKey]?.model_id || recipe.model?.model_id || "model";
-  return renderJsonClient({ client, modelId, ...target });
+  const argv = result?.argv ?? result?.headArgv ?? result?.head_argv ?? result?.decode?.argv ?? result?.vllm?.argv ?? result?.vllm_argv;
+  const servedModelName = optionValue(argv, "--served-model-name") ?? optionValue(result?.prefill?.argv, "--served-model-name");
+  return renderJsonClient({ client, modelId, servedModelName, ...target });
 }
 
 /** Format a declared client using the selected checkpoint and deployment target. */
-export function renderJsonClient({ client, modelId, host, port }) {
+export function renderJsonClient({ client, modelId, servedModelName, host, port }) {
   // Also enforce the selected-target invariants for programmatic callers.
   if (Object.prototype.hasOwnProperty.call(client.request_body, "model")) {
     throw new Error("client.request_body must not declare model; the selected variant supplies it");
@@ -51,7 +62,7 @@ export function renderJsonClient({ client, modelId, host, port }) {
   if (extraArgs.some((arg) => RESERVED_BENCHMARK_ARG_RE.test(arg))) {
     throw new Error("client.benchmark.args must not override the selected model, target, endpoint, backend or dataset");
   }
-  const body = JSON.stringify({ model: modelId, ...client.request_body }, null, 2);
+  const body = JSON.stringify({ model: servedModelName || modelId, ...client.request_body }, null, 2);
   // Keep the join at runtime: Next 15's minifier folds a literal array into
   // a template whose backslash-newlines become JavaScript line continuations.
   const verifyLines = [
@@ -68,6 +79,7 @@ export function renderJsonClient({ client, modelId, host, port }) {
     ["--dataset-name", client.benchmark.dataset_name],
     ["--endpoint", client.endpoint],
     ...(extraArgs.length ? [extraArgs] : []),
+    ...(servedModelName ? [["--served-model-name", servedModelName]] : []),
   ];
   const benchmarkCommand = ["vllm bench serve", ...args.map((parts) => `  ${parts.map(shellQuote).join(" ")}`)].join(" \\\n");
   return {
