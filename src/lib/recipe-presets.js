@@ -25,6 +25,7 @@
 //         kv_offload: simple
 //       args: [...]                # every node / both PD roles
 //       env: {...}
+//       remove_env: [NCCL_DEBUG]   # drop an inherited environment variable
 //       remove_args: [--block-size]          # drop inherited flags
 //       json_args:                           # edit keys inside JSON-valued flags
 //         --speculative-config: { num_speculative_tokens: 4 }   # null deletes a key
@@ -35,7 +36,7 @@
 //         c32: { label: "C32", concurrency: 32, args: [...], select: {...} }
 //       runbook: |                 # prose only: evidence, reproduction, limits
 //
-// A point has the preset's own delta fields (args, env, remove_args,
+// A point has the preset's own delta fields (args, env, remove_env, remove_args,
 // json_args, roles, select, image, tp) and layers on top of it, so the preset
 // holds what every point shares. A point can't change the hardware, strategy
 // or variants: that is another preset.
@@ -49,6 +50,8 @@
 // (features included). A recipe that moves such blocks into a `default: true`
 // preset therefore renders exactly as before, and Baseline drops the lane's
 // topology together with its flags.
+
+import { applyEnvLayer } from "./recipe-env.js";
 
 export const BASELINE = "baseline";
 const ROLES = ["prefill", "decode"];
@@ -94,7 +97,6 @@ export function resolvePointKey(preset, pick) {
 }
 
 const concat = (a, b) => (b?.length ? [...(a || []), ...b] : a);
-const assign = (a, b) => (b && Object.keys(b).length ? { ...(a || {}), ...b } : a);
 const isObj = (v) => v && typeof v === "object" && !Array.isArray(v);
 
 // Deep merge for JSON edits and `select`: objects merge, anything else
@@ -106,15 +108,28 @@ function deepMerge(a, b) {
   return out;
 }
 
+// Compose two layers before synthesis. Keep removals for keys that may come
+// from the recipe, unless the later layer explicitly sets them again.
+function mergeEnvDelta(out, delta, field = "env") {
+  if (delta.env || (out[field] && delta.remove_env?.length)) {
+    out[field] = applyEnvLayer({ ...out[field] }, delta);
+  }
+  if (out.remove_env?.length || delta.remove_env?.length) {
+    const removed = new Set(out.remove_env);
+    for (const key of Object.keys(delta.env || {})) removed.delete(key);
+    for (const key of delta.remove_env || []) removed.add(key);
+    out.remove_env = [...removed];
+  }
+}
+
 // Delta fields shared by a preset, its roles and its points.
 function mergeDelta(a = {}, b = {}) {
   const out = { ...a };
   const args = concat(a.args, b.args);
-  const env = assign(a.env, b.env);
   const remove = concat(a.remove_args, b.remove_args);
   const json = b.json_args ? deepMerge(a.json_args || {}, b.json_args) : a.json_args;
+  mergeEnvDelta(out, b);
   if (args) out.args = args;
-  if (env) out.env = env;
   if (remove) out.remove_args = remove;
   if (json) out.json_args = json;
   for (const k of ["nodes", "parallelism", "tp", "pp", "pcp", "data_parallel_lb", "devices"]) if (b[k] !== undefined) out[k] = b[k];
@@ -181,9 +196,8 @@ function mountLayer(block, delta = {}) {
   delta = delta || {};
   const next = { ...(block || {}) };
   const args = concat(next.extra_args, delta.args);
-  const env = assign(next.extra_env, delta.env);
+  mergeEnvDelta(next, delta, "extra_env");
   if (args) next.extra_args = args;
-  if (env) next.extra_env = env;
   return next;
 }
 
