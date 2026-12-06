@@ -63,6 +63,40 @@ test("hub is a known variant-level value", () => {
   assert.ok(errorsFor((r) => { r.model.hub = "modelscope"; }).length);
 });
 
+test("remove_env takes a list of environment variable names at each override layer", () => {
+  const delta = { remove_env: ["VLLM_SSM_CONV_STATE_LAYOUT", "_MixedCase2"] };
+  const layer = { ...delta, hardware_overrides: { ascend_910b: delta } };
+  assert.deepEqual(errorsFor((r) => {
+    Object.assign(r.variants.default, layer);
+    r.hardware_overrides = layer.hardware_overrides;
+    r.strategy_overrides.pd_cluster = { ...layer, prefill: layer };
+    Object.assign(r.features.tool_calling, layer, { modes: { on: layer } });
+    const point = { label: "Small", ...delta, roles: { decode: delta } };
+    r.presets = { tuned: { ...point, hardware: "ascend_910b", strategy: "pd_cluster", points: { small: point } } };
+  }), []);
+  for (const invalid of ["KEY", { KEY: true }, [42], ["1BAD"], ["KEY=value"], [""]]) {
+    const errors = errorsFor((r) => { r.variants.default.hardware_overrides = { ascend_910b: { remove_env: invalid } }; });
+    assert.ok(errors.length, JSON.stringify(invalid));
+  }
+});
+
+test("remove_env hardware selectors follow each renderer lookup", () => {
+  const delta = { remove_env: ["SHARED"] };
+  const on = (...keys) => Object.fromEntries(keys.map((k) => [k, delta]));
+  assert.deepEqual(errorsFor((r) => {
+    r.hardware_overrides = on("npu", "nvidia", "ascend_910b");
+    r.features.tool_calling.hardware_overrides = on("huawei", "default");
+  }), []);
+  for (const mutate of [
+    (r) => { r.hardware_overrides = on("huawei"); },
+    (r) => { r.variants.default.hardware_overrides = on("default"); },
+    (r) => { r.strategy_overrides.pd_cluster = { prefill: { hardware_overrides: on("npu") } }; },
+    (r) => { r.features.tool_calling.hardware_overrides = on("arch:sm90"); },
+  ]) {
+    assert.ok(errorsFor(mutate).some((error) => error.instancePath.endsWith("/remove_env")));
+  }
+});
+
 test("vocabulary and status values are checked", () => {
   assert.ok(errorsFor((r) => { r.variants.default.supported_frontends = ["go"]; }).length);
   assert.ok(errorsFor((r) => { r.meta.hardware.h999 = "verified"; }).length);

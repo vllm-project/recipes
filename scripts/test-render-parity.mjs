@@ -212,6 +212,93 @@ test("PD JSON and Markdown contain every node independently of the selected rank
   }
 });
 
+test("variant hardware remove_env filters both PD pools' shell, Docker and JSON environments", () => {
+  const recipe = ascendPdRecipe();
+  recipe.meta.hardware.ascend_910b = "supported";
+  recipe.presets.ascend_pd.hardware = "ascend_910b";
+  recipe.model.base_env = { BASE_ONLY: "base", RESTORED: "base", VLLM_USE_RUST_FRONTEND: "1" };
+  recipe.hardware_overrides = { npu: { extra_env: { GENERATION_ONLY: "npu" } } };
+  const roleEnv = { VLLM_SSM_CONV_STATE_LAYOUT: "DS" };
+  recipe.strategy_overrides = { pd_cluster: { prefill: { env: roleEnv }, decode: { env: roleEnv } } };
+  recipe.presets.ascend_pd.roles.decode.env.RESTORED = "decode";
+  const removed = ["BASE_ONLY", "GENERATION_ONLY", "VLLM_SSM_CONV_STATE_LAYOUT"];
+  recipe.variants.a2 = {
+    ...recipe.variants.default, supported_hardware: ["ascend_910b"],
+    hardware_overrides: { ascend_910b: { remove_env: [...removed, "RESTORED", "VLLM_USE_RUST_FRONTEND"] } },
+  };
+  const query = new URLSearchParams({ variant: "a2", hardware: "ascend_910b", strategy: "pd_cluster", preset: "ascend_pd" });
+  const resolved = resolveSelection(recipe, query, strategies, taxonomy);
+  assert.equal(resolved.rendering.pd_router, "ascend");
+  for (const role of ["prefill", "decode"]) {
+    const pool = resolved.rendering[role];
+    for (const node of [pool, ...pool.node_commands]) {
+      for (const key of removed) {
+        assert.ok(!Object.hasOwn(node.env, key), `${role} JSON contains ${key}`);
+        assert.ok(!node.docker_argv.some((arg) => arg.startsWith(`${key}=`)), `${role} Docker argv contains ${key}`);
+      }
+      assert.equal(node.env.RESTORED, role === "decode" ? "decode" : undefined);
+      assert.equal(node.env.VLLM_USE_RUST_FRONTEND, "0"); // Required by the Ascend router.
+    }
+  }
+  const md = selectionMarkdown(recipe, resolved, { strategies, taxonomy, urls: { page: "https://example.org/test/Ascend-PD" } });
+  for (const key of removed) assert.ok(!md.includes(`${key}=`), `shell command contains ${key}`);
+  assert.match(md, /export RESTORED=decode/);
+  assert.match(md, /-e VLLM_USE_RUST_FRONTEND=0/);
+});
+
+test("variant hardware remove_env affects only the selected variant and GPU in text and Omni recipes", () => {
+  for (const task of ["text", "omni"]) {
+    const recipe = {
+      meta: { tasks: [task] },
+      model: { model_id: "example/model", base_env: { LAYOUT: "old", LAYOUT_BACKUP: "keep", ENGINE_MODE: "base" } },
+      variants: { default: { precision: "bf16" }, tuned: { precision: "bf16" } },
+      compatible_strategies: ["single_node_tp"],
+    };
+    const render = (variant, hardware) => resolveSelection(recipe, new URLSearchParams({ variant, hardware }), strategies, taxonomy).rendering;
+    const otherVariant = render("default", "h200");
+    const otherHardware = render("tuned", "h100");
+    recipe.variants.tuned.hardware_overrides = { h200: { remove_env: ["LAYOUT", "MISSING"] } };
+    const selected = render("tuned", "h200");
+    assert.ok(!Object.hasOwn(selected.env, "LAYOUT"));
+    assert.equal(selected.env.LAYOUT_BACKUP, "keep");
+    assert.deepEqual(render("default", "h200"), otherVariant);
+    assert.deepEqual(render("tuned", "h100"), otherHardware);
+    recipe.hardware_overrides = { h200: { remove_env: ["ENGINE_MODE"] } };
+    recipe.variants.tuned.hardware_overrides.h200.extra_env = { ENGINE_MODE: "tuned" };
+    assert.equal(render("default", "h200").env.ENGINE_MODE, undefined);
+    assert.equal(render("tuned", "h200").env.ENGINE_MODE, "tuned");
+    assert.equal(render("tuned", "h100").env.ENGINE_MODE, "base");
+  }
+});
+
+test("feature and mode remove_env apply only when selected", () => {
+  const recipe = {
+    model: { model_id: "example/model", base_env: { SETTING: "base", OTHER: "base" } },
+    variants: { default: { precision: "bf16" } },
+    compatible_strategies: ["single_node_tp"],
+  };
+  const render = (params) => resolveSelection(recipe, new URLSearchParams({ hardware: "h200", ...params }), strategies, taxonomy).rendering.env;
+  const remove = { remove_env: ["SETTING"] };
+  for (const layer of [remove, { hardware_overrides: { h200: remove } }]) {
+    recipe.features = { toggle: layer, choice: { modes: { drop: layer, keep: {} } } };
+    assert.equal(render({ features: "none" }).SETTING, "base");
+    assert.equal(render({ features: "toggle" }).SETTING, undefined);
+    assert.equal(render({ features: "choice", fmode: "choice:drop" }).SETTING, undefined);
+    assert.equal(render({ features: "choice", fmode: "choice:keep" }).SETTING, "base");
+  }
+  const layer = {
+    env: { FEATURE_ONLY: "fallback" }, remove_env: ["SETTING"],
+    hardware_overrides: { h200: { env: { SETTING: "hardware" }, remove_env: ["OTHER"] } },
+  };
+  recipe.features = { toggle: layer, choice: { modes: { only: layer } } };
+  for (const features of ["toggle", "choice"]) {
+    const env = render({ features });
+    assert.equal(env.SETTING, "hardware");
+    assert.equal(env.OTHER, undefined);
+    assert.equal(env.FEATURE_ONLY, undefined);
+  }
+});
+
 test("Omni variants inherit, replace or clear model base args", () => {
   for (const key of ["default", "alternate"]) {
     const recipe = {

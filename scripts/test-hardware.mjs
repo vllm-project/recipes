@@ -138,6 +138,50 @@ test("`rubin` and `nvidia` overrides apply on Rubin, `blackwell` doesn't", () =>
   assert.match(args(recipe({ hardware_overrides: blocks }), "gb300"), /--bw/);
 });
 
+test("removal-only generation overrides keep the inherited recipe, variant and NVIDIA strategy settings", () => {
+  const r = recipe({ hardware_overrides: { nvidia: { extra_args: ["--recipe"], extra_env: { KEEP: "recipe", DROP: "1" } } } });
+  r.variants.default.hardware_overrides = { hopper: { extra_args: ["--variant"], extra_env: { VARIANT: "keep" } } };
+  const overrides = { hopper: { remove_env: ["DROP"] } };
+  r.strategy_overrides = { single_node_tp: { hardware_overrides: overrides } };
+  const render = () => resolveCommand(r, "default", "single_node_tp", "h200", [], strategies, taxonomy);
+  const inherited = render();
+  assert.ok(inherited.argv.includes("--recipe"));
+  assert.ok(inherited.argv.includes("--variant"));
+  assert.equal(inherited.env.KEEP, "recipe");
+  assert.equal(inherited.env.VARIANT, "keep");
+  assert.ok(!Object.hasOwn(inherited.env, "DROP"));
+
+  // A strategy's brand-specific configuration still replaces the baseline.
+  overrides.nvidia = { extra_args: ["--strategy"], extra_env: { KEEP: "strategy", DROP: "2" } };
+  const brand = render();
+  assert.ok(brand.argv.includes("--strategy"));
+  assert.ok(!brand.argv.includes("--recipe"));
+  assert.ok(!brand.argv.includes("--variant"));
+  assert.equal(brand.env.KEEP, "strategy");
+  assert.ok(!Object.hasOwn(brand.env, "DROP"));
+});
+
+test("removal-only feature and mode hardware blocks inherit the selected flags and env", () => {
+  for (const key of ["feature", "mode"]) {
+    const layer = {
+      args: ["--general"], env: { KEEP: "general" },
+      hardware_overrides: {
+        nvidia: { args: ["--nvidia"], env: { KEEP: "nvidia", DROP: "1", DROP_TOO: "2" } },
+        hopper: { remove_env: ["DROP_TOO"] },
+        h200: { remove_env: ["DROP"] },
+      },
+    };
+    const feature = key === "feature" ? layer : { modes: { tuned: layer } };
+    const r = recipe({ features: { [key]: feature } });
+    const out = resolveCommand(r, "default", "single_node_tp", "h200", [key], strategies, taxonomy);
+    assert.ok(out.argv.includes("--nvidia"));
+    assert.ok(!out.argv.includes("--general"));
+    assert.equal(out.env.KEEP, "nvidia");
+    assert.ok(!Object.hasOwn(out.env, "DROP"));
+    assert.ok(!Object.hasOwn(out.env, "DROP_TOO"));
+  }
+});
+
 test("the schema accepts vr200 and rubin keys", () => {
   const { properties } = buildRecipeSchema({ taxonomy, strategies });
   const validate = (key, value) => new Ajv({ strict: false }).compile(properties[key])(value);
