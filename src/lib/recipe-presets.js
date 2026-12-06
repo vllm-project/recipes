@@ -52,6 +52,15 @@
 
 export const BASELINE = "baseline";
 const ROLES = ["prefill", "decode"];
+const PARALLEL_WIDTHS = ["dp", "tp", "pp", "pcp"];
+const STANDALONE_LAYOUT_STRATEGIES = [
+  "single_node_tp", "single_node_tep", "single_node_dep",
+  "multi_node_tp", "multi_node_tep", "multi_node_dep", "multi_node_tp_dp", "multi_node_tp_pp",
+];
+
+export function supportsInstanceTopology(strategyName) {
+  return STANDALONE_LAYOUT_STRATEGIES.includes(strategyName);
+}
 
 const presetApplies = (p, hwId, strategyName, variantKey) =>
   p?.hardware === hwId
@@ -117,7 +126,7 @@ function mergeDelta(a = {}, b = {}) {
   if (env) out.env = env;
   if (remove) out.remove_args = remove;
   if (json) out.json_args = json;
-  for (const k of ["nodes", "parallelism", "tp", "pp", "pcp", "data_parallel_lb", "devices"]) if (b[k] !== undefined) out[k] = b[k];
+  for (const k of ["nodes", "parallelism", ...PARALLEL_WIDTHS, "data_parallel_lb", "devices"]) if (b[k] !== undefined) out[k] = b[k];
   return out;
 }
 
@@ -198,10 +207,16 @@ export function withPreset(recipe, key, hwId, strategyName, opts = {}) {
   if (!raw || !presetApplies(raw, hwId, strategyName, opts.variantKey)) return recipe;
   const p = opts.effectivePreset ?? effectivePreset(raw, opts.point);
   const so = { ...(recipe.strategy_overrides?.[strategyName] || {}) };
-  if (p.pcp !== undefined && (strategyName === "single_node_tp" || strategyName === "multi_node_tp")) {
-    so.pcp = mountKeyed(so.pcp, hwId, p.pcp);
+  if (p.dp !== undefined) {
+    for (const width of PARALLEL_WIDTHS) {
+      if (p[width] !== undefined) so[width] = mountKeyed(so[width], hwId, p[width]);
+    }
+  } else {
+    if (p.pcp !== undefined && (strategyName === "single_node_tp" || strategyName === "multi_node_tp")) {
+      so.pcp = mountKeyed(so.pcp, hwId, p.pcp);
+    }
+    if (p.tp !== undefined && strategyName === "multi_node_tp") so.tp = mountKeyed(so.tp, hwId, p.tp);
   }
-  if (p.tp !== undefined && strategyName === "multi_node_tp") so.tp = mountKeyed(so.tp, hwId, p.tp);
   so.hardware_overrides = { ...(so.hardware_overrides || {}) };
   so.hardware_overrides[hwId] = mountLayer(so.hardware_overrides[hwId], p);
   const ops = { all: argOps(p), roles: {} };
@@ -209,7 +224,7 @@ export function withPreset(recipe, key, hwId, strategyName, opts = {}) {
     const r = { ...(so[role] || {}) };
     r.hardware_overrides = { ...(r.hardware_overrides || {}) };
     r.hardware_overrides[hwId] = mountLayer(r.hardware_overrides[hwId], delta);
-    for (const k of ["nodes", "parallelism", "tp", "pp", "pcp", "data_parallel_lb"]) {
+    for (const k of ["nodes", "parallelism", ...PARALLEL_WIDTHS, "data_parallel_lb"]) {
       const v = mountKeyed(r[k], hwId, delta?.[k]);
       if (v !== undefined) r[k] = v;
     }
@@ -432,15 +447,24 @@ export function validatePresets(recipe, taxonomy, strategyIds, kvStoreIds = [], 
       }
     };
     const gpus = taxonomy?.hardware_profiles?.[p.hardware]?.gpu_count;
-    const checkTopology = (d, at) => {
+    const checkWidths = (d, at) => {
+      if (d.dp !== undefined) {
+        if (!supportsInstanceTopology(p.strategy)) {
+          errors.push(`${at}.dp: select a standalone TP, TEP or DP serving strategy for this topology`);
+        }
+        return;
+      }
+      if (d.pp !== undefined) errors.push(`${at}.pp: set dp to declare a standalone parallel layout`);
       for (const field of ["tp", "pcp"]) {
-        if (d?.[field] === undefined) continue;
+        if (d[field] === undefined) continue;
         if (p.strategy !== "single_node_tp" && p.strategy !== "multi_node_tp") {
-          errors.push(`${at}.${field}: only a single_node_tp or multi_node_tp preset sets ${field}`);
+          errors.push(`${at}.${field}: only a single_node_tp or multi_node_tp preset sets ${field} without dp`);
         } else if (p.strategy === "single_node_tp" && gpus && d[field] > gpus) {
           errors.push(`${at}.${field}: ${d[field]} exceeds ${p.hardware}'s ${gpus} GPUs`);
         }
       }
+    };
+    const checkTopology = (d, at) => {
       if (d?.select?.nodes !== undefined && !String(p.strategy || "").startsWith("multi_node_")) {
         errors.push(`${at}.select.nodes: only a multi_node_* preset sets the node count`);
       }
@@ -464,6 +488,9 @@ export function validatePresets(recipe, taxonomy, strategyIds, kvStoreIds = [], 
       for (const [role, d] of Object.entries(delta.roles || {})) {
         const rolePath = `${at}.roles.${role}`;
         checkDelta(d, rolePath);
+        const dp = d?.dp ?? p.roles?.[role]?.dp;
+        const mode = d?.parallelism ?? p.roles?.[role]?.parallelism;
+        if (dp > 1 && mode && mode !== "dep") errors.push(`${rolePath}.dp: DP > 1 requires parallelism: dep`);
         if (d?.pcp > 1 && role !== "prefill") errors.push(`${rolePath}.pcp: only the prefill pool sets pcp`);
         if (d?.devices === undefined) continue;
         if (delta.shared_node ?? p.shared_node) {
@@ -479,11 +506,13 @@ export function validatePresets(recipe, taxonomy, strategyIds, kvStoreIds = [], 
     checkSelect(p.select, `${where}.select`);
     checkRoles(p, where);
     const points = presetPoints(p);
+    if (!points.length) checkWidths(p, where);
     if (points.filter((pt) => pt.default).length > 1) errors.push(`${where}.points: more than one default point`);
     for (const pt of points) {
       const at = `${where}.points.${pt.key}`;
       if (pt.roles && !isPd) errors.push(`${at}.roles: only a pd_cluster preset has roles`);
       checkDelta(pt, at);
+      checkWidths({ ...p, ...pt }, at);
       checkTopology(pt, at);
       checkSelect(pt.select, `${at}.select`);
       checkRoles(pt, at);

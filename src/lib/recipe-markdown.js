@@ -7,6 +7,7 @@ import { maxVersion, hardwareInstall, hwPipOverride, isFeatureSupportedOnHardwar
 import { whenMatches } from "./recipe-context.js";
 import { SELECTION_PARAMS, defaultFeaturesFor, synthesizeInstall } from "./recipe-render.js";
 import { envToExports } from "./env-format.js";
+import { formatInstanceTopology } from "./instance-topology.js";
 
 const fence = (code, lang = "bash") => {
   const ticks = /```/.test(code) ? "````" : "```";
@@ -48,7 +49,8 @@ function configLine(recipe, resolved, strategies) {
 
 function serveSection(r) {
   const out = [];
-  if (r.pcp > 1) out.push(`Tensor parallel size ${r.tp} · Prefill context parallel size ${r.pcp}.`, "");
+  if (r.instance_topology) out.push(formatInstanceTopology(r.instance_topology), "");
+  else if (r.pcp > 1) out.push(`Tensor parallel size ${r.tp} · Prefill context parallel size ${r.pcp}.`, "");
   const dockerNote = (cmd) => cmd ? ["", "Docker equivalent:", "", fence(cmd)] : [];
   if (r.deploy_type === "multi_node") {
     const workers = r.worker_commands || [r.worker_command];
@@ -86,9 +88,11 @@ function serveSection(r) {
         ? `Local devices: ${p.devices.join(", ")}.`
         : "Run each command on its named node. Ranks differ; do not repeat one command on every node.");
       if (!r.shared_node && p.devices) out.push("", `Devices on each ${role} node: ${p.devices.join(", ")}.`);
-      if (r.prefill.pcp > 1) {
+      if (p.instance_topology) {
+        out.push("", `${formatInstanceTopology(p.instance_topology)} · ${p.instance_topology.nodesPerReplica} node(s) per replica.`);
+      } else if (r.prefill.pcp > 1) {
         const ranks = p.parallelism === "dep" ? ` (${p.dpLocal} local ranks per node)` : "";
-        out.push("", `TP ${p.tp} · PCP ${p.pcp} · DP ${p.dpSize}${ranks}.`);
+        out.push("", `TP ${p.tp}${p.pp > 1 ? ` · PP ${p.pp}` : ""} · PCP ${p.pcp} · DP ${p.dpSize}${ranks}.`);
       }
       for (const node of nodes) {
         if (!r.shared_node) out.push("", `#### $${role.toUpperCase()}_NODE_${node.node_rank + 1} (node rank ${node.node_rank})`);
