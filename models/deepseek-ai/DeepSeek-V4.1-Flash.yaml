@@ -247,6 +247,11 @@ strategy_overrides:
       gb200: 2
       gb300: 2
       mi355x: 2
+      # MI300X is 192 GB a card, and the mono kernel's repacked tile-major weight copies
+      # push TP4 over 0.90 x 192 GiB, so the engine fails at startup with "No available
+      # memory for the cache blocks". SemiAnalysis's MI300X sweep (run 47614644644, job
+      # 145995437532) starts and serves at TP8. MI325X has 256 GB a card and keeps TP4.
+      mi300x: 8
       dgx_station_gb300: 1
     hardware_overrides:
       # 288 GiB per card. The Engram tables cost 47.2 GiB of device memory per
@@ -283,9 +288,11 @@ strategy_overrides:
       # (5.80 ms against 12.50 ms) and 1.71x at concurrency 4, with GSM8K strict 0.9234
       # against 0.9280 without it, inside one standard error.
       mi300x:
+        # At TP8 the Engram tables fit beside the resident weights on a 192 GB card, so
+        # cpu_offload is off. InferenceX's MI300X TP8 arm starts and passes 1M that way.
         extra_args:
           - "--engram-config"
-          - '{"cpu_offload":true}'
+          - '{"cpu_offload":false}'
           - "--compilation-config"
           - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
           - "--monokernel"
