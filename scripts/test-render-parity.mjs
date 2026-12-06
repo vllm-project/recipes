@@ -150,6 +150,35 @@ test("dedicated pool node defaults use the devices and capacity selected for eac
   }
 });
 
+test("a pool's published node count of 0 survives ?prefill_nodes=0&decode_nodes=0", () => {
+  // A PD pool that fits one node is published with `nodes: 0` and half the
+  // node's devices; synthesis reads 0 as "shares its node". The resolver used
+  // to treat a requested 0 as unset, so the `.json?preset=…&prefill_nodes=0`
+  // link the static file documents rendered the dedicated layout (nodes 1,
+  // twice the TP) instead. No recipe has to be involved: any PD preset whose
+  // pools fit one node publishes that shape.
+  const recipe = {
+    hf_id: "test/shared-node-open",
+    meta: {
+      title: "Shared node", slug: "shared-node-open", provider: "test", description: "PD pool default fixture",
+      date_added: "2026-01-01", date_updated: "2026-01-01", tasks: ["text"], hardware: { gb200: "verified" },
+    },
+    model: { model_id: "test/shared-node-open", architecture: "moe", parameter_count: "8B", min_vllm_version: "0.30.0", base_args: [] },
+    variants: { default: { precision: "fp8", vram_minimum_gb: 8 } },
+    compatible_strategies: ["single_node_tp", "pd_cluster"],
+    presets: { lane: { label: "Lane", hardware: "gb200", strategy: "pd_cluster" } },
+  };
+  const pools = pickPdNodes(taxonomy.hardware_profiles.gb200, recipe.variants.default, recipe, strategies, "gb200", "lane", undefined, "default");
+  assert.equal(pools, null, "a pool that fits one node publishes no dedicated node count");
+  const published = renderCommand(recipe, "default", "pd_cluster", "gb200", 1, [], strategies, taxonomy, pools, null, "lane", undefined, true);
+  assert.equal(published.prefill.nodes, 0);
+  assert.equal(published.decode.nodes, 0);
+  const query = new URLSearchParams({ hardware: "gb200", strategy: "pd_cluster", preset: "lane", prefill_nodes: "0", decode_nodes: "0" });
+  const fromQuery = resolveSelection(recipe, query, strategies, taxonomy).rendering;
+  const strip = ({ label, concurrency, description, node_count, ...rest }) => rest;
+  assert.deepEqual(strip(fromQuery), strip(published));
+});
+
 test("PD JSON and Markdown contain every node independently of the selected rank", () => {
   const recipe = ascendPdRecipe();
   for (const role of ["prefill", "decode"]) recipe.presets.ascend_pd.roles[role].nodes = 8;
