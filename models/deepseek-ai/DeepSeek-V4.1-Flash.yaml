@@ -153,6 +153,14 @@ variants:
       mi355x:
         install:
           pip: false
+      # The gfx942 rows take --monokernel too, and the flag is on main, not in the 0.31.0
+      # wheel, so the pip tab must not generate that command there either.
+      mi300x:
+        install:
+          pip: false
+      mi325x:
+        install:
+          pip: false
       # Single GB300 + Grace: Engram tables and 60 GiB of experts in host memory via UVA.
       # vram_minimum_gb is the GPU-resident fit budget (0.97 x 252); taxonomy vram_gb stays physical HBM.
       # 60 GiB is the lowest verified offload at 1M context with DSpark on; 55 fails the minimum-KV check.
@@ -239,6 +247,11 @@ strategy_overrides:
       gb200: 2
       gb300: 2
       mi355x: 2
+      # MI300X is 192 GB a card, and the mono kernel's repacked tile-major weight copies
+      # push TP4 over 0.90 x 192 GiB, so the engine fails at startup with "No available
+      # memory for the cache blocks". SemiAnalysis's MI300X sweep (run 47614644644, job
+      # 145995437532) starts and serves at TP8. MI325X has 256 GB a card and keeps TP4.
+      mi300x: 8
       dgx_station_gb300: 1
     hardware_overrides:
       # 288 GiB per card. The Engram tables cost 47.2 GiB of device memory per
@@ -265,12 +278,24 @@ strategy_overrides:
       # run reported "Available KV cache memory: -13.51 GiB" -- the engine could
       # not start even with the sparse-attention indexer buffer halved. TP4
       # lands at ~81 GiB per rank and leaves a healthy KV pool.
+      # gfx942 mono decode. vllm-project/vllm#60731 brought the mono decode to gfx942 at
+      # TP4 and vllm-project/vllm#67540 extended it to TP8 on MI300X and MI325X.
+      # vllm-project/vllm#68033 added the large-step MoE that carries the decode steps
+      # above the mono row limit. The kernels are single-launch replays, not piecewise
+      # captures, so the gfx942 piecewise-capture bug above does not apply to them. The
+      # arm still runs FULL_DECODE_ONLY and the flag only takes the mono path inside a
+      # captured decode step. Measured on 8x MI300X at TP8: 2.16x at concurrency 1
+      # (5.80 ms against 12.50 ms) and 1.71x at concurrency 4, with GSM8K strict 0.9234
+      # against 0.9280 without it, inside one standard error.
       mi300x:
+        # At TP8 the Engram tables fit beside the resident weights on a 192 GB card, so
+        # cpu_offload is off. InferenceX's MI300X TP8 arm starts and passes 1M that way.
         extra_args:
           - "--engram-config"
-          - '{"cpu_offload":true}'
+          - '{"cpu_offload":false}'
           - "--compilation-config"
           - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+          - "--monokernel"
         extra_env:
           VLLM_USE_BREAKABLE_CUDAGRAPH: "0"
       mi325x:
@@ -279,6 +304,7 @@ strategy_overrides:
           - '{"cpu_offload":true}'
           - "--compilation-config"
           - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+          - "--monokernel"
         extra_env:
           VLLM_USE_BREAKABLE_CUDAGRAPH: "0"
       mi355x:
