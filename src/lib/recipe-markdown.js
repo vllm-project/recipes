@@ -7,6 +7,7 @@ import { maxVersion, hardwareInstall, hwPipOverride, isFeatureSupportedOnHardwar
 import { whenMatches } from "./recipe-context.js";
 import { SELECTION_PARAMS, defaultFeaturesFor, synthesizeInstall } from "./recipe-render.js";
 import { envToExports } from "./env-format.js";
+import { poolInstanceDescription, poolLaunchGroups } from "./pool-stage-view.js";
 
 const fence = (code, lang = "bash") => {
   const ticks = /```/.test(code) ? "````" : "```";
@@ -59,6 +60,20 @@ function serveSection(r) {
     return out;
   }
   if (r.deploy_type === "pd_cluster") {
+    if (r.pd_launch) {
+      out.push("Use a separate shell for each process in the prepared containers.");
+      for (const { processes, hint } of poolLaunchGroups(r.pd_launch, r.prefill, r.decode, r.router)) {
+        for (const p of processes) {
+          const label = p.role === "proxy" ? (r.router.label || "Router")
+            : (p.role === "prefill" ? "Prefill" : "Decode") + (p.id === p.host ? "" : " · " + p.id);
+          out.push("", `### ${label} on ${p.host}`, "");
+          if (p === processes[0] && hint) out.push(hint, "");
+          if (p.devices) out.push(poolInstanceDescription(p), "");
+          out.push(fence(p.command));
+        }
+      }
+      return out;
+    }
     const mc = r.mooncake;
     out.push(`Disaggregated prefill/decode${r.pd_connector ? ` (KV transfer: \`${r.pd_connector}\`)` : ""}. ${mc || r.infra ? "Start in this order" : "Start both pools, then the router"}.`);
     if (r.shared_node) out.push("", "Run Prefill and Decode in separate shells on the same host, `$PD_WORKER_HOST`.");
@@ -255,6 +270,10 @@ function presetOptions(recipe, strategies) {
 
 function pdOptions(recipe, resolved, strategies) {
   if (!resolved.options.strategies.includes("pd_cluster")) return [];
+  if (resolved.rendering?.pd_launch) return [
+    "- This pool preset fixes the physical hosts, devices, role sizes, Ascend proxy, and transfer connector.",
+    "- `prefill_rank` and `decode_rank` select the displayed role node. `node_commands[]` includes all hosts and their instances.",
+  ];
   const pd = strategies.pd_cluster;
   const routers = ["vllm", ...["dynamo", "smg", "ascend"].filter((key) => pd?.[key])];
   const values = (keys) => keys.map((key) => `\`${key}\``).join(", ");
@@ -314,6 +333,7 @@ function presetSection(recipe, rendering, strategies, origin) {
 // resolved: resolveSelection's result; urls: { page, md, json } (absolute).
 export function selectionMarkdown(recipe, resolved, { strategies, taxonomy, urls }) {
   const { rendering, options, selection } = resolved;
+  const poolSetupUrl = rendering?.pd_launch?.setup_url || taxonomy.kv_offload?.[rendering?.kv_offload]?.docs_url;
   const hardwareProfiles = taxonomy.hardware_profiles || {};
   const origin = new URL(urls.page).origin;
   const defaultFeatures = defaultFeaturesFor(recipe, selection.hardware, selection.variant);
@@ -347,7 +367,9 @@ export function selectionMarkdown(recipe, resolved, { strategies, taxonomy, urls
     "",
     "## Install",
     "",
-    ...installSection(recipe, resolved, taxonomy),
+    ...(rendering?.pd_launch ? ["Use the existing container with the qualified image `" + rendering.docker_image + "`.",
+      ...(poolSetupUrl ? ["", "[Pool setup guide](<" + poolSetupUrl + ">)"] : []), ""] :
+      installSection(recipe, resolved, taxonomy)),
     "## Serve",
     "",
   ].filter((l) => l !== null);
@@ -362,7 +384,7 @@ export function selectionMarkdown(recipe, resolved, { strategies, taxonomy, urls
       lines.push(
         "## Verify", "", fence(rendering.clients.verify_command), "",
         "## Benchmark", "", fence(rendering.clients.benchmark_command), "",
-        "These clients use the default target for this deployment. Host and port saved in the interactive page's Endpoints controls are local to that browser and are not carried by shared Markdown/JSON links.", "",
+        rendering.pd_launch ? "Run these clients on the proxy host (" + rendering.router.host + ") or bind its address in the interactive page for a remote client." : "These clients use the default target for this deployment. Host and port saved in the interactive page's Endpoints controls are local to that browser and are not carried by shared Markdown/JSON links.", "",
       );
     }
   }

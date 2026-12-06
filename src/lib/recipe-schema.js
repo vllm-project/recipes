@@ -314,10 +314,42 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
       presets: (() => {
         const jsonArgs = keyed({ pattern: "^--" }, { type: "object" }, "edits to JSON-valued flags: keys to set, null deletes");
         const delta = { args: strings, env: envMap, remove_args: { type: "array", items: { type: "string", pattern: "^--" } }, json_args: jsonArgs };
+        const id = { type: "string", pattern: "^[a-z][a-z0-9_]*$" };
+        const ids = { type: "array", minItems: 1, uniqueItems: true, items: id };
+        const port = { type: "integer", minimum: 1, maximum: 65535 };
+        const instance = obj({
+          id, host: id,
+          group: id, node_rank: { type: "integer", minimum: 0 }, headless: { type: "boolean" },
+          args: strings, env: envMap,
+          devices: { type: "array", minItems: 1, uniqueItems: true, items: { type: "integer", minimum: 0 } },
+          dp_start: { type: "integer", minimum: 0 }, local_dp: { type: "integer", minimum: 1 },
+          http_port: port, kv_port: { anyOf: [port, { type: "string", pattern: "^[0-9]{1,5}$" }] },
+          http_ports: { type: "array", minItems: 1, uniqueItems: true, items: port },
+          lookup_id: { anyOf: [{ type: "integer", minimum: 0 }, { type: "string", pattern: "^[A-Za-z0-9_.-]+$" }] },
+        }, { required: ["id", "host", "devices", "dp_start", "local_dp"] });
+        const stage = obj({
+          start: ids,
+          wait: { anyOf: [
+            { const: "http_ready" },
+            obj({ http_ready: ids }, { required: ["http_ready"] }),
+            obj({ instance: id, log_contains: { type: "string", minLength: 1 } }, { required: ["instance", "log_contains"] }),
+          ] },
+        });
+        const pdLaunch = obj({
+          hosts: ids,
+          setup_url: { type: "string", pattern: "^https://[^\\s<>]+$", description: "Pool prerequisites in the model's deployment guide" },
+          memcache_storage: { enum: ["ssd", "dram"] },
+          model_path: { type: "string", minLength: 1, description: "Prepared model location inside the serving container" },
+          unset_env: { type: "array", uniqueItems: true, items: { type: "string", pattern: "^[A-Za-z_][A-Za-z0-9_]*$" } },
+          proxy: obj({ host: id, bind: { type: "string", minLength: 1 }, mode: { enum: ["standard", "layerwise"] }, args: strings }, { required: ["host"] }),
+          stages: { type: "array", minItems: 1, items: { ...stage, minProperties: 1 } },
+        }, { required: ["hosts", "proxy"] });
         const role = obj({ ...delta, nodes: { type: "integer", minimum: 1 }, parallelism: pdMode,
+          instances: { type: "array", minItems: 1, items: instance }, rank_arg: { enum: ["rank", "start_rank"] },
           data_parallel_lb: pdDpLb,
           devices: { type: "array", minItems: 1, uniqueItems: true, items: { type: "integer", minimum: 0 } },
-          tp: { type: "integer", minimum: 1 }, pp: { type: "integer", minimum: 1 }, pcp: { type: "integer", minimum: 1 } });
+          tp: { type: "integer", minimum: 1 }, pp: { type: "integer", minimum: 1 }, pcp: { type: "integer", minimum: 1 },
+          dcp: { type: "integer", minimum: 1 } });
         const roles = obj({ prefill: role, decode: role });
         const select = obj({
           nodes: { type: "integer", minimum: 1 },
@@ -349,6 +381,7 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
         }, { required: ["label"] });
         return keyed({ pattern: "^[a-z0-9][a-z0-9_]*$" }, obj({
           label: { type: "string" },
+          pd_launch: pdLaunch,
           hardware: gpuId,
           strategy: strategyId,
           data_parallel_lb: { const: "internal" },
