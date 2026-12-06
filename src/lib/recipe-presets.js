@@ -58,6 +58,17 @@ const presetApplies = (p, hwId, strategyName, variantKey) =>
   && (!p.strategy || p.strategy === strategyName)
   && (!p.variants?.length || variantKey == null || p.variants.includes(variantKey));
 
+/**
+ * Whether `p` is *this recipe's* lane for `hwId` and the variant actually being
+ * rendered — the hardware and variant halves of `presetApplies`, without the
+ * strategy half. For callers deciding what to adopt *before* the strategy is
+ * settled, so they can't be circular with it. A preset with no pinned variants
+ * constrains nothing here.
+ */
+export const presetPinsLane = (p, hwId, variantKey) =>
+  !!(p && p.hardware === hwId
+  && (!p.variants?.length || variantKey == null || p.variants.includes(variantKey)));
+
 /** Presets that apply to this hardware + strategy (+ variant), strategy-specific first. */
 export function matchingPresets(recipe, hwId, strategyName, variantKey) {
   const all = Object.entries(recipe?.presets || {})
@@ -78,6 +89,25 @@ export function resolvePresetKey(recipe, hwId, strategyName, pick, variantKey) {
   if (pick === BASELINE) return BASELINE;
   if (pick && options.some((p) => p.key === pick)) return pick;
   return options.find((p) => p.default)?.key ?? BASELINE;
+}
+
+/**
+ * The preset a reader lands on when they open `hwId` without a `?preset=` (or
+ * with one that doesn't match): the `default: true` preset declared for that
+ * hardware, strategy-specific first. `strategyName` is optional — passing null
+ * asks "what does this hardware default to *whatever* strategy we open on",
+ * which is what the builder needs before it has settled a strategy.
+ *
+ * Returns `{ key, ...preset }`, or null when the hardware declares no default.
+ * A preset that names its own `strategy` is preferred: without that rule a
+ * hardware-wide default would outrank the lane its author qualified.
+ */
+export function defaultPresetForHardware(recipe, hwId, strategyName = null) {
+  const all = Object.entries(recipe?.presets || {})
+    .filter(([, p]) => p?.hardware === hwId && p?.default)
+    .filter(([, p]) => !strategyName || !p?.strategy || p?.strategy === strategyName);
+  const chosen = all.find(([, p]) => p?.strategy) ?? all[0];
+  return chosen ? { key: chosen[0], ...chosen[1] } : null;
 }
 
 /** A preset's points in YAML order, as `{ key, ...point }`. */
