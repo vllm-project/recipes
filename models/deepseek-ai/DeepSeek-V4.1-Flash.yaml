@@ -42,11 +42,15 @@ model:
   min_vllm_version: "0.31.0"
   default_frontend: rust
   docker_image:
-    # ROCm 10.0 nightly channel. MI355X's --monokernel (vllm-project/vllm#60397,
+    # ROCm 10.1 nightly channel. MI355X's --monokernel (vllm-project/vllm#60397,
     # #61082), paged MXFP4 indexer (#58671) and Gluon sparse MLA (#53492) are on
     # main but not in 0.31.0, so AMD stays on the nightly image the AMD rows were
     # verified on; the MI355X pip tab is hidden in the variants below.
-    amd: "vllm/vllm-openai-rocm:nightly-rocm100"
+    # The channel moved from rocm100 to rocm101 on Thu 4 Dec 2026: nightly-rocm100
+    # has not been rebuilt since 27 Nov, while nightly-rocm101 and the floating
+    # `nightly` tag are the same digest. Other AMD recipes in this repo use plain
+    # `nightly`, so drop the suffix here if the floating tag is preferred.
+    amd: "vllm/vllm-openai-rocm:nightly-rocm101"
   architecture: moe
   parameter_count: "552B"
   active_parameters: "8-16B"
