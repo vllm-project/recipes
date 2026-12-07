@@ -23,6 +23,7 @@ import {
   multiNodeUnavailable,
   pdPoolModes,
   pdPcpDeployment,
+  pdLayoutRouters,
   fixedPdRoleMode,
   resolveModeKey,
   resolveFrontend,
@@ -265,10 +266,13 @@ export function renderCommand(recipe, variantKey, strategy, hwId, nodeCount, fea
   };
   let result;
   try {
-    const selected = selectPdDecode(pdNodes, !strict && opts.decodeOptions, synthesize);
+    const selected = selectPdDecode(pdNodes, !strict && opts.decodeOptions, synthesize,
+      (role) => !strict && linked.has(`${role}_nodes`));
     result = selected.result;
     pdNodes = selected.pools;
-    if (selected.reason) Object.assign(applied, { pdNodes, decodeModeReason: selected.reason });
+    if (selected.reason || Object.keys(selected.restored).length) {
+      Object.assign(applied, { pdNodes, decodeModeReason: selected.reason, restoredNodes: selected.restored });
+    }
   } catch (e) {
     return failed(e);
   }
@@ -787,6 +791,7 @@ export function resolveSelection(recipe, query, strategies, taxonomy) {
   let selectedDeviceRoles;
   let fixedRoleModes;
   let pcpDeployment = null;
+  let layoutRouters;
   let decodeOptions;
   if (strategy === "pd_cluster") {
     const pdPresetKey = resolvePresetKey(recipe, hwId, strategy, presetPick ?? null, variantKey);
@@ -796,6 +801,7 @@ export function resolveSelection(recipe, query, strategies, taxonomy) {
     selectedDeviceRoles = ["prefill", "decode"].filter((r) => eff?.roles?.[r]?.devices != null);
     if (sharedNode) nodeCount = 1;
     pcpDeployment = pdPcpDeployment(pdRecipe, hwProfile, hwId, eff?.select);
+    layoutRouters = pdLayoutRouters(pdRecipe, hwProfile, hwId, eff?.select, pcpDeployment);
     fixedRoleModes = Object.fromEntries(["prefill", "decode"].map((r) => [r, fixedPdRoleMode(pdRecipe, r, hwProfile, hwId)]));
     const poolModes = pdPoolModes(recipe);
     const role = (r) => {
@@ -850,7 +856,7 @@ export function resolveSelection(recipe, query, strategies, taxonomy) {
       advancedArgs: advanced.flatMap((id) => advancedById[id].args || []),
       kvInstances: { count: kvInstances >= 1 && kvInstances <= 16 ? kvInstances : undefined, current: Math.max(0, parseIntParam(get("kv_instance")) ?? 0) },
       frontend,
-      pdRouter: pcpDeployment?.router ?? pdRouter,
+      pdRouter: layoutRouters && !layoutRouters.includes(pdRouter) ? layoutRouters[0] : pdRouter,
       pdTransport: recipe.model?.smg_grpc && get("pd_transport") === "grpc" ? "grpc" : "http",
       dcp: dcp >= 1 ? dcp : null,
       pdConnector: pcpDeployment?.connector ?? pdConnector,
@@ -861,7 +867,11 @@ export function resolveSelection(recipe, query, strategies, taxonomy) {
   );
   if (applied.pdNodes) {
     pdNodes = applied.pdNodes;
-    note("decode_mode", get("decode_mode"), pdNodes.decode.parallelism, applied.decodeModeReason);
+    if (applied.decodeModeReason) note("decode_mode", get("decode_mode"), pdNodes.decode.parallelism, applied.decodeModeReason);
+    for (const role of Object.keys(applied.restoredNodes)) {
+      note(`${role}_nodes`, get(`${role}_nodes`), pdNodes[role].nodes, "incompatible with the declared parallel layout");
+      note(`${role}_rank`, get(`${role}_rank`), pdNodes[role].rank, "outside the restored node count");
+    }
   }
   if (sharedNode) {
     const reason = "the preset places both pools on one shared node";
@@ -876,11 +886,11 @@ export function resolveSelection(recipe, query, strategies, taxonomy) {
   } else if (pcpDeployment) {
     note("prefill_mode", get("prefill_mode"), pdNodes.prefill.parallelism, "not supported by the selected Prefill layout");
     for (const role of ["prefill", "decode"]) {
-      note(`${role}_nodes`, get(`${role}_nodes`), pdNodes[role].nodes, "outside the dedicated pool layout");
+      if (!applied.restoredNodes?.[role]) note(`${role}_nodes`, get(`${role}_nodes`), pdNodes[role].nodes, "outside the dedicated pool layout");
     }
   } else {
     for (const role of selectedDeviceRoles ?? []) {
-      note(`${role}_nodes`, get(`${role}_nodes`), pdNodes[role].nodes, "the selected devices per node must cover the pool's GPU minimum");
+      if (!applied.restoredNodes?.[role]) note(`${role}_nodes`, get(`${role}_nodes`), pdNodes[role].nodes, "the selected devices per node must cover the pool's GPU minimum");
       if (!fixedRoleModes?.[role]) note(`${role}_mode`, get(`${role}_mode`), pdNodes[role].parallelism, "not supported by the selected devices per node");
     }
   }
@@ -891,12 +901,13 @@ export function resolveSelection(recipe, query, strategies, taxonomy) {
     }
   }
   note("kv_offload", kvReq || applied.unavailableKvOffload, applied.kvOffload || "off", pcpDeployment
-    ? (pcpDeployment.router === "ascend" ? "not yet validated with Ascend PCP and direct Mooncake transfer" : "not yet validated with native PCP and NIXL")
+    ? (pcpDeployment.router === "ascend" ? "unavailable with the preset's Ascend PCP transfer configuration" : "not yet validated with native PCP and NIXL")
     : "not available for this hardware and strategy");
   note("frontend", get("frontend"), applied.frontend ?? frontend, "not supported by this recipe or variant");
   if (strategy === "pd_cluster" && rendering) note("pd_router", get("pd_router"), applied.pdRouter,
     rendering.router_unavailable_reason || (pcpDeployment
-      ? "incompatible with the selected PCP deployment" : "not available for this hardware or configuration"));
+      ? "incompatible with the selected PCP deployment" : layoutRouters && !layoutRouters.includes(pdRouter)
+        ? "incompatible with the selected DP topology" : "not available for this hardware or configuration"));
   if (pcpDeployment) {
     note("pd_connector", get("pd_connector"), applied.pdConnector, "incompatible with the selected PCP deployment");
   } else if (get("pd_connector") === "mooncake_ascend") {

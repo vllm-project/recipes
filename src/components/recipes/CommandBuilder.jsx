@@ -9,7 +9,7 @@ import { Copy, Check, Terminal, Gauge, Sparkles, ChevronDown, Package, Info, Zap
 import { checkpointLink } from "@/lib/checkpoint-link";
 import { formatInstanceTopology } from "@/lib/instance-topology";
 import { HuggingFaceIcon, ModelScopeIcon } from "@/components/icons/PlatformLogos";
-import { hubPipInstall, maxVersion, resolveInstall, nvidiaNightlyPipInstall, isFeatureAllowedForVariant, restoreVariantDefaults, FEATURE_MUTEX, hardwareInstall, hwPipOverride, multiNodeFloor, resolveCommand, recommendStrategy, isPrecisionCompatible, isHardwareSupported, isVariantHardwareSupported, fitsSingleNode, isHardwareScalable, isKvStoreBrandSupported, variantRunsOnHardware, variantVramMinimumGb, pickFittingVariant, pickLinkedVariant, pickDefaultHardware, resolveSingleNodeTp, lastIntFlag, computeDockerMeta, dockerMetaForDevices, cu129DockerImage, LAST_CU129_RELEASE, buildDockerRun, resolveOmniCommand, pdPoolModes, pdPcpDeployment, pdPoolDefaultNodes, fixedPdRoleMode, pdRoleParallelism, defaultModeFor, isModeSupported, isModeAllowedForVariant, resolveModeKey, isFeatureAllowedForStrategy, isFeatureSupportedOnHardware, isKvOffloadAllowedForStrategy, isKvOffloadSupportedForRecipe, isKvOffloadBrandSupported, isKvOffloadInstallable, isPipInstallAvailable, kvOffloadInstallSteps, resolveKvOffloadOption, strategyAllowsKvOffload, MAX_NODES, nodesForStrategy, isStrategyReachable, isStrategySupportedOnHardware, effectiveCompatibleStrategies, needsMultiNode, multiNodeUnavailable, resolveFrontend, isFrontendSupported, isDynamoSupportedOnHardware, smgUnsupportedReason, pdConnectorUnavailableReason, ascendPdUnavailableReason } from "@/lib/command-synthesis";
+import { hubPipInstall, maxVersion, resolveInstall, nvidiaNightlyPipInstall, isFeatureAllowedForVariant, restoreVariantDefaults, FEATURE_MUTEX, hardwareInstall, hwPipOverride, multiNodeFloor, resolveCommand, recommendStrategy, isPrecisionCompatible, isHardwareSupported, isVariantHardwareSupported, fitsSingleNode, isHardwareScalable, isKvStoreBrandSupported, variantRunsOnHardware, variantVramMinimumGb, pickFittingVariant, pickLinkedVariant, pickDefaultHardware, resolveSingleNodeTp, lastIntFlag, computeDockerMeta, dockerMetaForDevices, cu129DockerImage, LAST_CU129_RELEASE, buildDockerRun, resolveOmniCommand, pdPoolModes, pdPcpDeployment, pdLayoutRouters, pdPoolDefaultNodes, fixedPdRoleMode, pdRoleParallelism, defaultModeFor, isModeSupported, isModeAllowedForVariant, resolveModeKey, isFeatureAllowedForStrategy, isFeatureSupportedOnHardware, isKvOffloadAllowedForStrategy, isKvOffloadSupportedForRecipe, isKvOffloadBrandSupported, isKvOffloadInstallable, isPipInstallAvailable, kvOffloadInstallSteps, resolveKvOffloadOption, strategyAllowsKvOffload, MAX_NODES, nodesForStrategy, isStrategyReachable, isStrategySupportedOnHardware, effectiveCompatibleStrategies, needsMultiNode, multiNodeUnavailable, resolveFrontend, isFrontendSupported, isDynamoSupportedOnHardware, smgUnsupportedReason, pdConnectorUnavailableReason, ascendPdUnavailableReason } from "@/lib/command-synthesis";
 import { envToExports } from "@/lib/env-format";
 import { resolveOmniTasks, resolveOmniTaskForHardware } from "@/lib/omni-tasks";
 import { effectivePreset, matchingPresets, presetPoints, presetSelect, resolvePresetKey, withPreset } from "@/lib/recipe-presets";
@@ -1027,8 +1027,8 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
   const pdSelect = servingPreset?.select;
   const sharedNode = activeServingStrategy === "pd_cluster" && servingPreset?.shared_node === true;
   const pcpDeployment = activeServingStrategy === "pd_cluster" ? pdPcpDeployment(pdRecipe, hwProfile, hwId, pdSelect) : null;
-  const ascendPcp = pcpDeployment?.router === "ascend";
-  const workerRouter = pcpDeployment?.router ?? pdRouter;
+  const layoutRouters = activeServingStrategy === "pd_cluster" ? pdLayoutRouters(pdRecipe, hwProfile, hwId, pdSelect, pcpDeployment) : null;
+  const workerRouter = layoutRouters && !layoutRouters.includes(pdRouter) ? layoutRouters[0] : pdRouter;
   const workerConnector = pcpDeployment?.connector ?? pdConnector;
   const kvOffloadAllowedByStrategy = !pcpDeployment && strategyAllowsKvOffload(strategies[activeServingStrategy]);
   // Intel XPU: no KV-offload layer is validated on this backend, so gate every
@@ -1234,18 +1234,18 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
   const requestedDecodeMode = pickPoolMode(pdDecodePar, pdAvailableModes.decode, pdDefaultPar.decode);
   // Floor the sizes too, not just clicks — a pool whose DEFAULT mode carries a
   // floor (K3's decode is dep) would otherwise render below it.
-  const effPdPrefillNodes = sharedNode ? 1 : Math.max(pdPrefillNodes, nodesNeededFor(effPdPrefillPar, prefillPerNode));
+  const requestedPrefillNodes = sharedNode ? 1 : Math.max(pdPrefillNodes, nodesNeededFor(effPdPrefillPar, prefillPerNode));
   const requestedDecodeNodes = sharedNode ? 1 : Math.max(pdDecodeNodes, nodesNeededFor(requestedDecodeMode, decodePerNode));
-  const effPdPrefillRank = sharedNode ? 0 : pdPrefillRank;
-  const effPdDecodeRank = sharedNode ? 0 : pdDecodeRank;
+  const requestedPrefillRank = sharedNode ? 0 : pdPrefillRank;
+  const requestedDecodeRank = sharedNode ? 0 : pdDecodeRank;
 
   const selection = useMemo(
     () => {
       const advArgs = advanced.flatMap((id) => advancedById[id]?.args || []);
       const pdNodes = activeStrategy === "pd_cluster"
         ? {
-          prefill: { nodes: effPdPrefillNodes, rank: effPdPrefillRank, parallelism: effPdPrefillPar },
-          decode: { nodes: requestedDecodeNodes, rank: effPdDecodeRank, parallelism: requestedDecodeMode },
+          prefill: { nodes: requestedPrefillNodes, rank: requestedPrefillRank, parallelism: effPdPrefillPar },
+          decode: { nodes: requestedDecodeNodes, rank: requestedDecodeRank, parallelism: requestedDecodeMode },
         }
         : null;
       try {
@@ -1254,7 +1254,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
           nodesFor: (mode) => sharedNode ? 1 : Math.max(pdDecodeNodes, nodesNeededFor(mode, decodePerNode)),
         } : null;
         return selectPdDecode(pdNodes, options, (pools) =>
-          resolveCommand(recipe, variant, activeStrategy, hwId, features, strategies, taxonomy, advArgs, nodeCount, pools, featureModes, activeKvOffload || null, { count: kvInstances ?? undefined, current: kvInstanceIdx }, frontend, workerRouter, pdTransport, dcpSize, presetPick, pointPick, workerConnector));
+          resolveCommand(recipe, variant, activeStrategy, hwId, features, strategies, taxonomy, advArgs, nodeCount, pools, featureModes, activeKvOffload || null, { count: kvInstances ?? undefined, current: kvInstanceIdx }, frontend, workerRouter, pdTransport, dcpSize, presetPick, pointPick, workerConnector), () => true);
       } catch (error) {
         // A preset can select more nodes than the current row. Keep its
         // selection available so the normal effect can apply that count.
@@ -1274,11 +1274,14 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
         } };
       }
     },
-    [recipe, variant, activeStrategy, hwId, features, featureModes, advanced, advancedById, strategies, taxonomy, nodeCount, effPdPrefillNodes, requestedDecodeNodes, effPdPrefillRank, effPdDecodeRank, effPdPrefillPar, requestedDecodeMode, activeKvOffload, kvInstances, kvInstanceIdx, frontend, workerRouter, pdTransport, dcpSize, presetPick, pointPick, workerConnector, pcpDeployment?.router, pdAvailableModes, pdDefaultPar.decode, pdDecodeNodes, nodesNeededFor, decodePerNode, hasDeviceSelection, sharedNode, servingPresetKey, servingPreset, pdSelect, rawPreset]
+    [recipe, variant, activeStrategy, hwId, features, featureModes, advanced, advancedById, strategies, taxonomy, nodeCount, requestedPrefillNodes, requestedDecodeNodes, requestedPrefillRank, requestedDecodeRank, effPdPrefillPar, requestedDecodeMode, activeKvOffload, kvInstances, kvInstanceIdx, frontend, workerRouter, pdTransport, dcpSize, presetPick, pointPick, workerConnector, pcpDeployment?.router, pdAvailableModes, pdDefaultPar.decode, pdDecodeNodes, nodesNeededFor, decodePerNode, hasDeviceSelection, sharedNode, servingPresetKey, servingPreset, pdSelect, rawPreset]
   );
   const { result } = selection;
   const effPdDecodePar = selection.pools?.decode.parallelism ?? requestedDecodeMode;
+  const effPdPrefillNodes = selection.pools?.prefill.nodes ?? requestedPrefillNodes;
   const effPdDecodeNodes = selection.pools?.decode.nodes ?? requestedDecodeNodes;
+  const effPdPrefillRank = selection.pools?.prefill.rank ?? requestedPrefillRank;
+  const effPdDecodeRank = selection.pools?.decode.rank ?? requestedDecodeRank;
 
   // Publish the selection for the sections below the builder (This
   // configuration / Tuned presets / Troubleshooting filter on it).
@@ -1695,7 +1698,8 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
   // the row shows vLLM Router active and synthesis ignores the pick.
   const dynamoOk = !hub?.unsupported_routers?.dynamo && isDynamoSupportedOnHardware(strategies.pd_cluster?.dynamo, hwProfile);
   const ascendVisible = hwProfile.brand === "Huawei";
-  const pcpRouterReason = pcpDeployment && `The selected PCP layout uses ${strategies.pd_cluster?.[workerRouter]?.display_name || "vLLM Router"}.`;
+  const layoutRouterReason = (router) => layoutRouters && !layoutRouters.includes(router)
+    ? `The selected ${pcpDeployment ? "PCP" : "DP"} layout supports ${layoutRouters.map((r) => strategies.pd_cluster?.[r]?.display_name || "vLLM Router").join(" or ")}.` : null;
   const ascendReason = hub?.unsupported_routers?.ascend || ascendPdUnavailableReason(strategies[activeServingStrategy], hwProfile, pdSelect, "pd_router");
   const ascendConnectorReason = ascendPdUnavailableReason(strategies[activeServingStrategy], hwProfile, pdSelect, "pd_connector");
   const smgReason = hub?.unsupported_routers?.smg || smgUnsupportedReason(recipe, strategies.pd_cluster, {
@@ -3053,18 +3057,18 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
                 <Pill
                   active={effPdRouter === "vllm"}
                   pressed={effPdRouter === "vllm"}
-                  disabled={ascendPcp}
+                  disabled={!!layoutRouterReason("vllm")}
                   onClick={() => selectPdRouter("vllm")}
-                  title={pcpRouterReason || "Native vllm-router in PD mode — prefill/decode workers are plain `vllm serve` processes on fixed HTTP ports."}
+                  title={layoutRouterReason("vllm") || "Native vllm-router in PD mode — prefill/decode workers are plain `vllm serve` processes on fixed HTTP ports."}
                 >
                   <span className="font-semibold">vLLM Router</span>
                 </Pill>
                 {strategies.pd_cluster.dynamo && <Pill
                   active={effPdRouter === "dynamo"}
                   pressed={effPdRouter === "dynamo"}
-                  disabled={!!pcpDeployment || !dynamoOk}
+                  disabled={!!layoutRouterReason("dynamo") || !dynamoOk}
                   onClick={() => dynamoOk && selectPdRouter("dynamo")}
-                  title={pcpRouterReason || (dynamoOk
+                  title={layoutRouterReason("dynamo") || (dynamoOk
                     ? strategies.pd_cluster.dynamo.description
                     : hub?.unsupported_routers?.dynamo || `Dynamo isn't available on ${hwProfile.display_name || hwId} — it needs ${(strategies.pd_cluster.dynamo.brands || []).join(" / ")} hardware.`)}
                 >
@@ -3073,18 +3077,18 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
                 {strategies.pd_cluster.smg && <Pill
                   active={effPdRouter === "smg"}
                   pressed={effPdRouter === "smg"}
-                  disabled={!!pcpDeployment || !!smgReason}
+                  disabled={!!layoutRouterReason("smg") || !!smgReason}
                   onClick={() => !smgReason && selectPdRouter("smg")}
-                  title={pcpRouterReason || smgReason || strategies.pd_cluster.smg.description}
+                  title={layoutRouterReason("smg") || smgReason || strategies.pd_cluster.smg.description}
                 >
                   <span className="font-semibold">SMG</span>
                 </Pill>}
                 {ascendVisible && strategies.pd_cluster.ascend && <Pill
                   active={effPdRouter === "ascend"}
                   pressed={effPdRouter === "ascend"}
-                  disabled={!!ascendReason || (!!pcpDeployment && !ascendPcp)}
+                  disabled={!!ascendReason || !!layoutRouterReason("ascend")}
                   onClick={() => !ascendReason && selectPdRouter("ascend")}
-                  title={pcpRouterReason || ascendReason || strategies.pd_cluster.ascend.description}
+                  title={layoutRouterReason("ascend") || ascendReason || strategies.pd_cluster.ascend.description}
                 >
                   <span className="font-semibold">{strategies.pd_cluster.ascend.display_name || "Ascend Router"}</span>
                 </Pill>}
@@ -3435,6 +3439,11 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
                   parallelism={effPdDecodePar}
                   onParChange={(m) => setPdPar("decode", m)}
                 />
+                {Object.entries(selection.restored ?? {}).map(([role, reason]) => (
+                  <p key={role} className="text-xs text-muted-foreground">
+                    {reason} Using the configured {selection.pools[role].nodes} nodes.
+                  </p>
+                ))}
                 {hasDcp && (
                   <div className="flex items-center gap-2" title="--decode-context-parallel-size">
                     <span className="w-12 shrink-0 text-xs font-medium text-muted-foreground">DCP</span>

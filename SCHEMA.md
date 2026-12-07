@@ -581,8 +581,9 @@ For a standalone service, use these fields on a `single_node_tp`,
 `multi_node_dep`, `multi_node_tp_dp`, or `multi_node_tp_pp` preset. A point
 inherits each width unless it overrides it. Explicit `dp` selects this layout,
 including `dp: 1`. Any omitted TP, PP or PCP width inherits its applicable
-strategy override and otherwise defaults to 1. The standalone service uses
-internal load balancing. Node 0 serves the API and subsequent hosts join
+strategy override and otherwise defaults to 1. The renderer adds PP and
+PCP flags for widths greater than 1. The standalone service
+uses internal load balancing. Node 0 serves the API and subsequent hosts join
 headless. The GLM A3 high-throughput configuration uses two nodes.
 [GLM tutorial](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/GLM5.html#52-multi-node-deployment)
 
@@ -601,7 +602,13 @@ Each of the two 16-device hosts runs four DP replicas with four devices per
 replica. The second host starts at DP rank 4.
 
 For `pd_cluster`, write the widths in `roles.prefill` and `roles.decode`.
-Set `parallelism: dep` for `dp > 1`. On one 16-device A3 host, the following
+Set `parallelism: dep` for `dp > 1`. Explicit DP on either role supports
+vLLM Router or, with an Ascend hardware preset that selects it, Ascend Router.
+A shared link requesting an incompatible router returns the supported choice
+in `selection.adjusted`. If a requested node count cannot fit a structured
+role, the builder and shared links retry that role's authored node count.
+Shared links report any restored count and rank in `selection.adjusted`.
+On one 16-device A3 host, the following
 layout assigns eight devices to each role. Each internal-DP role serves
 one HTTP endpoint, and the connector receives each role's global DP width.
 
@@ -705,7 +712,13 @@ supervisor must assign `tp × pcp` NPUs to each local Prefill rank for this PP1 
 Pin the exact image tag or digest tested with that layout in `presets.<key>.image`.
 
 A Prefill role can span hosts with pipeline and context parallelism under
-direct `MooncakeConnectorV2` transfer. For example,
+`MooncakeConnectorV2` transfer. A role may use V2 directly or wrap it as
+the first child of a `MultiConnector`. On Decode, a preset may append
+`PreemptOffloadConnector` as the second child. The wrapper and each child
+use `kv_producer` on Prefill and `kv_consumer` on Decode. The renderer writes
+the peer topology on the V2 transfer connector and preserves the offload
+child's configuration. The separate KV Offload selector remains off.
+For example,
 `{ nodes: 4, parallelism: tp, dp: 1, pp: 4, pcp: 8, tp: 1 }` starts one
 Prefill service on four eight-device hosts. Rank 0 serves HTTP and the
 other three nodes run headless. A preset can set `--master-port` and
@@ -789,10 +802,9 @@ configurations for both roles, defaulting to `MooncakeConnectorV2` with producer
 consumer roles, KV ports 36000 / 36100, and both pools' DP/TP/PP metadata. The
 example above inherits these defaults. With PCP1, use the existing preset
 `roles.<role>.json_args` to select V1, V2, Hybrid or another implementation
-supported by the model's runtime. External-DP Prefill with PCP > 1 supports
-direct `MooncakeConnectorV2` and `MooncakeHybridConnector`. These are the two
-implementations whose producer/consumer roles and DP/TP/PP metadata the
-renderer validates for PCP.
+supported by the model's runtime. For external-DP Prefill with PCP > 1,
+the renderer validates the V2 configurations described above and direct
+`MooncakeHybridConnector`, including producer/consumer roles and peer topology.
 Hybrid requires DCP1 and Prefill TP ≥ Decode TP. When Prefill uses PCP > 1,
 Hybrid requires PP1. Apply this edit to each
 role that needs Hybrid and complete its settings from the model's verified source.

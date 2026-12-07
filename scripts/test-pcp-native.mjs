@@ -46,6 +46,22 @@ const standalone = (strategy, nodes, axes, hardware = "h100") => run({
   ...recipe, presets: { layout: { label: "Instance", hardware, strategy, ...axes } },
 }, hardware, strategy, nodes, "layout");
 
+test("standalone TP omits default PP and PCP flags while validating raw overrides", () => {
+  const launch = (overrides) => standalone("single_node_tp", 1, { dp: 1, tp: 4, ...overrides });
+  const { argv, instanceTopology } = launch({});
+  assert.equal(flag(argv, "--tensor-parallel-size"), "4");
+  assert.equal(flag(argv, "--data-parallel-size"), "1");
+  assert.equal(flag(argv, "--data-parallel-size-local"), "1");
+  assert.ok(!argv.includes("--pipeline-parallel-size"));
+  assert.ok(!argv.includes("--prefill-context-parallel-size"));
+  assert.deepEqual([instanceTopology.pp, instanceTopology.pcp], [1, 1]);
+  assert.throws(() => launch({ args: ["--pipeline_parallel_size=2"] }), /Instance topology: --pipeline-parallel-size/);
+  assert.throws(() => launch({ args: ["-pcp=2"] }), /Instance topology: --prefill-context-parallel-size/);
+  assert.throws(() => launch({ pcp: 2, remove_args: ["--prefill-context-parallel-size"] }),
+    /Instance topology: --prefill-context-parallel-size/);
+  assert.equal(flag(launch({ args: ["-pp=1"] }).argv, "--pipeline-parallel-size"), "1");
+});
+
 test("multi-node DP + PCP internal LB serves the first node and starts local DP ranks on followers", () => {
   // GLM-5 on two 16-NPU A3 hosts, with four local PCP4 replicas per host.
   const r = standalone("multi_node_dep", 2, { dp: 8, tp: 1, pcp: 4 }, "ascend_910c");
@@ -129,10 +145,11 @@ test("standalone presets retain the host's ordered devices and check concrete vi
 
 test("structured device IDs index the ordered visibility mask and cover every local DP rank", () => {
   const runIds = (args) => standalone("single_node_tp", 1, {
-    dp: 2, tp: 2, args, env: { CUDA_VISIBLE_DEVICES: "6,2,1,7" },
+    dp: 2, tp: 2, args, env: { CUDA_VISIBLE_DEVICES: "6,2,1,7,4" },
   });
   const r = runIds(["--device_ids=3,1,0,2"]);
   assert.equal(flag(r.argv, "--device-ids"), "3,1,0,2");
+  assert.equal(flag(runIds(["--device-ids=3,1,0,2,4"]).argv, "--device-ids"), "3,1,0,2,4");
   assert.throws(() => runIds(["--device-ids=0"]), /--device-ids must supply at least 4 distinct/);
   assert.throws(() => runIds(["--device-ids", "0,1,2,2"]), /--device-ids must supply at least 4 distinct/);
   assert.throws(() => runIds(["--device-ids", "0,1,2,5"]), /from CUDA_VISIBLE_DEVICES/);

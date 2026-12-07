@@ -1,8 +1,8 @@
-import { IncompatibleDecodeTp } from "./command-synthesis.js";
+import { IncompatibleDecodeTp, IncompatiblePdNodeCount } from "./command-synthesis.js";
 
 // Only an interactive Ascend PCP selection can substitute a Decode mode. The
 // strict renderer checks the final connector and the actual TP at each pool size.
-export function selectPdDecode(pools, options, render) {
+function selectDecodeMode(pools, options, render) {
   if (!options) return { pools, result: render(pools) };
   const { modes, defaultMode, nodesFor, listModes } = options;
   const requested = pools.decode.parallelism;
@@ -32,4 +32,21 @@ export function selectPdDecode(pools, options, render) {
     modes: modes.filter((mode) => available.has(mode)),
     reason: widthError && "incompatible with MooncakeHybridConnector because Decode TP exceeds Prefill TP",
   };
+}
+
+// A reader can override either pool's size. Retry only the role whose
+// placement failed, at most once per role, leaving strict builds untouched.
+export function selectPdDecode(pools, options, render, canRestoreNodes) {
+  const restored = {};
+  for (;;) {
+    try {
+      return { ...selectDecodeMode(pools, options, render), restored };
+    } catch (error) {
+      if (!(error instanceof IncompatiblePdNodeCount) || !canRestoreNodes?.(error.role) || restored[error.role]) throw error;
+      const { role, authoredNodes } = error;
+      const pool = pools[role];
+      restored[role] = error.message;
+      pools = { ...pools, [role]: { ...pool, nodes: authoredNodes, rank: Math.min(pool.rank ?? 0, authoredNodes - 1) } };
+    }
+  }
 }

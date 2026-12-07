@@ -107,13 +107,13 @@ test("the selected PCP preset keeps its frontend, router and transfer path in sh
   assert.ok(markdown.includes(rendering.decode.command));
   assert.ok(markdown.includes(rendering.router.command));
   assert.doesNotMatch(markdown, /ASCEND_PCP_LOCAL_RANK|bash -c|launch_online_dp/);
-  // A published preset must declare a usable direct-transfer deployment.
+  // The offload selector cannot add a tier to the preset's transfer path.
   r.presets.ascend_pd.select.kv_offload = "simple";
-  assert.throws(() => render(r), /Ascend PCP requires direct Mooncake/);
+  assert.throws(() => render(r), /Additional KV offload is unavailable/);
   query.delete("kv_offload");
   const fallback = resolveSelection(r, query, strategies, taxonomy);
   assert.deepEqual(fallback.rendering.prefill.argv, rendering.prefill.argv);
-  assert.match(fallback.selection.adjusted.find((a) => a.param === "kv_offload").reason, /direct Mooncake/);
+  assert.match(fallback.selection.adjusted.find((a) => a.param === "kv_offload").reason, /Ascend PCP transfer configuration/);
 });
 
 test("the single-endpoint A2 internal-DP layout keeps its explicit device mask", () => {
@@ -182,7 +182,7 @@ test("Ascend PCP validates the final connector and addresses after preset edits"
   assert.throws(() => render(recipe), /must match the role topology/);
   preset.roles.decode.json_args = { "--kv-transfer-config": { kv_connector: "MultiConnector",
     kv_connector_extra_config: { connectors: [{ kv_connector: "MooncakeHybridConnector", kv_role: "kv_consumer" }] } } };
-  assert.throws(() => render(recipe), /matching direct/);
+  assert.throws(() => render(recipe), /MultiConnector requires MooncakeConnectorV2 first/);
   delete preset.roles.decode.json_args;
   preset.roles.prefill.args = ["--port", "65535"];
   assert.throws(() => render(recipe), /HTTP ports/);
@@ -192,6 +192,68 @@ test("Ascend PCP validates the final connector and addresses after preset edits"
   assert.equal(option(argv, "--data-parallel-rpc-port"), "12345");
   preset.roles.prefill.args = ["--data-parallel-rank", "0"];
   assert.throws(() => render(recipe), /conflict with the selected DP mode/);
+});
+
+function multi(kvRole, ...connectors) {
+  return { kv_connector: "MultiConnector", kv_role: kvRole, kv_connector_extra_config: { connectors } };
+}
+
+test("Kimi A3 and A5 EP64 PCP presets retain their V2 transfer and Decode offload settings", () => {
+  for (const [hardware, pcp, decodeNodes, decodeTp] of [
+    ["ascend_910c", 16, 4, 16], ["ascend_950dt", 8, 8, 1],
+  ]) {
+    const r = fixture(hardware);
+    r.compatible_strategies.push("multi_node_tp");
+    const preset = r.presets.ascend_pd;
+    delete preset.json_args;
+    const producer = { kv_connector: "MooncakeConnectorV2", kv_role: "kv_producer", kv_port: 33100 };
+    const consumer = { kv_connector: "MooncakeConnectorV2", kv_role: "kv_consumer", kv_port: 33500 };
+    const offload = { kv_connector: "PreemptOffloadConnector", kv_role: "kv_consumer",
+      kv_connector_extra_config: { cpu_bytes_to_use: 1024 } };
+    const a3 = hardware === "ascend_910c";
+    const p = a3 ? multi("kv_producer", producer) : producer;
+    const d = a3 ? multi("kv_consumer", consumer) : multi("kv_consumer", consumer, offload);
+    preset.roles.prefill = { nodes: 4, parallelism: "tp", tp: 1, pp: 4, pcp,
+      args: ["--decode-context-parallel-size", String(pcp), "--kv-transfer-config", JSON.stringify(p)] };
+    preset.roles.decode = { nodes: decodeNodes, parallelism: "dep", tp: decodeTp,
+      args: ["--decode-context-parallel-size", String(decodeTp), "--kv-transfer-config", JSON.stringify(d)] };
+    const { prefill, decode } = render(r);
+    const peers = {
+      prefill: { dp_size: 1, pp_size: 4, tp_size: 1, pcp_size: pcp, dcp_size: pcp },
+      decode: { dp_size: a3 ? 4 : 64, pp_size: 1, tp_size: decodeTp, pcp_size: 1, dcp_size: decodeTp },
+    };
+    for (const [role, input] of [[prefill, p], [decode, d]]) {
+      const expected = structuredClone(input);
+      const transfer = expected.kv_connector === "MultiConnector" ? expected.kv_connector_extra_config.connectors[0] : expected;
+      transfer.kv_connector_extra_config = peers;
+      for (const node of role.node_commands) {
+        assert.deepEqual(JSON.parse(option(node.argv, "--kv-transfer-config")), expected);
+        assert.deepEqual(JSON.parse(option(node.docker_argv, "--kv-transfer-config")), expected);
+      }
+    }
+  }
+});
+
+test("Ascend PCP rejects incompatible wrapper roles and unsupported connector combinations", () => {
+  const r = fixture("ascend_950dt");
+  const preset = r.presets.ascend_pd;
+  delete preset.json_args;
+  const p = { kv_connector: "MooncakeConnectorV2", kv_role: "kv_producer" };
+  const d = { kv_connector: "MooncakeConnectorV2", kv_role: "kv_consumer" };
+  const offload = { kv_connector: "PreemptOffloadConnector", kv_role: "kv_consumer" };
+  for (const [role, config, expected] of [
+    ["prefill", multi("kv_consumer", p), /kv_role=kv_producer/],
+    ["decode", multi("kv_consumer", p), /kv_role=kv_consumer/],
+    ["decode", multi("kv_consumer", d, { ...offload, kv_role: "kv_both" }), /kv_role=kv_consumer/],
+    ["prefill", multi("kv_producer", p, offload), /optional PreemptOffloadConnector on Decode/],
+    ["decode", multi("kv_consumer", offload, d), /MooncakeConnectorV2 first/],
+    ["decode", multi("kv_consumer", d, { ...offload, kv_connector: "SimpleCPUOffloadConnector" }), /PreemptOffloadConnector/],
+    ["decode", multi("kv_consumer", d, offload, offload), /PreemptOffloadConnector/],
+  ]) {
+    preset.roles[role].args = ["--kv-transfer-config", JSON.stringify(config)];
+    assert.throws(() => render(r), expected);
+    delete preset.roles[role].args;
+  }
 });
 
 test("Ascend TP and TEP Prefill renders four PP+PCP nodes and one serving head", () => {
@@ -317,4 +379,43 @@ test("shared internal PD supports four-rank Decode and two local PP replicas on 
   delete preset.roles.decode.json_args;
   preset.roles.decode.args.push("-dcp=3");
   assert.throws(() => render(r), /DCP 3 is incompatible with TP 2 and PCP 1/);
+});
+
+test("interactive PD resizing restores only incompatible counts and keeps valid selections", () => {
+  const hardware = "ascend_950dt";
+  const r = fixture(hardware);
+  r.compatible_strategies.push("multi_node_tp");
+  const preset = r.presets.ascend_pd;
+  delete preset.json_args;
+  preset.roles.prefill = { nodes: 4, parallelism: "tp", pp: 4, pcp: 8, tp: 1 };
+  preset.roles.decode = { nodes: 4, parallelism: "dep", dp: 4, tp: 4 };
+  const query = new URLSearchParams({ hardware, strategy: "pd_cluster", preset: "ascend_pd",
+    prefill_nodes: "2", prefill_rank: "6", decode_nodes: "2", decode_rank: "1" });
+  const pick = () => resolveSelection(r, query, strategies, taxonomy);
+  const first = pick();
+  assert.equal(first.rendering.prefill.node_commands.length, 4);
+  assert.equal(first.rendering.prefill.currentNode, 3);
+  assert.equal(first.rendering.decode.nodes, 2);
+  assert.equal(first.rendering.decode.currentNode, 1);
+  assert.deepEqual(first.selection.adjusted.map(({ param, used }) => [param, used]),
+    [["prefill_nodes", 4], ["prefill_rank", 3]]);
+
+  query.set("decode_nodes", "3"); // Invalid for four DP replicas: both roles must fall back.
+  const both = pick();
+  assert.equal(both.rendering.decode.node_commands.length, 4);
+  assert.equal(both.rendering.decode.currentNode, 1);
+  assert.equal(both.selection.adjusted.filter(({ param }) => param === "decode_nodes").length, 1);
+
+  query.set("prefill_nodes", "8");
+  query.set("decode_nodes", "2");
+  const valid = pick();
+  assert.deepEqual([valid.rendering.prefill.nodes, valid.rendering.prefill.currentNode], [8, 6]);
+  assert.deepEqual(valid.selection.adjusted, []);
+
+  const wrongPools = { prefill: { nodes: 2 }, decode: { nodes: 4 } };
+  assert.throws(() => renderCommand(r, "default", "pd_cluster", hardware, 4, [], strategies, taxonomy,
+    wrongPools, null, "ascend_pd", undefined, true), /positive integer layout/);
+  preset.roles.prefill.nodes = 2;
+  query.set("prefill_nodes", "3");
+  assert.equal(pick().rendering, null); // A broken authored layout cannot rescue an invalid selection.
 });

@@ -276,9 +276,10 @@ function nativePcpArgs(args, declaredPcp, declaredTp, nodes, rank, devicesPerNod
 // process group; a host containing complete DP replicas starts EngineCores
 // at its DP offset. vLLM distinguishes these two uses of --headless.
 function standaloneNodeArgs(layout, nodes, rank, masterAddr) {
-  const args = ["--tensor-parallel-size", String(layout.tp), "--pipeline-parallel-size", String(layout.pp),
-    "--prefill-context-parallel-size", String(layout.pcp), "--data-parallel-size", String(layout.dp),
-    "--data-parallel-size-local", String(layout.dpLocal)];
+  const args = ["--tensor-parallel-size", String(layout.tp)];
+  if (layout.pp > 1) args.push("--pipeline-parallel-size", String(layout.pp));
+  if (layout.pcp > 1) args.push("--prefill-context-parallel-size", String(layout.pcp));
+  args.push("--data-parallel-size", String(layout.dp), "--data-parallel-size-local", String(layout.dpLocal));
   if (nodes > 1 && layout.dp > 1) args.push("--data-parallel-address", masterAddr);
   if (layout.nodesPerReplica > 1) {
     args.push("--nnodes", String(nodes), "--node-rank", String(rank), "--master-addr", masterAddr);
@@ -291,8 +292,10 @@ function standaloneNodeArgs(layout, nodes, rank, masterAddr) {
 
 function checkStandaloneNodeArgs(args, nodeArgs, layout, nodes) {
   const out = normalizePcpArgs(args, structuredPdFlags);
-  const flags = parallelArgValues(out);
-  const expected = parallelArgValues(nodeArgs);
+  // Compare the effective widths even when the generated command omits vLLM's defaults.
+  const defaults = [["--pipeline-parallel-size", "1"], ["--prefill-context-parallel-size", "1"]];
+  const flags = new Map([...defaults, ...parallelArgValues(out)]);
+  const expected = new Map([...defaults, ...parallelArgValues(nodeArgs)]);
   for (const flag of [...expected.keys(), "--headless", "--nnodes", "--node-rank",
     ...dpRankFlags, ...dpLbFlags]) {
     if (flags.has(flag) !== expected.has(flag) || (flag !== "--headless" && flags.get(flag) !== expected.get(flag))) {
@@ -582,6 +585,15 @@ export function fixedPdRoleMode(recipe, role, hwProfile, hwProfileId) {
   return mode ?? (dp > 1 ? "dep" : "tp");
 }
 
+// The first choice is the fallback for a stale shared link or builder pick.
+// PCP pins its router and transport together. Explicit DP also supports the
+// native router when the preset selects the Ascend router.
+export function pdLayoutRouters(recipe, hwProfile, hwProfileId, select, pcpDeployment) {
+  if (pcpDeployment) return [pcpDeployment.router];
+  if (!["prefill", "decode"].some((role) => pdRoleValue(recipe, role, "dp", hwProfile, hwProfileId) != null)) return null;
+  return hwProfile?.brand === "Huawei" && select?.pd_router === "ascend" ? ["ascend", "vllm"] : ["vllm"];
+}
+
 export const NATIVE_PD_PCP_KV_OFFLOAD_REASON =
   "KV offload is unavailable for native PCP with NIXL until the combined configuration is validated.";
 
@@ -594,7 +606,7 @@ export function pdPcpDeployment(recipe, hwProfile, hwProfileId, select) {
   if (router === "ascend" && connector === "mooncake_ascend" && hwProfile?.brand === "Huawei") {
     const prefillMode = fixedPdRoleMode(recipe, "prefill", hwProfile, hwProfileId)
       ?? pdRoleValue(recipe, "prefill", "parallelism", hwProfile, hwProfileId) ?? "dep";
-    return { router, connector, prefillMode, offloadReason: "Ascend PCP requires direct Mooncake KV transfer." };
+    return { router, connector, prefillMode, offloadReason: "Ascend PCP uses the preset's Mooncake transfer configuration. Additional KV offload is unavailable." };
   }
   return null;
 }
@@ -683,15 +695,13 @@ function rawTransferConfigOf(args) {
   }
 }
 
-// The transfer connector a rendered role actually runs: its last
-// --kv-transfer-config, or that MultiConnector's first child.
-function transferConfigOf(args) {
-  const cfg = rawTransferConfigOf(args);
-  return cfg?.kv_connector === "MultiConnector" ? cfg.kv_connector_extra_config?.connectors?.[0] : cfg;
+// A MultiConnector uses its first child for PD transfer.
+function primaryTransferConfig(config) {
+  return config?.kv_connector === "MultiConnector" ? config.kv_connector_extra_config?.connectors?.[0] : config;
 }
 
 function transferConnectorOf(args) {
-  return transferConfigOf(args)?.kv_connector ?? null;
+  return primaryTransferConfig(rawTransferConfigOf(args))?.kv_connector ?? null;
 }
 
 // Reserve deterministic local listeners from the final worker config. A custom
@@ -745,15 +755,41 @@ function reserveTransferPorts(config, role, meta, env, reserve) {
 
 export class IncompatibleDecodeTp extends RangeError {}
 
-// Check the actual transfer configs after all role/preset edits. Extra KV
-// tiers and unrelated implementations have not been qualified for this path.
+export class IncompatiblePdNodeCount extends RangeError {
+  constructor(role, authoredNodes, message) {
+    super(`PD ${role}: ${message}`);
+    this.role = role;
+    this.authoredNodes = authoredNodes;
+  }
+}
+
+function ascendPcpTransfer(args, role) {
+  const config = rawTransferConfigOf(args);
+  if (config?.kv_connector !== "MultiConnector") return config;
+
+  const children = config.kv_connector_extra_config?.connectors;
+  const transfer = primaryTransferConfig(config);
+  const decodeOffload = role === "decode" && children?.length === 2
+    && children[1]?.kv_connector === "PreemptOffloadConnector";
+  if (!Array.isArray(children) || transfer?.kv_connector !== "MooncakeConnectorV2"
+      || (children.length !== 1 && !decodeOffload)) {
+    throw new RangeError(`PD ${role}: Ascend PCP MultiConnector requires MooncakeConnectorV2 first, with only an optional PreemptOffloadConnector on Decode.`);
+  }
+  const kvRole = role === "prefill" ? "kv_producer" : "kv_consumer";
+  if (config.kv_role !== kvRole || children.some((child) => child.kv_role !== kvRole)) {
+    throw new RangeError(`PD ${role}: MultiConnector and its children require kv_role=${kvRole}.`);
+  }
+  return transfer;
+}
+
+// Check both roles' transfer connectors after all role/preset edits.
 function validateAscendPcp(prefillArgs, decodeArgs, prefill, decode) {
-  const p = rawTransferConfigOf(prefillArgs);
-  const d = rawTransferConfigOf(decodeArgs);
+  const p = ascendPcpTransfer(prefillArgs, "prefill");
+  const d = ascendPcpTransfer(decodeArgs, "decode");
   const connector = p?.kv_connector;
   const hybrid = connector === "MooncakeHybridConnector";
   if ((!hybrid && connector !== "MooncakeConnectorV2") || d?.kv_connector !== connector) {
-    throw new RangeError("PD prefill: Ascend PCP requires matching direct MooncakeConnectorV2 or MooncakeHybridConnector workers.");
+    throw new RangeError("PD prefill: Ascend PCP requires matching MooncakeConnectorV2 or direct MooncakeHybridConnector workers.");
   }
   if (hybrid && prefill.pp > 1) throw new RangeError(`PD prefill: ${connector} cannot combine PP and PCP.`);
   if (hybrid && decode.pp > 1) throw new RangeError(`PD decode: ${connector} requires PP=1.`);
@@ -778,7 +814,7 @@ function validateAscendPcp(prefillArgs, decodeArgs, prefill, decode) {
 // CLI value, so launched workers and the connector agree on all axes.
 function withMooncakeTopology(args, topology, label, dcpOverride) {
   const config = rawTransferConfigOf(args);
-  const transfer = config?.kv_connector === "MultiConnector" ? config.kv_connector_extra_config?.connectors?.[0] : config;
+  const transfer = primaryTransferConfig(config);
   if (transfer?.kv_connector !== "MooncakeConnectorV2") return args;
   const extra = transfer.kv_connector_extra_config ?? {};
   for (const [peer, layout] of Object.entries(topology)) {
@@ -2309,6 +2345,14 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
     }
     const tp = explicitDp != null ? value("tp") ?? poolGpus / (explicitDp * pp * pcp)
       : roleTp ?? (parallelism === "dep" ? 1 : poolGpus / (pp * pcp));
+    const ascendPcpMp = ascendPdPcp && role === "prefill" && parallelism !== "dep";
+    const failPlacement = (message) => {
+      const authored = pdRoleNodes(recipe, role, hwProfile, hwProfileId);
+      if (authored > 0 && nodes !== authored && (explicitDp != null || (ascendPcpMp && value("tp") != null))) {
+        throw new IncompatiblePdNodeCount(role, authored, message);
+      }
+      fail(message);
+    };
     if (sharedNode && nodesForStrategy(recipe, parallelism, devicesPerNode, hwProfileId) > 1) {
       fail(`shared_node assigns ${devicesPerNode} devices, below the ${parallelism.toUpperCase()} strategy minimum.`);
     }
@@ -2317,25 +2361,24 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
     }
     if (!Number.isInteger(nodes) || nodes < 0 || !Number.isInteger(tp) || tp < 1 || !Number.isInteger(pp) || pp < 1
         || !Number.isInteger(pcp) || pcp < 1) {
-      fail("nodes, TP, PP and PCP must form a positive integer layout (nodes=0 denotes a shared node).");
+      failPlacement("nodes, TP, PP and PCP must form a positive integer layout (nodes=0 denotes a shared node).");
     }
     if (pcp > 1 && role !== "prefill") fail("PCP is only supported on the Prefill pool.");
     const currentNode = sharedNode ? 0 : Math.max(0, Math.min(Math.max(1, nodes) - 1, selected.rank ?? 0));
     const devices = sharedNode ? Array.from({ length: devicesPerNode }, (_, i) => role === "prefill" ? i : i + devicesPerNode) : declaredDevices;
     const common = { nodes, parallelism, tp, pcp, pp, poolGpus, currentNode, ...(devices && { devices }) };
-    const ascendPcpMp = ascendPdPcp && role === "prefill" && parallelism !== "dep";
     if (explicitDp != null || ascendPcpMp) {
       const dp = explicitDp ?? 1;
       if (nodes < 1 || !Number.isInteger(currentNode)) fail("Structured topology requires physical nodes and an integer node rank.");
       if (dp > 1 && parallelism !== "dep") fail("DP > 1 requires DEP mode.");
-      if (explicitDp != null && (dynamo || smg)) fail("Structured DP requires the Ascend or vLLM Router.");
+      if (explicitDp != null && (pdRouter === "dynamo" || pdRouter === "smg")) fail("Structured DP requires the Ascend or vLLM Router.");
       const lb = value("data_parallel_lb") ?? (externalDp ? "external" : "internal");
       if (dp > 1 && lb === "external" && recipe.model?.architecture === "dense") fail("External DP requires a MoE model.");
       let topology;
       try {
         topology = resolveInstanceTopology({ dp, pp, pcp, tp, nodes, devicesPerNode, architecture: recipe.model?.architecture });
       } catch (error) {
-        fail(error.message);
+        failPlacement(error.message);
       }
       const { dpLocal, nodesPerReplica } = topology;
       const startsReplica = currentNode % nodesPerReplica === 0;
@@ -2864,8 +2907,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
     if (ascend && roleOverride) {
       out = out.map((arg) => typeof arg === "string" && arg.replaceAll("_", "-") === "--kv-transfer-config" ? "--kv-transfer-config" : arg);
       let transfer;
-      try { transfer = kvOptionConfig({ args: out }); } catch { /* Report invalid JSON with the role below. */ }
-      if (transfer?.kv_connector === "MultiConnector") transfer = transfer.kv_connector_extra_config?.connectors?.[0];
+      try { transfer = primaryTransferConfig(kvOptionConfig({ args: out })); } catch { /* Report invalid JSON with the role below. */ }
       if (!transfer || typeof transfer !== "object" || Array.isArray(transfer)
           || typeof transfer.kv_connector !== "string" || !transfer.kv_connector.trim()) {
         throw new RangeError(`PD ${roleOverride}: --kv-transfer-config must contain a JSON object with a non-empty transfer kv_connector.`);
