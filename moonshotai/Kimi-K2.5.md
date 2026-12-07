@@ -231,7 +231,7 @@ vllm serve nvidia/Kimi-K2.5-NVFP4 \
 
 **2. Tensor parallel across nodes** — Without data parallel, use **`--master-addr`**, **`--nnodes`**, **`--node-rank`**, and **`--headless`** on followers, plus your KV transfer settings.
 
-**3. Request path** — You need a **frontend** in front of the prefiller and decoder **`vllm serve`** endpoints so traffic is split correctly. The **[vLLM Router](https://github.com/vllm-project/router)** repo documents installation and usage, including **prefill/decode disaggregation** (for example `--vllm-pd-disaggregation` with `--prefill` / `--decode` worker URLs). The vLLM docs also walk through **[disaggregated prefill serving](https://docs.vllm.ai/en/latest/examples/online_serving/disaggregated_prefill.html)** end to end. Another common choice is **[Dynamo](https://github.com/ai-dynamo/dynamo)** as a coordinating frontend.
+**3. Request path** — You need a **frontend** in front of the prefiller and decoder **`vllm serve`** endpoints so traffic is split correctly. The **[vLLM Router](https://github.com/vllm-project/router)** repo documents installation and usage, including **prefill/decode disaggregation** (for example `--vllm-pd-disaggregation` with `--prefill` / `--decode` worker URLs). The vLLM docs also walk through **[disaggregated prefill serving](https://docs.vllm.ai/en/latest/features/disagg_prefill.html)** end to end. Another common choice is **[Dynamo](https://github.com/ai-dynamo/dynamo)** as a coordinating frontend.
 
 ### AMD (ROCm)
 
