@@ -42,6 +42,51 @@ function cliOptions(argv) {
   return options;
 }
 
+test("explicit DP on either role restricts router picks while strict rendering checks authored routers", () => {
+  for (const [role, dp] of [["prefill", 2], ["decode", 1]]) {
+    const r = recipe();
+    const preset = r.presets[key];
+    preset.hardware = "h100";
+    preset.roles = { prefill: { nodes: 1, parallelism: "tp" }, decode: { nodes: 1, parallelism: "tp" } };
+    preset.points = { structured: { roles: { [role]: { dp, parallelism: dp > 1 ? "dep" : "tp", tp: 2 } } } };
+    const query = new URLSearchParams({ hardware: "h100", strategy: "pd_cluster", preset: key, point: "structured" });
+    const expected = resolveSelection(r, query, strategies, taxonomy).rendering;
+    assert.equal(expected[role].instance_topology.dp, dp);
+    for (const router of ["smg", "dynamo"]) {
+      query.set("pd_router", router);
+      const { rendering, selection } = resolveSelection(r, query, strategies, taxonomy);
+      assert.deepEqual(rendering, expected);
+      assert.deepEqual(selection.adjusted, [{
+        param: "pd_router", requested: router, used: "vllm", reason: "incompatible with the selected DP topology",
+      }]);
+      preset.select = { pd_router: router };
+      assert.throws(() => renderCommand(r, "default", "pd_cluster", "h100", 2, [], strategies, taxonomy,
+        null, null, key, "structured", true), /Structured DP requires the Ascend or vLLM Router/);
+      delete preset.select;
+    }
+  }
+});
+
+test("an explicit DP preset on Huawei recovers its Ascend router for incompatible shared links", () => {
+  const r = recipe();
+  r.meta = { hardware: { ascend_950dt: "supported" } };
+  const preset = r.presets[key];
+  preset.hardware = "ascend_950dt";
+  preset.select = { pd_router: "ascend", pd_connector: "mooncake_ascend" };
+  preset.roles = { prefill: { nodes: 1, parallelism: "tp", dp: 1, tp: 2 }, decode: { nodes: 1, parallelism: "tp" } };
+  const query = new URLSearchParams({ hardware: preset.hardware, strategy: "pd_cluster", preset: key });
+  const expected = resolveSelection(r, query, strategies, taxonomy).rendering;
+  assert.equal(expected.pd_router, "ascend");
+  query.set("pd_router", "dynamo");
+  const { rendering, selection } = resolveSelection(r, query, strategies, taxonomy);
+  assert.deepEqual(rendering, expected);
+  assert.deepEqual(selection.adjusted, [{
+    param: "pd_router", requested: "dynamo", used: "ascend", reason: "incompatible with the selected DP topology",
+  }]);
+  query.set("pd_router", "vllm");
+  assert.equal(resolveSelection(r, query, strategies, taxonomy).rendering.pd_router, "vllm");
+});
+
 test("native structured PD uses the topology to select internal and external HTTP endpoints", () => {
   const r = recipe();
   const { prefill } = r.presets[key].roles;
