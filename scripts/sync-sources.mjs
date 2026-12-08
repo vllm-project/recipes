@@ -96,17 +96,18 @@ function fetchSource(repo, sha, subPath) {
     git(tmp, "fetch", "-q", "--depth", "1", "--filter=blob:none", "origin", sha);
     git(tmp, "checkout", "-q", "FETCH_HEAD");
     fs.rmSync(path.join(tmp, ".git"), { recursive: true, force: true });
-    const root = sub ? path.join(tmp, sub) : tmp;
     // A source is read as data, but git checks its symlinks out as symlinks,
     // and the loaders follow them. A PR preview pins an unreviewed PR head
     // (often a fork), so a symlink could make the Vercel build read files
-    // outside the source. No source uses them: refuse.
-    const links = fs.existsSync(root) ? symlinksUnder(root) : [];
+    // outside the source. No source uses them: refuse. Scan the whole
+    // checkout, not just `sub`, so a symlinked `sub` (or a parent of it) is
+    // caught too, whatever the sparse pattern let through.
+    const links = symlinksUnder(tmp);
     if (links.length) {
       throw new Error(`${repo}@${sha.slice(0, 12)}: symlinks are not allowed in a recipe source: `
-        + links.map((p) => path.posix.join(sub || ".", p.split(path.sep).join("/"))).join(", "));
+        + links.map((p) => p.split(path.sep).join("/")).join(", "));
     }
-    fs.renameSync(root, dest);
+    fs.renameSync(sub ? path.join(tmp, sub) : tmp, dest);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
