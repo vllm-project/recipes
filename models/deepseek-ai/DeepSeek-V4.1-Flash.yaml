@@ -46,11 +46,11 @@ model:
     # #61082), paged MXFP4 indexer (#58671) and Gluon sparse MLA (#53492) are on
     # main but not in 0.31.0, so AMD stays on the nightly image the AMD rows were
     # verified on; the MI355X pip tab is hidden in the variants below.
-    # The channel moved from rocm100 to rocm101 on Thu 4 Dec 2026: nightly-rocm100
-    # has not been rebuilt since 27 Nov, while nightly-rocm101 and the floating
-    # `nightly` tag are the same digest. Other AMD recipes in this repo use plain
-    # `nightly`, so drop the suffix here if the floating tag is preferred.
-    amd: "vllm/vllm-openai-rocm:nightly-rocm101"
+    # Pinned to the exact nightly the gfx942 rows were measured on rather than the
+    # floating tag, so a rebuild cannot silently change the image under the numbers.
+    # That image carries vllm-project/vllm#72065, which is what makes the mono launchers
+    # replay from cache instead of recompiling each large decode step.
+    amd: "vllm/vllm-openai-rocm:nightly-rocm101-f07ca06331e194be6b7ef56504f38a0f258535ee@sha256:9568bcda8769922d290d1f7430213e2cccf9dcd0f7cabc7c9e72135ca4d0656a"
   architecture: moe
   parameter_count: "552B"
   active_parameters: "8-16B"
@@ -304,6 +304,8 @@ strategy_overrides:
           - "--monokernel"
         extra_env:
           VLLM_USE_BREAKABLE_CUDAGRAPH: "0"
+          # The mono kernels compile on first use and replay from this cache afterwards.
+          FLYDSL_RUNTIME_CACHE_DIR: "/root/.cache/flydsl"
       mi325x:
         extra_args:
           - "--engram-config"
@@ -313,6 +315,8 @@ strategy_overrides:
           - "--monokernel"
         extra_env:
           VLLM_USE_BREAKABLE_CUDAGRAPH: "0"
+          # The mono kernels compile on first use and replay from this cache afterwards.
+          FLYDSL_RUNTIME_CACHE_DIR: "/root/.cache/flydsl"
       mi355x:
         extra_args:
           - "--engram-config"
@@ -902,7 +906,7 @@ guide: |
   This is the same pattern MI355X documents, where TP4 and TP2 are both listed
   as real choices rather than one being a fallback.
 
-  For TP2, pass `--tensor-parallel-size 2`.
+  For TP2, pass `--tensor-parallel-size 2` and lower three limits together: `--max-num-batched-tokens 8192`, `--max-num-seqs 16` and `--max-cudagraph-capture-size 512`. At TP2 the sparse-attention indexer allocates a batched-tokens by 1M fp8 logits buffer, and the defaults leave no room for it beside 145 GiB of resident weights. Those three values are what the InferenceX MI325X TP2 arm runs.
 
   MI325X is gfx942, which differs from gfx950 in two ways that matter. It has no
   FP4 MFMA, so the MXFP4 experts run through a Triton kernel and device memory is
