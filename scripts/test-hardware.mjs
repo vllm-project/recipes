@@ -14,15 +14,18 @@ import {
   hardwareInstall,
   hwPipOverride,
   isFeatureSupportedOnHardware,
+  isFrontendSupportedOnHardware,
   isModeSupported,
   isPipInstallAvailable,
   isPrecisionCompatible,
   multiNodeFloor,
   pickDefaultHardware,
   resolveCommand,
+  resolveFrontend,
   variantRunsOnHardware,
 } from "../src/lib/command-synthesis.js";
 import { resolveSelection } from "../src/lib/recipe-render.js";
+import { validatePresets } from "../src/lib/recipe-presets.js";
 
 const taxonomy = yaml.load(fs.readFileSync("taxonomy.yaml", "utf8"));
 const profiles = taxonomy.hardware_profiles;
@@ -152,16 +155,88 @@ test("a hardware's own pip command outranks the recipe-wide and platform default
   const variant = { hardware_overrides: { ironwood: { install: own } } };
   const docker_only = recipe({ model: { install: { pip: false } } });
 
-  // TPU has no pip tab, and a Docker-only recipe none anywhere; the command brings it back.
-  assert.equal(isPipInstallAvailable(recipe(), {}, ironwood, "ironwood"), false);
+  // The stock wheel has no TPU pip tab, and a Docker-only recipe none anywhere;
+  // a hardware's command brings it back (the TPU profiles carry their own).
+  const stockTpu = { ...ironwood, install: undefined };
+  assert.equal(isPipInstallAvailable(recipe(), {}, stockTpu, "ironwood"), false);
+  assert.equal(isPipInstallAvailable(recipe(), {}, ironwood, "ironwood"), true);
   assert.equal(isPipInstallAvailable(docker_only, {}, profiles.gb300, "gb300"), false);
   assert.equal(isPipInstallAvailable(docker_only, variant, ironwood, "ironwood"), true);
+  // The recipe's own install replaces the profile's.
   assert.deepEqual(hwPipOverride(hardwareInstall(docker_only, variant, ironwood, "ironwood")), own.pip);
   // Only on that hardware, and `pip: false` is not a command.
   assert.equal(isPipInstallAvailable(docker_only, variant, profiles.gb300, "gb300"), false);
   assert.equal(hwPipOverride({ pip: false }), null);
   // docker: false renders the bare command.
   assert.equal(computeDockerMeta(recipe(), variant, ironwood, "ironwood").dockerEnabled, false);
+});
+
+test("TPUs install vLLM-TorchTPU from PyPI on every TPU profile", () => {
+  for (const id of ["trillium", "ironwood"]) {
+    const pip = hwPipOverride(hardwareInstall(recipe(), {}, profiles[id], id));
+    assert.match(pip.command, /^uv venv --python 3\.12\n/);
+    assert.match(pip.command, /uv pip install vllm-torchtpu --torch-backend cpu$/);
+    assert.match(pip.note, /Python 3\.12/);
+    assert.match(hardwareInstall(recipe(), {}, profiles[id], id).docker.note, /vllm-project\/vllm-torchtpu/);
+  }
+});
+
+test("TPU Docker runs the vLLM-TorchTPU image and restates `vllm serve`", () => {
+  const tpu = (r = recipe(), variant = {}) => computeDockerMeta(r, variant, profiles.ironwood, "ironwood");
+  assert.equal(tpu().image, "vllm/vllm-torchtpu:latest");
+  assert.equal(tpu(recipe({ model: { model_id: "org/model", nightly_required: true } })).image, "vllm/vllm-torchtpu:nightly");
+  // A recipe's TPU pin still wins over the brand default, and NVIDIA-only pins don't reach TPU.
+  assert.equal(tpu(recipe({ model: { docker_image: { tpu: "vllm/vllm-torchtpu:v0.34.0" } } })).image, "vllm/vllm-torchtpu:v0.34.0");
+  assert.equal(tpu(recipe({ model: { docker_image: "vllm/vllm-openai:v0.18.0" } })).image, "vllm/vllm-torchtpu:latest");
+
+  const argv = ["vllm", "serve", "org/model", "--tensor-parallel-size", "8"];
+  const meta = tpu();
+  const shell = buildDockerRun({ command: argv.join(" "), env: { HF_TOKEN: "$HF_TOKEN" }, ...meta });
+  const docker = buildDockerArgv({ argv, env: { HF_TOKEN: "$HF_TOKEN" }, meta });
+  // The model id follows `vllm serve`, never the image directly.
+  assert.match(shell, /vllm\/vllm-torchtpu:latest \\\n {2}vllm serve org\/model \\\n {2}--tensor-parallel-size 8$/);
+  const at = docker.indexOf("vllm/vllm-torchtpu:latest");
+  assert.deepEqual(docker.slice(at + 1), argv);
+  // Host networking and privileged mode come once from the TPU flags; `-p` is
+  // meaningless under host networking.
+  assert.equal(shell.match(/--privileged/g).length, 1);
+  assert.equal(docker.filter((t) => t === "--privileged").length, 1);
+  assert.ok(shell.includes("--network host") && docker.includes("--network"));
+  assert.ok(!/ -p \d/.test(shell) && !docker.includes("-p"));
+  assert.ok(shell.includes("-v /dev/shm:/dev/shm") && docker.includes("/dev/shm:/dev/shm"));
+  // An explicit serve command in the recipe still wins.
+  const custom = { hardware_overrides: { ironwood: { docker_serve_command: "python -m vllm.entrypoints.openai.api_server --model" } } };
+  assert.equal(tpu(recipe(), custom).cmdPrefix, "python -m vllm.entrypoints.openai.api_server --model");
+  // Other hardware keeps the image's own entrypoint.
+  assert.equal(computeDockerMeta(recipe(), {}, profiles.gb300, "gb300").cmdPrefix, null);
+});
+
+test("Rust is gated off TPU: renderings use Python there and keep the pick elsewhere", () => {
+  const r = recipe({
+    hf_id: "org/model",
+    meta: { hardware: { ironwood: "supported", trillium: "supported" } },
+    model: { model_id: "org/model", base_args: [], base_env: {}, default_frontend: "rust" },
+  });
+  const env = (hw, frontend) => resolveCommand(r, "default", "single_node_tp", hw, [], strategies, taxonomy, [], 1, null, {}, null, null, frontend).env;
+  assert.equal(env("h200").VLLM_USE_RUST_FRONTEND, "1");
+  // Neither the recipe default nor an explicit pick reaches a TPU command.
+  assert.equal(env("ironwood").VLLM_USE_RUST_FRONTEND, undefined);
+  assert.equal(env("trillium", "rust").VLLM_USE_RUST_FRONTEND, undefined);
+  assert.equal(isFrontendSupportedOnHardware(taxonomy, "rust", profiles.ironwood, "ironwood"), false);
+  assert.equal(isFrontendSupportedOnHardware(taxonomy, "python", profiles.ironwood, "ironwood"), true);
+  assert.equal(isFrontendSupportedOnHardware(taxonomy, "rust", profiles.mi355x, "mi355x"), true);
+  assert.equal(resolveFrontend(r, "rust", taxonomy, {}, profiles.ironwood, "ironwood"), "python");
+  assert.equal(resolveFrontend(r, "rust", taxonomy, {}, profiles.h200, "h200"), "rust");
+  // Without a profile (promoted-checkpoint JSON, saved preference) nothing is gated.
+  assert.equal(resolveFrontend(r, "rust", taxonomy, {}), "rust");
+  // A page link asking for Rust on TPU renders Python and says so.
+  const { selection } = resolveSelection(r, new URLSearchParams("hardware=ironwood&frontend=rust"), strategies, taxonomy);
+  assert.equal(selection.frontend, "python");
+  assert.ok(selection.adjusted.some((a) => a.param === "frontend" && a.used === "python"));
+  // A TPU preset can't select Rust.
+  const withPreset = (hardware) => ({ ...r, presets: { p: { label: "P", hardware, select: { frontend: "rust" } } } });
+  assert.ok(validatePresets(withPreset("ironwood"), taxonomy, ["single_node_tp"]).some((e) => e.includes("doesn't run on ironwood")));
+  assert.deepEqual(validatePresets(withPreset("h200"), taxonomy, ["single_node_tp"]), []);
 });
 
 test("the schema takes a per-hardware pip command, and it must name the command", () => {

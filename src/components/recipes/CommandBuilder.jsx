@@ -8,7 +8,7 @@ import { replaceQuery } from "@/lib/url-state";
 import { Copy, Check, Terminal, Gauge, Sparkles, ChevronDown, Package, Info, Zap, Globe, Wrench, Brain, ExternalLink } from "lucide-react";
 import { checkpointLink } from "@/lib/checkpoint-link";
 import { HuggingFaceIcon, ModelScopeIcon } from "@/components/icons/PlatformLogos";
-import { hubPipInstall, maxVersion, resolveInstall, nvidiaNightlyPipInstall, isFeatureAllowedForVariant, restoreVariantDefaults, FEATURE_MUTEX, hardwareInstall, hwPipOverride, multiNodeFloor, resolveCommand, recommendStrategy, isPrecisionCompatible, isHardwareSupported, isVariantHardwareSupported, fitsSingleNode, isHardwareScalable, isKvStoreBrandSupported, variantRunsOnHardware, variantVramMinimumGb, pickFittingVariant, pickLinkedVariant, pickDefaultHardware, resolveSingleNodeTp, lastIntFlag, computeDockerMeta, dockerMetaForDevices, cu129DockerImage, LAST_CU129_RELEASE, buildDockerRun, resolveOmniCommand, pdPoolModes, pdPcpDeployment, pdPoolDefaultNodes, pdRoleParallelism, defaultModeFor, isModeSupported, isModeAllowedForVariant, resolveModeKey, isFeatureAllowedForStrategy, isFeatureSupportedOnHardware, isKvOffloadAllowedForStrategy, isKvOffloadSupportedForRecipe, isKvOffloadBrandSupported, isKvOffloadInstallable, isPipInstallAvailable, kvOffloadInstallSteps, resolveKvOffloadOption, strategyAllowsKvOffload, MAX_NODES, nodesForStrategy, isStrategyReachable, isStrategySupportedOnHardware, effectiveCompatibleStrategies, needsMultiNode, multiNodeUnavailable, resolveFrontend, isFrontendSupported, isDynamoSupportedOnHardware, smgUnsupportedReason, pdConnectorUnavailableReason, ascendPdUnavailableReason } from "@/lib/command-synthesis";
+import { hubPipInstall, maxVersion, resolveInstall, nvidiaNightlyPipInstall, isFeatureAllowedForVariant, restoreVariantDefaults, FEATURE_MUTEX, hardwareInstall, hwPipOverride, multiNodeFloor, resolveCommand, recommendStrategy, isPrecisionCompatible, isHardwareSupported, isVariantHardwareSupported, fitsSingleNode, isHardwareScalable, isKvStoreBrandSupported, variantRunsOnHardware, variantVramMinimumGb, pickFittingVariant, pickLinkedVariant, pickDefaultHardware, resolveSingleNodeTp, lastIntFlag, computeDockerMeta, dockerMetaForDevices, cu129DockerImage, LAST_CU129_RELEASE, buildDockerRun, resolveOmniCommand, pdPoolModes, pdPcpDeployment, pdPoolDefaultNodes, pdRoleParallelism, defaultModeFor, isModeSupported, isModeAllowedForVariant, resolveModeKey, isFeatureAllowedForStrategy, isFeatureSupportedOnHardware, isKvOffloadAllowedForStrategy, isKvOffloadSupportedForRecipe, isKvOffloadBrandSupported, isKvOffloadInstallable, isPipInstallAvailable, kvOffloadInstallSteps, resolveKvOffloadOption, strategyAllowsKvOffload, MAX_NODES, nodesForStrategy, isStrategyReachable, isStrategySupportedOnHardware, effectiveCompatibleStrategies, needsMultiNode, multiNodeUnavailable, resolveFrontend, isFrontendSupported, isFrontendSupportedOnHardware, isDynamoSupportedOnHardware, smgUnsupportedReason, pdConnectorUnavailableReason, ascendPdUnavailableReason } from "@/lib/command-synthesis";
 import { envToExports } from "@/lib/env-format";
 import { resolveOmniTasks, resolveOmniTaskForHardware } from "@/lib/omni-tasks";
 import { effectivePreset, matchingPresets, presetPoints, presetSelect, resolvePresetKey, withPreset } from "@/lib/recipe-presets";
@@ -852,7 +852,9 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
 
   // ── Derived ──
   const currentVariant = recipe.variants?.[variant] || recipe.variants?.default || {};
-  const effectiveFrontend = resolveFrontend(recipe, frontend, taxonomy, currentVariant);
+  // The stored pick survives a hardware switch; the hardware gate (Rust on
+  // TPU) applies only to what renders, so switching back restores it.
+  const effectiveFrontend = resolveFrontend(recipe, frontend, taxonomy, currentVariant, taxonomy.hardware_profiles?.[hwId], hwId);
   const effectiveFeatures = useMemo(
     () => features.filter((f) => recipe.features?.[f] && isFeatureAllowedForVariant(currentVariant, f)),
     [recipe, currentVariant, features]
@@ -3522,7 +3524,8 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
           <ConfigRow label="Frontend">
             <PillGroup>
               {Object.entries(taxonomy.frontends || {}).map(([id, fe]) => {
-                const supported = isFrontendSupported(recipe, id, currentVariant);
+                const onHardware = isFrontendSupportedOnHardware(taxonomy, id, hwProfile, hwId);
+                const supported = isFrontendSupported(recipe, id, currentVariant) && onHardware;
                 const required = result.frontendRequired || (isSmgGrpc ? "python" : null);
                 const active = required ? id === required : effectiveFrontend === id;
                 const disabled = !supported || (!!required && id !== required);
@@ -3532,7 +3535,9 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
                     active={active}
                     pressed={active}
                     disabled={disabled}
-                    title={!supported
+                    title={!onHardware
+                      ? `The ${fe.label} frontend isn't available on ${hwProfile.display_name || hwId}`
+                      : !supported
                       ? `The ${fe.label} frontend is unavailable for this configuration`
                       : disabled ? "This PD router uses the Python frontend." : undefined}
                     onClick={() => selectFrontend(id)}
@@ -3548,7 +3553,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
                 "The selected PD router uses native Python vLLM workers."
               ) : isSmgGrpc ? (
                 "The SMG-compatible gRPC servicer runs through vllm serve --grpc."
-              ) : isFrontendSupported(recipe, "rust", currentVariant) ? (
+              ) : isFrontendSupported(recipe, "rust", currentVariant) && isFrontendSupportedOnHardware(taxonomy, "rust", hwProfile, hwId) ? (
                 <>
                   The experimental Rust frontend can improve throughput and latency, especially under high concurrency.
                   {" "}Switch to Python if you encounter unsupported features or compatibility issues.
@@ -4262,7 +4267,7 @@ uv pip install -U vllm --torch-backend auto`;
   const defaultDockerCmd = `docker pull ${dockerImage}`;
   const dockerCmd = dockerCfg?.command || defaultDockerCmd;
   const defaultDockerNote = isTpu
-    ? "TPU builds are published by vllm-project/tpu-inference. See the Trillium and Ironwood tpu-recipes for pinned image tags and exact deployment flags."
+    ? "vLLM-TorchTPU image from vllm-project/vllm-torchtpu. See the Trillium and Ironwood tpu-recipes for tested image tags and deployment flags."
     : isXpu
       ? "Intel XPU image. The entrypoint initializes oneAPI automatically."
     : isNpu
@@ -4297,16 +4302,18 @@ uv pip install -U vllm --torch-backend auto`;
     installMode === "docker" &&
     (cudaMap ? dockerImage?.startsWith("vllm/") : !!cu129Image);
 
-  // TPU has no pip wheel — hide the pip tab regardless of recipe-wide overrides.
-  // Intel XPU is validated via the official `vllm-openai-xpu` Docker image;
-  // `hwInstall.pip: false` is the per-GPU form of the same statement. Only this
-  // hardware's own pip command brings the tab back.
+  // The stock vLLM wheel doesn't serve TPU — hide the pip tab regardless of
+  // recipe-wide overrides (the TPU profiles bring it back with the
+  // vLLM-TorchTPU package as their own pip command). Intel XPU is validated via
+  // the official `vllm-openai-xpu` Docker image; `hwInstall.pip: false` is the
+  // per-GPU form of the same statement. Only this hardware's own pip command
+  // brings the tab back.
   const effectivePipHidden = !hwPip && (pipHidden || isTpu || isXpu || hwInstall?.pip === false);
   const dockerLabel = isPpu ? "Docker (SAIL)" : isTpu ? "Docker (TPU)" : isXpu ? "Docker (XPU)" : isNpu ? "Docker (Ascend)" : isAmd ? "Docker (ROCm)" : isCpu ? "Docker (CPU)" : "Docker";
   const tabs = [
     !effectivePipHidden && {
       id: "pip",
-      label: isAmd ? "pip / uv (ROCm)" : isCpu ? "pip / uv (CPU)" : "pip / uv",
+      label: isAmd ? "pip / uv (ROCm)" : isCpu ? "pip / uv (CPU)" : isTpu ? "pip / uv (TPU)" : "pip / uv",
       code: pipCmd,
       note: pipNote,
     },

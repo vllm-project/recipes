@@ -234,7 +234,7 @@ export function renderCommand(recipe, variantKey, strategy, hwId, nodeCount, fea
   feats = feats.filter((f) => isFeatureAllowedForVariant(baseVariant, f));
   const applied = {
     features: feats, modes, kvOffload: kvOffload ?? selKv, nodeCount,
-    frontend: resolveFrontend(recipe, pick("frontend", sel.frontend, opts.frontend), taxonomy, baseVariant),
+    frontend: resolveFrontend(recipe, pick("frontend", sel.frontend, opts.frontend), taxonomy, baseVariant, taxonomy.hardware_profiles?.[hwId], hwId),
     pdRouter: pick("pd_router", sel.pd_router, opts.pdRouter) ?? null,
     dcp: pick("dcp", sel.dcp, opts.dcp) ?? null,
     pdConnector: pick("pd_connector", sel.pd_connector, opts.pdConnector) ?? null,
@@ -695,7 +695,7 @@ export function resolveSelection(recipe, query, strategies, taxonomy) {
   const features = linked.has("features")
     ? get("features").split(",").filter((f) => options.features.includes(f))
     : defaultFeaturesFor(recipe, hwId, variantKey);
-  const frontend = resolveFrontend(recipe, get("frontend") || undefined, taxonomy, variant);
+  const frontend = resolveFrontend(recipe, get("frontend") || undefined, taxonomy, variant, hwProfile, hwId);
 
   if ((recipe.meta?.tasks || []).includes("omni")) {
     const tasks = resolveOmniTasks(recipe);
@@ -878,7 +878,7 @@ export function resolveSelection(recipe, query, strategies, taxonomy) {
   note("kv_offload", kvReq || applied.unavailableKvOffload, applied.kvOffload || "off", pcpDeployment
     ? (pcpDeployment.router === "ascend" ? "not yet validated with Ascend PCP and direct Mooncake transfer" : "not yet validated with native PCP and NIXL")
     : "not available for this hardware and strategy");
-  note("frontend", get("frontend"), applied.frontend ?? frontend, "not supported by this recipe or variant");
+  note("frontend", get("frontend"), applied.frontend ?? frontend, "not supported by this recipe, variant or hardware");
   if (strategy === "pd_cluster" && rendering) note("pd_router", get("pd_router"), applied.pdRouter,
     rendering.router_unavailable_reason || (pcpDeployment
       ? "incompatible with the selected PCP deployment" : "not available for this hardware or configuration"));
