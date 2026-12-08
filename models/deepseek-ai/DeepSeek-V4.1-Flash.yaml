@@ -254,7 +254,9 @@ strategy_overrides:
       # MI300X is 192 GB a card, and the mono kernel's repacked tile-major weight copies
       # push TP4 over 0.90 x 192 GiB, so the engine fails at startup with "No available
       # memory for the cache blocks". SemiAnalysis's MI300X sweep (run 47614644644, job
-      # 145995437532) starts and serves at TP8. MI325X has 256 GB a card and keeps TP4.
+      # 145995437532) starts and serves at TP8, which is what this default and the MI300X
+      # prose both say. For high-concurrency TP4 on this card, pass TP4 without
+      # --monokernel and with cpu_offload true. MI325X has 256 GB a card and keeps TP4.
       mi300x: 8
       dgx_station_gb300: 1
     hardware_overrides:
@@ -704,15 +706,20 @@ guide: |
     0.31.0 adds the KV-offload fix ([vllm-project/vllm#57145](https://github.com/vllm-project/vllm/pull/57145))
     and the ROCm Engram host-memory gate ([vllm-project/vllm#57491](https://github.com/vllm-project/vllm/pull/57491)).
     The launch-day `deepseekv41-flash-0909` image is no longer needed.
-  - On AMD the Docker tab uses `vllm/vllm-openai-rocm:nightly-rocm100`, the ROCm 10.0
-    nightly the AMD rows were verified on. **MI355X needs it**: the TP2 command uses
-    `--monokernel` and the ROCm MXFP4 indexer, which are on `main` but not in 0.31.0,
-    so the Install block offers only Docker on MI355X. MI300X, MI325X and MI350X also
-    run from the ROCm pip wheel.
+  - On AMD the Docker tab uses `vllm/vllm-openai-rocm:nightly-rocm101`, the ROCm 10.1
+    nightly the AMD rows were verified on. The channel moved from `rocm100` on
+    4 Dec 2026 because that tag has not been rebuilt since 27 Nov. **MI355X, MI300X
+    and MI325X need Docker only**: their commands use `--monokernel` and, on MI355X,
+    the ROCm MXFP4 indexer, which are on `main` but not in the 0.31.0 wheel, so the
+    Install block offers no pip tab for those three SKUs. MI350X still runs from the
+    ROCm pip wheel.
   - The Rust OpenAI frontend is selected by default in the command builder. Switch
     to Python if you encounter unsupported features or compatibility issues.
   - Expect a long first load: `VLLM_ENGINE_READY_TIMEOUT_S=3600` is set for that reason.
-  - On AMD, the generated command sets `VLLM_USE_BREAKABLE_CUDAGRAPH=1`. DeepSeek-V4.1-Flash does not support `torch.compile`, and the ROCm sparse SWA backend only supports uniform-batch CUDA graphs. Without breakable CUDA graphs, default `FULL_AND_PIECEWISE` dies at capture.
+  - On AMD, the generated command sets `VLLM_USE_BREAKABLE_CUDAGRAPH=1`, except on gfx942
+    (MI300X and MI325X), where it sets `VLLM_USE_BREAKABLE_CUDAGRAPH=0` with
+    `--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'`, because `--monokernel`
+    only takes the mono path inside a captured decode step on those cards., and the ROCm sparse SWA backend only supports uniform-batch CUDA graphs. Without breakable CUDA graphs, default `FULL_AND_PIECEWISE` dies at capture.
   - On AMD, the generated command passes `--moe-backend aiter` rather than naming a kernel. Naming `aiter_triton_mxfp4_bf16` pins the Triton W4A16 `_moe_gemm_a16w4` kernel; the plain name lets vLLM select the Composable Kernel a8w4 experts, used in the MI355X benchmark below. It also sets `AITER_TRITON_LOG_LEVEL=ERROR` to drop AITER's per-call "Gluon unavailable" warning, which is constant on gfx950 and dominated the server log.
   - On MI355X, **Tensor Parallel** inherits vLLM's scheduler limits. Tune `--max-num-seqs` for your traffic and memory budget if needed. The benchmark configuration below records an explicit limit for reproducibility.
   - On AMD, ticking **Speculative decoding** also sets `enable_adaptive_verification:false`. vLLM currently refuses the true flag: `DeepseekV41IndexerBackend.supports_device_cpu_query_lens_mismatch()` is False, and `DeepseekV41ROCMAiterSparseSWABackend` reports `UNIFORM_BATCH` rather than `ALWAYS`. DSpark still drafts 5 tokens per round.
@@ -836,10 +843,19 @@ guide: |
 
   ## MI300X Tensor Parallel
 
-  On MI300X, **Tensor Parallel** takes the recipe default of **TP4** with the
-  Engram tables offloaded to pinned host memory
-  (`--engram-config '{"cpu_offload":true}'`). At TP4 the resident weights are
-  roughly 81 GiB per rank, which leaves a healthy KV pool on a 192 GB card.
+  On MI300X, the recipe default is **TP8** with the Engram tables resident
+  (`--engram-config '{"cpu_offload":false}'`) and `--monokernel` on. At TP8 the
+  tables fit beside the resident weights on a 192 GB card, which is what lets
+  `--monokernel` run: measured on 8x MI300X it gives 2.16x at concurrency 1
+  (5.80 ms against 12.50 ms) and 1.71x at concurrency 4, with GSM8K strict 0.9234
+  against 0.9280 without it, inside one standard error.
+
+  **TP4 with `--monokernel` does not fit on this SKU.** The mono kernel's repacked
+  tile-major weight copies push TP4 past 0.90 x 192 GiB and the engine refuses to
+  start. For high-concurrency TP4 on MI300X, pass
+  `--tensor-parallel-size 4 --engram-config '{"cpu_offload":true}'` and leave
+  `--monokernel` off, which is the arm that leaves roughly 81 GiB per rank of
+  resident weights and a healthy KV pool.
 
   **TP2 does not fit on this SKU.** At TP2 the offloaded weights rise to roughly
   145 GiB per rank, and a measured run reported
@@ -873,6 +889,19 @@ guide: |
   81 GiB per rank of resident weights at TP4 and roughly 145 GiB at TP2; TP2
   fits but leaves the smallest KV pool of any arm in this recipe, so TP4 is the
   default here rather than the TP2 that MI355X uses on its larger 288 GiB card.
+
+  There are two best-recipe regimes on this card, and they answer different
+  traffic shapes.
+
+  **Throughput, c32 to c64:** the default TP4, with
+  `--engram-config '{"cpu_offload":true}'` and `--monokernel` on.
+
+  **Low latency and high interactivity, c1 to c16:** TP8 with
+  `--tensor-parallel-size 8 --engram-config '{"cpu_offload":false}'` and
+  `--monokernel`, which keeps the Engram tables resident across 8x 256 GB cards.
+  This is the same pattern MI355X documents, where TP4 and TP2 are both listed
+  as real choices rather than one being a fallback.
+
   For TP2, pass `--tensor-parallel-size 2`.
 
   MI325X is gfx942, which differs from gfx950 in two ways that matter. It has no
