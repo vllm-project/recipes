@@ -50,6 +50,8 @@
 // preset therefore renders exactly as before, and Baseline drops the lane's
 // topology together with its flags.
 
+import { hardwareKeyedValue } from "./hardware-keys.js";
+
 export const BASELINE = "baseline";
 const ROLES = ["prefill", "decode"];
 
@@ -420,6 +422,9 @@ export function validatePresets(recipe, taxonomy, strategyIds, kvStoreIds = [], 
       if (s.frontend !== undefined) {
         if (!frontends.includes(s.frontend)) errors.push(`${at}.frontend: unknown frontend "${s.frontend}"`);
         else if (recipe.model?.[`${s.frontend}_frontend`] === "unsupported") errors.push(`${at}.frontend: ${s.frontend} is unsupported by this recipe`);
+        else if (hardwareKeyedValue(taxonomy?.frontends?.[s.frontend]?.hardware, taxonomy?.hardware_profiles?.[p.hardware], p.hardware) === "unsupported") {
+          errors.push(`${at}.frontend: ${s.frontend} doesn't run on ${p.hardware}`);
+        }
       }
       for (const [f, v] of Object.entries(s.features || {})) {
         const feat = recipe.features?.[f];

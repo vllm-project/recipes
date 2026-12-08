@@ -1,5 +1,6 @@
 import { applyPresetArgOps, effectivePreset, toggleOwnedFlags, matchingPresets, presetImage, presetPoints, resolvePresetKey, withPreset } from "./recipe-presets.js";
 import { isEnvPassthrough } from "./env-format.js";
+import { hardwareKeyedValue, normalizeGeneration } from "./hardware-keys.js";
 
 /**
  * Core command synthesis: Recipe + Variant + Strategy + Hardware + Features → vllm serve command.
@@ -22,7 +23,9 @@ const NVL4_HW_IDS = new Set(["gb200", "gb300", "vr200"]);
 // Serving frontends are defined once in `taxonomy.frontends` (label + the env
 // each one sets). Python is the baseline every recipe can fall back to; any
 // other frontend can be opted out per recipe with
-// `model.<frontend>_frontend: unsupported` (e.g. `rust_frontend`).
+// `model.<frontend>_frontend: unsupported` (e.g. `rust_frontend`), and per
+// hardware with the frontend's own `hardware` map (e.g. Rust on TPU, whose
+// vLLM-TorchTPU builds carry no vllm-rs binary).
 export const FALLBACK_FRONTEND = "python";
 
 export function isFrontendSupported(recipe, frontend, variant = {}) {
@@ -32,14 +35,28 @@ export function isFrontendSupported(recipe, frontend, variant = {}) {
   );
 }
 
+/**
+ * Hardware gate of a frontend: `taxonomy.frontends.<id>.hardware`, a map in
+ * the variant-`tp` keyspace (exact id > generation > brand > `default`) where
+ * `unsupported` means no install path on that hardware runs the frontend.
+ * Python is the fallback and is never gated. Without a profile, true.
+ */
+export function isFrontendSupportedOnHardware(taxonomy, frontend, hwProfile, hwProfileId = null) {
+  if (frontend === FALLBACK_FRONTEND || !hwProfile) return true;
+  return hardwareKeyedValue(taxonomy?.frontends?.[frontend]?.hardware, hwProfile, hwProfileId) !== "unsupported";
+}
+
 // Resolve the frontend a command is rendered for: the requested one (URL,
 // saved state, pill click), else the recipe's `default_frontend`, falling back
-// to Python when that frontend is unknown to the taxonomy or unsupported by the
-// recipe — so a stale `?frontend=rust` link can never emit a broken command.
-export function resolveFrontend(recipe, frontend, taxonomy, variant = {}) {
+// to Python when that frontend is unknown to the taxonomy, unsupported by the
+// recipe or, given a hardware profile, unavailable on that hardware — so a
+// stale `?frontend=rust` link can never emit a broken command.
+export function resolveFrontend(recipe, frontend, taxonomy, variant = {}, hwProfile = null, hwProfileId = null) {
   const wanted = frontend || recipe.model?.default_frontend;
   if (!wanted || !taxonomy?.frontends?.[wanted]) return FALLBACK_FRONTEND;
-  return isFrontendSupported(recipe, wanted, variant) ? wanted : FALLBACK_FRONTEND;
+  return isFrontendSupported(recipe, wanted, variant)
+    && isFrontendSupportedOnHardware(taxonomy, wanted, hwProfile, hwProfileId)
+    ? wanted : FALLBACK_FRONTEND;
 }
 
 export function resolveInstall(recipe, variant = {}) {
@@ -84,17 +101,6 @@ export function restoreVariantDefaults(features, previousVariant, defaults, pres
 }
 
 /**
- * Normalize gpu_generation to a single string for hardware_overrides lookup.
- */
-function normalizeGeneration(gen) {
-  if (Array.isArray(gen)) {
-    // ada/blackwell consumer cards → use first
-    return gen[0];
-  }
-  return gen;
-}
-
-/**
  * Auto-fit TP for single_node_tp: binary — TP=1 when the weights fit on a
  * single GPU, otherwise fan out to the full node (TP=gpu_count). Skips
  * intermediate sizes (TP=2/4) intentionally: on a multi-GPU node users
@@ -105,21 +111,6 @@ function normalizeGeneration(gen) {
 function autoFitTp(vramMinGb, perGpuVram, gpuCount) {
   if (!vramMinGb || !perGpuVram || perGpuVram <= 0) return gpuCount;
   return vramMinGb <= perGpuVram ? 1 : gpuCount;
-}
-
-/**
- * Resolve a hardware-keyed map: exact GPU id > generation > brand (lowercase)
- * > `default`. The first key present wins; undefined when none match. Shared
- * by variant `tp` maps and `strategy_hardware` gates.
- */
-function hardwareKeyedValue(map, hwProfile, hwProfileId) {
-  if (!map || typeof map !== "object") return undefined;
-  const gen = normalizeGeneration(hwProfile?.generation || hwProfile?.gpu_generation);
-  const brand = typeof hwProfile?.brand === "string" ? hwProfile.brand.toLowerCase() : null;
-  return (hwProfileId != null ? map[hwProfileId] : undefined)
-    ?? (gen ? map[gen] : undefined)
-    ?? (brand ? map[brand] : undefined)
-    ?? map.default;
 }
 
 /**
@@ -923,9 +914,10 @@ export function kvOffloadInstallSteps(option) {
 /**
  * Whether the pip install path exists for this recipe on this hardware:
  * recipe-wide `model.install.pip: false`, a per-GPU `install.pip: false`
- * (variant or recipe `hardware_overrides`), or a backend with no pip wheel
- * (TPU, XPU) hide it, unless this hardware's install block names its own pip
- * command, which is more specific than all of those. Shared by the builder's
+ * (variant or recipe `hardware_overrides`), or a backend the stock vLLM wheel
+ * doesn't serve (TPU, XPU) hide it, unless this hardware's install block names
+ * its own pip command, which is more specific than all of those. The TPU
+ * profiles name one (the vLLM-TorchTPU package). Shared by the builder's
  * install tabs and the KV Offload gate below.
  */
 export function isPipInstallAvailable(recipe, variant, hwProfile, hwProfileId) {
@@ -1392,18 +1384,19 @@ export function computeDockerMeta(recipe, variant, hwProfile, hwId = null, taxon
   // swap the brand defaults to nightly tags so the Install block matches the
   // nightly pip wheel that's also being rendered. vLLM publishes `:nightly`
   // for all three brand repos; NVIDIA's is CUDA 13 only (see
-  // `cu129DockerImage`).
+  // `cu129DockerImage`). TPUs serve through vLLM-TorchTPU, whose
+  // `vllm/vllm-torchtpu` image replaced `vllm/vllm-tpu` (vLLM JAX).
   const nightlyRequired = recipe.model?.nightly_required === true;
   const DEFAULT_IMAGE = nightlyRequired
     ? {
         nvidia: "vllm/vllm-openai:nightly",
         amd: "vllm/vllm-openai-rocm:nightly",
-        tpu: "vllm/vllm-tpu:nightly",
+        tpu: "vllm/vllm-torchtpu:nightly",
       }
     : {
         nvidia: "vllm/vllm-openai:latest",
         amd: "vllm/vllm-openai-rocm:latest",
-        tpu: "vllm/vllm-tpu:latest",
+        tpu: "vllm/vllm-torchtpu:latest",
         intel: "vllm/vllm-openai-cpu:latest-x86_64",
       };
   const isAmd = hwProfile?.brand === "AMD";
@@ -1429,8 +1422,11 @@ export function computeDockerMeta(recipe, variant, hwProfile, hwId = null, taxon
 
   // Images whose entrypoint is not `vllm serve` (NVIDIA-base community builds
   // run nvidia_entrypoint.sh, which execs the first CMD token) need the serve
-  // command restated in CMD, or the model id is executed as a path.
-  const exactCmdPrefix = exact?.docker_serve_command ?? generation?.docker_serve_command;
+  // command restated in CMD, or the model id is executed as a path. No TPU
+  // image serves on its own: vllm/vllm-torchtpu's default command is a shell,
+  // and vllm/vllm-tpu's entrypoint execs its arguments.
+  const exactCmdPrefix = exact?.docker_serve_command ?? generation?.docker_serve_command
+    ?? (isTpu ? "vllm serve" : null);
   const cmdPrefix = typeof exactCmdPrefix === "string" && exactCmdPrefix.trim()
     ? exactCmdPrefix.trim()
     : null;
@@ -1596,7 +1592,7 @@ function servedPort(tokens, fallback = 8000) {
 // `extraFlags` are runtime flags a component needs on top of the GPU ones
 // (a PD KV connector's RDMA device and locked-memory limit).
 export function buildDockerRun(options) {
-  const { command, env, image, gpuFlags, port = null, isNpu = false, isPpu = false, cmdPrefix = null, setupCommand = null, hostNetwork = false, shmSize = "16g", cacheMount = "~/.cache/huggingface:/root/.cache/huggingface" } = options;
+  const { command, env, image, gpuFlags, port = null, isNpu = false, isPpu = false, isTpu = false, cmdPrefix = null, setupCommand = null, hostNetwork = false, shmSize = "16g", cacheMount = "~/.cache/huggingface:/root/.cache/huggingface" } = options;
   const extraFlags = dockerWorkerFlags(options, options.extraFlags || []);
   const envFlags = Object.entries(env || {})
     .map(([k, v]) => isEnvPassthrough(k, v) ? `-e ${k}` : `-e ${k}=${v}`)
@@ -1617,12 +1613,15 @@ export function buildDockerRun(options) {
     : "";
   const serveBody = command.replace(/^vllm serve \S+\s*\\?\n?\s*/, "");
   // Ascend uses host networking and an explicit shm size; `-p` is a no-op
-  // under `--net=host` and hid the required `--shm-size` on 950PR.
+  // under `--net=host` and hid the required `--shm-size` on 950PR. TPU's
+  // device flags already carry `--privileged --network host`.
   const pubPort = port ?? servedPort(serveBody.split(/\s+/));
   const runtimeFlags = isPpu
     ? "--network host --ipc host --privileged --init --ulimit memlock=-1:-1 --security-opt seccomp=unconfined"
     : isNpu
     ? `--privileged --net=host ${options.ipc === "host" ? "--ipc=host" : `--shm-size=${shmSize || "16g"}`}`
+    : isTpu
+    ? "--ipc=host"
     : `--privileged --ipc=host ${hostNetwork ? "--network host" : `-p ${pubPort}:${pubPort}`}`;
   const gpuPrefix = gpuFlags ? ` ${gpuFlags} \\\n  ` : " ";
   const base = `${prereq}docker run${gpuPrefix}${runtimeFlags} \\${extraFlags.length ? `\n  ${extraFlags.join(" ")} \\` : ""}
@@ -1655,6 +1654,8 @@ export function buildDockerArgv({ argv, env, meta, port = null, hostNetwork = fa
     ? ["--network", "host", "--ipc", "host", "--privileged", "--init", "--ulimit", "memlock=-1:-1", "--security-opt", "seccomp=unconfined"]
     : meta.isNpu
     ? ["--privileged", "--net=host", ...(meta.ipc === "host" ? ["--ipc=host"] : ["--shm-size", meta.shmSize || "16g"])]
+    : meta.isTpu
+    ? ["--ipc=host"]
     : ["--privileged", "--ipc=host", ...(hostNetwork ? ["--network", "host"] : ["-p", `${pubPort}:${pubPort}`])];
   const base = [
     "docker", "run",
@@ -2919,7 +2920,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
       // The SMG-compatible gRPC servicer only runs on the Python frontend.
       env.VLLM_USE_RUST_FRONTEND = "0";
     } else {
-      Object.assign(env, taxonomy.frontends?.[resolveFrontend(recipe, frontend, taxonomy, variant)]?.env);
+      Object.assign(env, taxonomy.frontends?.[resolveFrontend(recipe, frontend, taxonomy, variant, hwProfile, hwProfileId)]?.env);
     }
     // An explicit hub is authoritative even if an older recipe sets the env.
     Object.assign(env, hub?.env);

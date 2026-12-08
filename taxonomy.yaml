@@ -365,22 +365,38 @@ hardware_profiles:
   # `restricted: true` hides these from the hardware picker unless the recipe
   # explicitly lists them in `meta.hardware` — TPU support requires a separate
   # vLLM build and is only declared on the recipes that have been validated.
+  #
+  # TPUs serve through vLLM-TorchTPU (vllm-project/vllm-torchtpu), the PyTorch
+  # TPU platform plugin; its `vllm-torchtpu` PyPI package brings the vLLM
+  # release it is built against, so the pip tab drops the recipe's vLLM floor.
+  # The default Docker image (`vllm/vllm-torchtpu`) is set in
+  # `computeDockerMeta`, so a recipe's `docker_image.tpu` pin still wins. A
+  # recipe's own `hardware_overrides.<tpu id>.install` replaces this block.
   trillium:
     brand: Google
     generation: tpu
     display_name: "TPU v6e (Trillium)"
-    description: "Google Cloud TPU v6e Trillium · 32 GB HBM/chip · served via vLLM TPU"
+    description: "Google Cloud TPU v6e Trillium · 32 GB HBM/chip · served via vLLM TorchTPU"
     gpu_count: 8
     vram_gb: 256
     multi_node: false
     restricted: true
+    install: &torchtpu_install
+      pip:
+        command: |-
+          uv venv --python 3.12
+          source .venv/bin/activate
+          uv pip install vllm-torchtpu --torch-backend cpu
+        note: "vLLM-TorchTPU from PyPI, for Python 3.12 on a Cloud TPU VM. It installs the vLLM release it is built against, with CPU-only torch wheels; the host also needs `libibverbs1`."
+      docker:
+        note: "vLLM-TorchTPU image from vllm-project/vllm-torchtpu. `:latest` is the newest release; pin a release tag (`vX.Y.Z`) to reproduce a deployment."
 
   ironwood:
     brand: Google
     generation: tpu
     # The picker shows the category name; the description keeps the generation.
     display_name: "TPU7x"
-    description: "Google Cloud TPU v7 Ironwood · 206 GB HBM3e/chip (96 GiB per TensorCore) · served via vLLM TPU"
+    description: "Google Cloud TPU v7 Ironwood · 206 GB HBM3e/chip (96 GiB per TensorCore) · served via vLLM TorchTPU"
     # One TPU v7x host: 4 dual-TensorCore chips = 8 devices, 824 GB HBM.
     # TP sizing and node counts come out in hosts (a 2x2x4 slice = 4 nodes,
     # 16 chips, 32 devices). chips_per_node drives the header's chip count
@@ -392,6 +408,7 @@ hardware_profiles:
     slice_topology: "2x2x{n}"
     multi_node: false
     restricted: true
+    install: *torchtpu_install
 
   # ── Intel Xeon CPU ──
   xeon6:
@@ -642,16 +659,23 @@ strategies:
   - pd_cluster
 
 # Frontends — options for the command builder's "Frontend" row (pill order =
-# key order). Each is `{ label, env? }`: synthesis merges the selected
+# key order). Each is `{ label, env?, hardware? }`: synthesis merges the selected
 # frontend's `env` into every rendered command (head, workers, PD roles, Docker
 # `-e`). `python` is the baseline: it is what a recipe gets when it sets no
 # `model.default_frontend`, and what synthesis falls back to when a recipe opts
-# a frontend out with `model.<id>_frontend: unsupported` (e.g. `rust_frontend`).
+# a frontend out with `model.<id>_frontend: unsupported` (e.g. `rust_frontend`)
+# or the frontend's `hardware` map rules it out on the selected hardware.
 frontends:
   rust:
     label: "Rust"
     env:
       VLLM_USE_RUST_FRONTEND: "1"
+    # `hardware` (exact id > generation > brand > `default`): `unsupported`
+    # where no install path carries the frontend. vLLM-TorchTPU's
+    # PyPI package is pure Python and its images build vllm-rs only with
+    # BUILD_VLLM_RS=true, so TPUs serve with Python.
+    hardware:
+      tpu: unsupported
   python:
     label: "Python"
 
