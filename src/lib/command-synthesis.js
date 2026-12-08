@@ -1,5 +1,6 @@
 import { applyPresetArgOps, effectivePreset, toggleOwnedFlags, matchingPresets, presetImage, presetPoints, resolvePresetKey, withPreset } from "./recipe-presets.js";
 import { isEnvPassthrough } from "./env-format.js";
+import { hardwareKeyedValue, normalizeGeneration } from "./hardware-keys.js";
 
 /**
  * Core command synthesis: Recipe + Variant + Strategy + Hardware + Features → vllm serve command.
@@ -100,17 +101,6 @@ export function restoreVariantDefaults(features, previousVariant, defaults, pres
 }
 
 /**
- * Normalize gpu_generation to a single string for hardware_overrides lookup.
- */
-function normalizeGeneration(gen) {
-  if (Array.isArray(gen)) {
-    // ada/blackwell consumer cards → use first
-    return gen[0];
-  }
-  return gen;
-}
-
-/**
  * Auto-fit TP for single_node_tp: binary — TP=1 when the weights fit on a
  * single GPU, otherwise fan out to the full node (TP=gpu_count). Skips
  * intermediate sizes (TP=2/4) intentionally: on a multi-GPU node users
@@ -121,21 +111,6 @@ function normalizeGeneration(gen) {
 function autoFitTp(vramMinGb, perGpuVram, gpuCount) {
   if (!vramMinGb || !perGpuVram || perGpuVram <= 0) return gpuCount;
   return vramMinGb <= perGpuVram ? 1 : gpuCount;
-}
-
-/**
- * Resolve a hardware-keyed map: exact GPU id > generation > brand (lowercase)
- * > `default`. The first key present wins; undefined when none match. Shared
- * by variant `tp` maps and `strategy_hardware` gates.
- */
-function hardwareKeyedValue(map, hwProfile, hwProfileId) {
-  if (!map || typeof map !== "object") return undefined;
-  const gen = normalizeGeneration(hwProfile?.generation || hwProfile?.gpu_generation);
-  const brand = typeof hwProfile?.brand === "string" ? hwProfile.brand.toLowerCase() : null;
-  return (hwProfileId != null ? map[hwProfileId] : undefined)
-    ?? (gen ? map[gen] : undefined)
-    ?? (brand ? map[brand] : undefined)
-    ?? map.default;
 }
 
 /**

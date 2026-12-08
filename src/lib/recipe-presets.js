@@ -50,6 +50,8 @@
 // preset therefore renders exactly as before, and Baseline drops the lane's
 // topology together with its flags.
 
+import { hardwareKeyedValue } from "./hardware-keys.js";
+
 export const BASELINE = "baseline";
 const ROLES = ["prefill", "decode"];
 
@@ -367,17 +369,6 @@ export function applyPresetArgOps(args, ops, editOnly, missing) {
 
 // ── Validation ──────────────────────────────────────────────────────────────
 
-// `taxonomy.frontends.<id>.hardware` for one profile: exact id > generation >
-// brand > `default`, as command-synthesis resolves it (not imported here,
-// since command-synthesis imports this module).
-function frontendHardwareState(taxonomy, frontend, hwId) {
-  const map = taxonomy?.frontends?.[frontend]?.hardware;
-  const profile = taxonomy?.hardware_profiles?.[hwId];
-  if (!map || !profile) return undefined;
-  const gen = Array.isArray(profile.generation) ? profile.generation[0] : profile.generation;
-  return map[hwId] ?? (gen ? map[gen] : undefined) ?? (profile.brand ? map[profile.brand.toLowerCase()] : undefined) ?? map.default;
-}
-
 /** Build-time checks the JSON Schema can't express. Returns error strings. */
 // `pdConnectors` is pd_cluster.yaml's `connectors` map (select.pd_connector).
 export function validatePresets(recipe, taxonomy, strategyIds, kvStoreIds = [], pdConnectors = {}) {
@@ -431,7 +422,9 @@ export function validatePresets(recipe, taxonomy, strategyIds, kvStoreIds = [], 
       if (s.frontend !== undefined) {
         if (!frontends.includes(s.frontend)) errors.push(`${at}.frontend: unknown frontend "${s.frontend}"`);
         else if (recipe.model?.[`${s.frontend}_frontend`] === "unsupported") errors.push(`${at}.frontend: ${s.frontend} is unsupported by this recipe`);
-        else if (frontendHardwareState(taxonomy, s.frontend, p.hardware) === "unsupported") errors.push(`${at}.frontend: ${s.frontend} doesn't run on ${p.hardware}`);
+        else if (hardwareKeyedValue(taxonomy?.frontends?.[s.frontend]?.hardware, taxonomy?.hardware_profiles?.[p.hardware], p.hardware) === "unsupported") {
+          errors.push(`${at}.frontend: ${s.frontend} doesn't run on ${p.hardware}`);
+        }
       }
       for (const [f, v] of Object.entries(s.features || {})) {
         const feat = recipe.features?.[f];
