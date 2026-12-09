@@ -149,7 +149,8 @@ test("native and Dynamo selections retain their existing behavior", () => {
 test("Dynamo workers use Dynamo parser flags for tool calling and reasoning", () => {
   const model = read("models/moonshotai/Kimi-K3.yaml");
   const dynamo = resolve({ model, router: "dynamo" });
-  const native = resolve({ model, router: "vllm" });
+  const nativeRust = resolve({ model, router: "vllm" });
+  const nativePython = resolve({ model, router: "vllm", frontend: "python" });
   for (const role of ["prefill", "decode"]) {
     const argv = dynamo[role].argv;
     assert.equal(flag(argv, "--dyn-tool-call-parser"), "kimi_k3");
@@ -157,9 +158,12 @@ test("Dynamo workers use Dynamo parser flags for tool calling and reasoning", ()
     assert.equal(flag(argv, "--dyn-reasoning-parser"), "kimi_k3");
     assert.ok(!argv.includes("--enable-auto-tool-choice"));
     assert.ok(!argv.includes("--tool-call-parser"));
-    assert.ok(native[role].argv.includes("--enable-auto-tool-choice"));
-    assert.equal(flag(native[role].argv, "--tool-call-parser"), "kimi_k3");
-    assert.ok(!native[role].argv.includes("--dyn-tool-call-parser"));
+    assert.ok(!nativeRust[role].argv.includes("--enable-auto-tool-choice"));
+    assert.equal(flag(nativeRust[role].argv, "--tool-call-parser"), "kimi_k3");
+    assert.ok(!nativeRust[role].argv.includes("--dyn-tool-call-parser"));
+    assert.ok(nativePython[role].argv.includes("--enable-auto-tool-choice"));
+    assert.equal(flag(nativePython[role].argv, "--tool-call-parser"), "kimi_k3");
+    assert.ok(!nativePython[role].argv.includes("--dyn-tool-call-parser"));
   }
   const withoutFeatures = resolve({ model, router: "dynamo", features: [] });
   assert.ok(!withoutFeatures.prefill.argv.includes("--dyn-tool-call-parser"));
