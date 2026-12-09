@@ -6,6 +6,12 @@ export const CLIENT_ENDPOINT_PATTERN = "^/(?!/)[A-Za-z0-9._~/-]*$";
 export const CLIENT_RESERVED_BENCHMARK_ARG_PATTERN = "^(?:--(?:model|host|port|endpoint|backend|base[-_]url|dataset(?:[-_]name)?)(?:[=\\s]|$)|-m)";
 const RESERVED_BENCHMARK_ARG_RE = new RegExp(CLIENT_RESERVED_BENCHMARK_ARG_PATTERN);
 
+function singleEngineFlag(result, flag) {
+  const argv = (result?.singleEnginePool ?? result?.single_engine_pool)?.serve_argv;
+  const index = argv?.findLastIndex((arg) => arg === flag || arg.startsWith(flag + "=")) ?? -1;
+  if (index >= 0) return argv[index] === flag ? argv[index + 1] : argv[index].slice(flag.length + 1);
+}
+
 /** Preserve the builder's existing client routing, including routerless KV. */
 export function resolveClientTarget(result, endpoints = {}) {
   const deployType = result?.deployType ?? result?.deploy_type;
@@ -14,7 +20,7 @@ export function resolveClientTarget(result, endpoints = {}) {
   const routed = isPd || hasKvRouter;
   const hostKey = routed ? "ROUTER_HOST" : deployType === "multi_node" ? "HEAD_IP" : "VLLM_HOST";
   const portKey = routed ? "ROUTER_PORT" : "VLLM_PORT";
-  const defaultPort = result?.router?.port ?? (isPd ? 30000 : hasKvRouter ? 30080 : 8000);
+  const defaultPort = result?.router?.port ?? singleEngineFlag(result, "--port") ?? (isPd ? 30000 : hasKvRouter ? 30080 : 8000);
   return {
     hostKey,
     portKey,
@@ -55,8 +61,12 @@ export function renderRecipeClients(recipe, variantKey, result, endpoints = {}) 
   const client = recipe.client;
   if (!client || (recipe.meta?.tasks || []).includes("omni")) return null;
   const target = resolveClientTarget(result, endpoints);
-  const modelId = recipe.variants?.[variantKey]?.model_id || recipe.model?.model_id || "model";
+  const modelId = resolveClientModelId(recipe, variantKey, result);
   return renderJsonClient({ client, modelId, ...target });
+}
+
+export function resolveClientModelId(recipe, variantKey, result) {
+  return singleEngineFlag(result, "--served-model-name") || recipe.variants?.[variantKey]?.model_id || recipe.model?.model_id || "model";
 }
 
 /** Format a declared client using the selected checkpoint and deployment target. */

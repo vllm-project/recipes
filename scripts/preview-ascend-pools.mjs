@@ -9,10 +9,11 @@ import yaml from "js-yaml";
 import { ROOT, loadLock, loadSources } from "./lib/content-sources.mjs";
 
 const mode = process.argv[2] || "dev";
-if (!["dev", "build", "test"].includes(mode)) throw new Error("Expected dev, build or test");
+if (!["dev", "build", "test", "site-api"].includes(mode)) throw new Error("Expected dev, build, test or site-api");
 const { defaultChannel, channels } = loadSources();
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "recipes-ascend-pools-"));
-const channel = mode === "test" ? path.basename(tmp) : "ascend-pool-examples";
+// The deployed server also resolves selections from the default channel.
+const channel = mode === "site-api" ? defaultChannel : mode === "test" ? path.basename(tmp) : "ascend-pool-examples";
 const content = path.join(ROOT, ".content", channel);
 const sources = {
   ...channels[defaultChannel],
@@ -33,13 +34,16 @@ try {
   fs.writeFileSync(env.RECIPES_SOURCES, yaml.dump({ default_channel: channel, channels: { [channel]: sources } }));
   fs.writeFileSync(path.join(tmp, "sources.lock.json"), JSON.stringify({ [channel]: loadLock()[defaultChannel] }));
   const steps = [
-    ["scripts/sync-sources.mjs"],
+    ...(mode === "site-api" ? [] : [["scripts/sync-sources.mjs"]]),
     ["scripts/assemble-content.mjs", "--strict"],
     ["scripts/build-recipes-api.mjs"],
-    mode === "test" ? ["--test", ...fs.readdirSync(path.join(ROOT, "scripts"))
-      .filter((file) => file.startsWith("test-ascend-pool") && file.endsWith(".mjs")).sort().map((file) => "scripts/" + file)] :
-      [createRequire(import.meta.url).resolve("next/dist/bin/next"), mode, ...process.argv.slice(3)],
   ];
+  if (mode === "test") {
+    steps.push(["--test", ...fs.readdirSync(path.join(ROOT, "scripts"))
+      .filter((file) => file.startsWith("test-ascend-pool") && file.endsWith(".mjs")).sort().map((file) => "scripts/" + file)]);
+  } else if (mode !== "site-api") {
+    steps.push([createRequire(import.meta.url).resolve("next/dist/bin/next"), mode, ...process.argv.slice(3)]);
+  }
   for (const argv of steps) {
     const result = spawnSync(process.execPath, argv, { cwd: ROOT, stdio: "inherit", env });
     if (result.error) throw result.error;

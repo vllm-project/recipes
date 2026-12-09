@@ -1,0 +1,153 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import path from "node:path";
+import { test } from "node:test";
+import { resolveSelection } from "../src/lib/recipe-render.js";
+import { loadStrategies } from "../src/lib/strategies.js";
+import { loadTaxonomy } from "../src/lib/taxonomy.js";
+import { ascendPdRecipe } from "./fixtures/ascend-pd.mjs";
+
+const strategies = loadStrategies();
+const taxonomy = loadTaxonomy();
+const libraryPath = "$MEMCACHE_INSTALL_PATH/memcache_hybrid/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}:/usr/local/lib/";
+
+// DeepSeek-V4.1-Flash §5.3.1–4. Cover the launcher-expanded ranks, pool
+// configuration and role flags; storage services are already running.
+// https://github.com/vllm-project/vllm-ascend/blob/9eccfbff0ccf74c20db677123dc02bcd797a864b/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L1767-L3055
+const examples = [
+  { hardware: "ascend_950dt_8x", backend: "memcache", prefill: 8, decode: 8, pcp: 1 },
+  { hardware: "ascend_910c", backend: "memcache", prefill: 4, decode: 16, pcp: 4 },
+  { hardware: "ascend_910b", backend: "memcache", prefill: 2, decode: 8, pcp: 4 },
+  { hardware: "ascend_950dt_8x", backend: "mooncake", prefill: 8, decode: 8, pcp: 1 },
+];
+
+function connector(example, prefill) {
+  const a2 = example.hardware === "ascend_910b";
+  const a3 = example.hardware === "ascend_910c";
+  const kv_role = prefill ? "kv_producer" : "kv_consumer";
+  const port = prefill ? 26010 : 27010;
+  const kv_port = a2 || a3 ? String(prefill ? 30000 : 30100) : port;
+  return {
+    kv_connector: "MultiConnector", kv_role,
+    ...(a3 && { kv_port, engine_id: prefill ? "0" : "1" }),
+    ...(!a2 && !a3 && { kv_load_failure_policy: "fail" }),
+    kv_connector_extra_config: { connectors: [
+      { kv_connector: "MooncakeConnectorV2", kv_role, kv_port,
+        ...(a2 && { kv_connector_extra_config: { pull_transfer_mode: "batch" } }) },
+      { kv_connector: "AscendStoreConnector", kv_role, kv_connector_extra_config: {
+        backend: example.backend,
+        lookup_rpc_port: a2 && !prefill ? "1" : "0",
+        use_layerwise: prefill && (a3 || example.backend === "mooncake"),
+        ...(a2 && !prefill && { save_decode_cache: true }),
+      } },
+    ] },
+  };
+}
+
+function render(example, poolInputs) {
+  const { hardware, backend } = example;
+  const a2 = hardware === "ascend_910b";
+  const a3 = hardware === "ascend_910c";
+  const recipe = ascendPdRecipe();
+  recipe.meta.hardware = { [hardware]: "supported" };
+  recipe.variants.default.supported_hardware = [hardware];
+  recipe.variants.default.model_id = "deepseek-ai/DeepSeek-V4.1-Flash";
+  const preset = recipe.presets.ascend_pd;
+  preset.hardware = hardware;
+  preset.select.kv_offload = "ascend_store_" + backend;
+  preset.router_port = a2 ? 2999 : 1999;
+  preset.pd_launch = {
+    hosts: ["p", "d"], proxy: { host: "p", ...(a3 && { bind: "$HOST_P" }), ...(!a2 && { args: ["--workers", "4"] }) },
+    ...(backend === "memcache" && { memcache_storage: a2 ? "ssd" : "dram" }),
+  };
+  preset.env = backend === "mooncake" ? { MOONCAKE_CONFIG_PATH: "$HOME/dsv41-pd/mooncake.json" } : {
+    MMC_LOCAL_CONFIG_PATH: "$MEMCACHE_CONFIG_DIR/mmc-local.conf",
+    ...((a2 || a3) && { LD_LIBRARY_PATH: libraryPath }),
+  };
+  for (const role of ["prefill", "decode"]) {
+    const prefill = role === "prefill";
+    const host = prefill ? "p" : "d";
+    const pcp = prefill ? example.pcp : 1;
+    const prefixCaching = backend === "memcache" && (prefill || (!a2 && !a3));
+    preset.roles[role] = {
+      tp: 1, pcp, parallelism: "dep", rank_arg: "rank",
+      args: [
+        "--data-parallel-address", prefill ? "$HOST_P" : "$HOST_D", "--data-parallel-rpc-port", "12321",
+        prefill ? "--swa-bounded-replay" : "--no-swa-bounded-replay",
+        prefixCaching ? "--enable-prefix-caching" : "--no-enable-prefix-caching",
+        ...(a3 && !prefill ? ["--async-scheduling"] : []),
+        "--kv-transfer-config", JSON.stringify(connector(example, prefill)),
+      ],
+      instances: Array.from({ length: example[role] }, (_, rank) => ({
+        id: host + rank, host, local_dp: 1, dp_start: rank, http_port: 7100 + rank,
+        devices: Array.from({ length: pcp }, (_, device) => rank * pcp + device),
+      })),
+    };
+  }
+  const query = new URLSearchParams({ hardware, preset: "ascend_pd", kv_offload: preset.select.kv_offload });
+  return resolveSelection(recipe, query, strategies, taxonomy, { poolInputs }).rendering;
+}
+
+for (const example of examples) {
+  test("DeepSeek-V4.1-Flash §5.3 " + example.hardware + " " + example.backend, () => {
+    const result = render(example);
+    assert.equal(result.pd_launch.backend, "ascend_store_" + example.backend);
+    const endpointArgs = [];
+    for (const role of ["prefill", "decode"]) {
+      const prefill = role === "prefill";
+      const count = example[role];
+      const ports = Array.from({ length: count }, (_, rank) => String(7100 + rank));
+      const name = prefill ? "prefiller" : "decoder";
+      endpointArgs.push("--" + name + "-hosts", ...Array(count).fill(prefill ? "$HOST_P" : "$HOST_D"), "--" + name + "-ports", ...ports);
+      const { instances } = result[role].node_commands[0];
+      assert.equal(instances.length, count);
+      assert.equal(result[role].pcp, prefill ? example.pcp : 1);
+      for (const [rank, instance] of instances.entries()) {
+        const args = instance.serve_argv;
+        assert.equal(args.filter((arg) => arg === "--kv-transfer-config").length, 1);
+        assert.deepEqual(JSON.parse(args[args.indexOf("--kv-transfer-config") + 1]), connector(example, prefill));
+        assert.equal(args[args.indexOf("--port") + 1], ports[rank]);
+        assert.equal(args[args.indexOf("--data-parallel-rank") + 1], String(rank));
+        assert.ok(args.includes(prefill ? "--swa-bounded-replay" : "--no-swa-bounded-replay"));
+        assert.equal(args.includes("--async-scheduling"), !prefill && example.hardware === "ascend_910c");
+        if (example.backend === "mooncake") assert.ok(args.includes("--no-enable-prefix-caching"));
+      }
+    }
+    const a2 = example.hardware === "ascend_910b";
+    assert.deepEqual(result.router.argv.slice(2), [
+      "--host", example.hardware === "ascend_910c" ? "$HOST_P" : "0.0.0.0",
+      "--port", a2 ? "2999" : "1999", ...endpointArgs, ...(a2 ? [] : ["--workers", "4"]),
+    ]);
+  });
+}
+
+test("Memcache paths append the inherited library path only when nonempty under set -u", () => {
+  const example = examples.find((entry) => entry.hardware === "ascend_910b");
+  const install = "/opt/worker's $(printf text) dir";
+  const result = render(example, { MEMCACHE_INSTALL_PATH: install });
+  assert.ok(!result.pd_launch.inputs.some((input) => input.variable === "LD_LIBRARY_PATH"));
+  const bash = process.platform === "win32" ? path.join(process.env.ProgramFiles, "Git/bin/bash.exe") : "bash";
+  for (const role of ["prefill", "decode"]) {
+    const command = result[role].node_commands[0].instances[0].command;
+    const assignment = command.split("\n").find((line) => line.startsWith("export LD_LIBRARY_PATH="));
+    assert.ok(assignment);
+    for (const inherited of [undefined, "", "/opt/libraries with spaces:'$HOME'"]) {
+      const init = inherited === undefined ? "unset LD_LIBRARY_PATH" : 'export LD_LIBRARY_PATH="$1"';
+      const script = ["set -eu", init, assignment, 'printf %s "$LD_LIBRARY_PATH"'].join("\n");
+      const run = spawnSync(bash, ["-c", script, "worker", inherited ?? ""], { encoding: "utf8" });
+      assert.ifError(run.error);
+      assert.equal(run.status, 0, run.stderr);
+      assert.equal(run.stdout, install + "/memcache_hybrid/lib" + (inherited ? ":" + inherited : "") + ":/usr/local/lib/");
+    }
+  }
+  const previous = "/opt/operator's $HOME and [brackets]";
+  const bound = render(example, { MEMCACHE_INSTALL_PATH: install, LD_LIBRARY_PATH: previous });
+  const worker = bound.prefill.node_commands[0].instances[0];
+  const pathValue = install + "/memcache_hybrid/lib:" + previous + ":/usr/local/lib/";
+  assert.equal(worker.env.LD_LIBRARY_PATH, pathValue);
+  const line = worker.command.split("\n").find((entry) => entry.startsWith("export LD_LIBRARY_PATH="));
+  const run = spawnSync(bash, ["-c", 'set -eu\nunset LD_LIBRARY_PATH\n' + line + '\nprintf %s "$LD_LIBRARY_PATH"'], { encoding: "utf8" });
+  assert.ifError(run.error);
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stdout, pathValue);
+});

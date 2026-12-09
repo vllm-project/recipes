@@ -4,7 +4,7 @@
 // same thing wherever it is read.
 
 import { checkpointLink } from "./checkpoint-link.js";
-import { BASELINE, effectivePreset, isAscendPoolOption, poolPresetForSelection, presetPoints, presetSelect, resolvePresetKey, withPreset } from "./recipe-presets.js";
+import { BASELINE, effectivePreset, isAscendPoolOption, matchingPoolPresets, presetPoints, presetSelect, resolvePresetKey, withPreset } from "./recipe-presets.js";
 import { ADVANCED_OPTIONS } from "./advanced-options.js";
 import { SELECTION_PARAMS } from "./selection-params.js";
 import { selectPdDecode } from "./pd-decode-selection.js";
@@ -277,6 +277,11 @@ export function renderCommand(recipe, variantKey, strategy, hwId, nodeCount, fea
     return failed(e);
   }
   if (!result) return null;
+  if (isAscendPoolOption(applied.kvOffload) && !result.singleEnginePool && !result.pdLaunch) {
+    if (strict) throw new Error(`Invalid preset ${presetKey}: no qualified pool launch for ${applied.kvOffload}`);
+    applied.unavailableKvOffload = applied.kvOffload;
+    applied.kvOffload = null;
+  }
   if (result.sharedNode) applied.nodeCount = 1;
   if (result.pdLaunch) {
     applied.nodeCount = result.nodeCount;
@@ -324,7 +329,7 @@ export function renderCommand(recipe, variantKey, strategy, hwId, nodeCount, fea
     variant: variantKey,
     hub: baseVariant.hub || "huggingface",
     checkpoint_url: link?.href,
-    ...(!result.pdLaunch && hubInstall ? { hub_install: hubInstall } : {}),
+    ...(!result.pdLaunch && !result.singleEnginePool && hubInstall ? { hub_install: hubInstall } : {}),
     ...(result.pcp > 1 && { tp: result.tp, pcp: result.pcp }),
     node_count: applied.nodeCount,
     deploy_type: result.deployType,
@@ -335,7 +340,7 @@ export function renderCommand(recipe, variantKey, strategy, hwId, nodeCount, fea
     env,
     docker_image: dockerMeta.image,
     // A hardware-specific installer takes precedence over the variant's.
-    ...(result.pdLaunch ? {} : hwPip ? { install: { pip: hwPip } }
+    ...(result.pdLaunch || result.singleEnginePool ? {} : hwPip ? { install: { pip: hwPip } }
       : variant.install ? { install: synthesizeInstall(recipe, variant, dockerMeta) } : {}),
     ...(clients ? { clients } : {}),
   };
@@ -365,6 +370,10 @@ export function renderCommand(recipe, variantKey, strategy, hwId, nodeCount, fea
       worker_docker_argv: worker.docker_argv,
       worker_docker_argvs: workerDockers.map((w) => w.docker_argv),
     };
+  }
+  if (result.singleEnginePool) {
+    return { ...base, kv_offload: result.singleEnginePool.backend, single_engine_pool: result.singleEnginePool,
+      command: result.command, argv: result.argv, ...(result.companions && { companions: result.companions }) };
   }
   if (result.deployType === "pd_cluster") {
     if (result.pdLaunch) {
@@ -669,12 +678,16 @@ const parseIntParam = (v) => {
 // Returns { omni, selection, rendering, hwProfile, options } — `rendering` is
 // the JSON API shape (renderCommand), or { command, env } for omni recipes;
 // null when the selection can't be rendered.
-export function requestedPoolPreset(recipe, hwId, variant, backend, pick) {
+export function requestedPoolPreset(recipe, hwId, variant, backend, pick, strategyName) {
   const preset = recipe.presets?.[pick];
-  if (pick && (!preset?.pd_launch || preset.hardware !== hwId || (preset.variants?.length && !preset.variants.includes(variant)))) return null;
   if ((!pick && !backend) || (backend && !isAscendPoolOption(backend))) return null;
-  if (pick && backend && recipe.presets[pick].select?.kv_offload !== backend) return null;
-  return poolPresetForSelection(recipe, hwId, "pd_cluster", variant, backend, pick);
+  if (pick && ((!preset?.pd_launch && !preset?.single_engine_pool) || (backend && preset.select.kv_offload !== backend))) return null;
+  if (recipe.kv_offload_support?.[backend || preset?.select.kv_offload] === "unsupported") return null;
+  const strategies = strategyName ? [strategyName] : preset ? [preset.strategy]
+    : [...new Set(Object.values(recipe.presets || {}).map((p) => p.strategy))];
+  const matches = strategies.flatMap((s) => matchingPoolPresets(recipe, hwId, s, variant, backend));
+  if (pick) return matches.some((p) => p.key === pick) ? pick : null;
+  return matches.length === 1 ? matches[0].key : null;
 }
 
 export function resolveSelection(recipe, query, strategies, taxonomy, { poolInputs } = {}) {
@@ -752,9 +765,11 @@ export function resolveSelection(recipe, query, strategies, taxonomy, { poolInpu
   // Serving strategy: the linked one when this node count can run it here,
   // else the recommendation (same fallback as the Strategy row).
   const proposedPreset = get("preset");
-  const poolPick = requestedPoolPreset(recipe, hwId, variantKey, get("kv_offload"), proposedPreset);
+  const poolPick = requestedPoolPreset(recipe, hwId, variantKey, get("kv_offload"), proposedPreset, get("strategy"));
+  const poolStrategy = recipe.presets?.[poolPick]?.strategy;
+  if (poolStrategy && poolStrategy !== "pd_cluster" && !get("nodes")) nodeCount = 1;
   const offered = options.strategies.filter((s) => {
-    if (s === "pd_cluster" && poolPick) return true;
+    if (s === "pd_cluster" && poolStrategy === s) return true;
     const d = strategies[s]?.deploy_type;
     if (!d || d === "kv_store_lb") return false;
     if (nodeCount === 1 && d === "multi_node") return false;
@@ -763,7 +778,7 @@ export function resolveSelection(recipe, query, strategies, taxonomy, { poolInpu
       && isStrategySupportedOnHardware(recipe, s, hwProfile, hwId);
   });
   const recommended = recommendStrategy(recipe, hwProfile, nodeCount);
-  const reqStrategy = get("strategy") || (poolPick ? "pd_cluster" : null);
+  const reqStrategy = get("strategy") || poolStrategy;
   const strategy = offered.includes(reqStrategy) ? reqStrategy
     : offered.includes(recommended) ? recommended
     : (offered[0] || recommended);
@@ -788,7 +803,7 @@ export function resolveSelection(recipe, query, strategies, taxonomy, { poolInpu
   let kvOffload = "";
   if (hwProfile.generation !== "xpu" && kvReq) {
     if (kvOpt) {
-      if ((!isAscendPoolOption(kvReq) || (poolPick && strategy === "pd_cluster"))
+      if ((!isAscendPoolOption(kvReq) || poolStrategy === strategy)
         && isKvOffloadAllowedForStrategy(kvOpt, strategy, strategies[strategy])
         && isKvOffloadSupportedForRecipe(kvOpt, kvReq, recipe)
         && isKvOffloadBrandSupported(kvOpt, hwProfile, hwId)
@@ -800,8 +815,9 @@ export function resolveSelection(recipe, query, strategies, taxonomy, { poolInpu
   }
   const kvInstances = parseIntParam(get("kv_instances"));
 
-  const presetPick = strategy === "pd_cluster" && poolPick ? poolPick
-    : recipe.presets?.[proposedPreset]?.pd_launch ? BASELINE : proposedPreset || undefined;
+  const proposed = recipe.presets?.[proposedPreset];
+  const presetPick = poolStrategy === strategy && poolPick ? poolPick
+    : proposed?.pd_launch || proposed?.single_engine_pool ? BASELINE : proposedPreset || undefined;
   const pointPick = get("point") || undefined;
 
   // PD pools: per-role nodes and parallelism, defaults read off the recipe

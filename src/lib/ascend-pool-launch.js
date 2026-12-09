@@ -1,4 +1,5 @@
 import { layerwisePush, poolConnector, reservePoolConnector } from "./ascend-pool-connectors.js";
+import { isEnvPassthrough } from "./env-format.js";
 // An instance starts one command in a prepared container. Multiple commands
 // can participate in one model-parallel group or serve separate DP ranks.
 const roles = ["prefill", "decode"];
@@ -13,6 +14,25 @@ const fail = (message) => { throw new RangeError(`pd_launch: ${message}`); };
 export const poolHostVariable = (host) => "HOST_" + host.toUpperCase();
 export const isAscendPoolOption = (key) => Object.hasOwn(backends, key);
 export const poolHttpPorts = (instance) => instance.headless ? [] : instance.http_ports ?? [instance.http_port];
+
+const singleEngineStrategies = ["single_node_tp", "single_node_tep", "single_node_dep"];
+export function validateSingleEnginePool(preset, hardware) {
+  const pool = preset.single_engine_pool;
+  const backend = backends[preset.select?.kv_offload];
+  if (hardware?.brand !== "Huawei" || !isAscendPoolOption(preset.select?.kv_offload) || !singleEngineStrategies.includes(preset.strategy)
+      || preset.pd_launch || preset.roles || preset.select?.pd_connector || preset.select?.pd_router) {
+    throw new RangeError("single_engine_pool requires a Huawei single-engine TP, TEP or DEP preset and an Ascend Store backend");
+  }
+  if (preset.default || !preset.variants?.length)
+    throw new RangeError("single_engine_pool must be opt-in and name the qualified variants");
+  if (preset.select?.frontend && preset.select.frontend !== "python")
+    throw new RangeError("single_engine_pool requires the Python frontend");
+  if (pool.memcache_storage !== undefined && (backend !== "memcache" || !["dram", "ssd"].includes(pool.memcache_storage)))
+    throw new RangeError("single_engine_pool.memcache_storage must be dram or ssd on a Memcache preset");
+  if (pool.extra_config && (Object.hasOwn(pool.extra_config, "backend")
+      || (pool.extra_config.use_layerwise !== undefined && typeof pool.extra_config.use_layerwise !== "boolean")))
+    throw new RangeError("single_engine_pool.extra_config cannot override the selected backend; use_layerwise must be boolean");
+}
 
 function groupMembers(instances, instance) {
   return instance.group == null ? [instance] : instances.filter((other) => other.group === instance.group);
@@ -169,7 +189,7 @@ export function validateAscendPoolLaunch(preset, hardware, architecture) {
     ...hosts.map(poolHostVariable)]);
   const layers = [preset, ...roles.flatMap((role) => [preset.roles?.[role], ...(preset.roles?.[role]?.instances || [])])];
   for (const value of [layout.model_path, ...layers.flatMap((layer) => [...(layer?.args || []), ...Object.values(layer?.env || {})])]) {
-    for (const match of String(value).matchAll(reference)) essential.add(match[1] || match[2]);
+    for (const name of requiredVariables(value)) essential.add(name);
   }
   for (const name of unset) if (essential.has(name)) fail("unset_env conflicts with required variable " + name);
   const proxyFlags = new Set();
@@ -347,7 +367,14 @@ export function poolInstanceFlags(preset, role, instance) {
 
 // The argv is safe to pass to execve directly. Only references in author-owned
 // templates expand in the shell; operator input is always one literal argument.
-const reference = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g;
+// Group 3 matches only an optional colon followed by the same variable, as
+// used to append an inherited library path. No arbitrary shell words expand.
+const reference = /\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)(:\+:\$\2)?\})/g;
+function* requiredVariables(value) {
+  for (const match of String(value).matchAll(reference)) {
+    if (!match[3]) yield match[1] || match[2];
+  }
+}
 function quote(value) {
   const s = String(value);
   return /^[A-Za-z0-9_./=:@,+%-]+$/.test(s) ? s : "'" + s.replaceAll("'", "'\\''") + "'";
@@ -359,7 +386,13 @@ function template(value, bindings, shell = false) {
   for (const match of text.matchAll(reference)) {
     if (match.index > cursor) pieces.push(literal(text.slice(cursor, match.index)));
     const name = match[1] || match[2];
-    pieces.push(Object.hasOwn(bindings, name) ? literal(bindings[name]) : shell ? '"${' + name + '}"' : match[0]);
+    if (Object.hasOwn(bindings, name)) {
+      const bound = String(bindings[name]);
+      pieces.push(literal(match[3] && bound ? ":" + bound : bound));
+    } else {
+      const expansion = match[3] ? match[0] : "${" + name + "}";
+      pieces.push(shell ? '"' + expansion + '"' : match[0]);
+    }
     cursor = match.index + match[0].length;
   }
   if (cursor < text.length || !pieces.length) pieces.push(literal(text.slice(cursor)));
@@ -526,6 +559,59 @@ export function verifyPoolInstanceFlags(preset, role, inst, flags) {
   for (const key of required.filter((flag) => ownedArgs.has(flag))) if (!flags.has(key)) fail(role + "." + inst.id + ": missing " + key);
 }
 
+export function singleEnginePoolConnector(preset) {
+  return { kv_connector: "AscendStoreConnector", kv_role: "kv_both",
+    kv_connector_extra_config: { backend: backends[preset.select.kv_offload], ...preset.single_engine_pool.extra_config } };
+}
+
+// Run inside a prepared container. Export the exact environment and check the
+// same LocalService file the engine will open, before replacing Bash with vLLM.
+export function renderSingleEnginePool(preset, argv, env, poolInputs = {}) {
+  const pool = preset.single_engine_pool;
+  const backend = preset.select.kv_offload;
+  const memcache = backend === "ascend_store_memcache";
+  const configPath = memcache ? "MMC_LOCAL_CONFIG_PATH" : "MOONCAKE_CONFIG_PATH";
+  if (!env[configPath]) throw new RangeError("single_engine_pool: missing " + configPath);
+  const transferFlags = argv.filter((token) => /^--kv[-_]transfer[-_]config(?:=|$)/.test(token));
+  let config;
+  if (transferFlags.length === 1 && transferFlags[0] === "--kv-transfer-config") {
+    try { config = JSON.parse(argv[argv.indexOf("--kv-transfer-config") + 1]); } catch { /* Report the required shape below. */ }
+  }
+  if (config?.kv_connector !== "AscendStoreConnector" || config.kv_role !== "kv_both"
+      || config.kv_connector_extra_config?.backend !== backends[backend])
+    throw new RangeError("single_engine_pool requires one --kv-transfer-config with a standalone AscendStoreConnector, kv_role=kv_both and the selected backend");
+  if (config.kv_connector_extra_config.use_layerwise !== undefined && typeof config.kv_connector_extra_config.use_layerwise !== "boolean")
+    throw new RangeError("single_engine_pool: use_layerwise must be boolean");
+
+  const variables = new Set();
+  for (const value of [...Object.values(env), ...argv]) {
+    for (const name of requiredVariables(value)) variables.add(name);
+  }
+  const inputs = [], bindings = {};
+  for (const variable of variables) {
+    const key = "hosts.engine." + variable;
+    inputs.push({ key, variable, host: "engine", label: variable });
+    const value = poolInputs[key] || poolInputs[variable];
+    if (value != null && value !== "") bindings[variable] = String(value);
+  }
+  const lines = ["set -eu"];
+  const resolvedEnv = {};
+  for (const [name, value] of Object.entries(env)) {
+    if (!envName.test(name)) throw new RangeError("single_engine_pool: invalid environment key " + name);
+    resolvedEnv[name] = template(value, bindings);
+    if (isEnvPassthrough(name, value) && !Object.hasOwn(bindings, name)) lines.push("export " + name);
+    else lines.push("export " + name + "=" + template(value, bindings, true));
+  }
+  lines.push(memcache ? makeCheck(["$MMC_LOCAL_CONFIG_PATH"], {}, pool.memcache_storage)
+    : 'test -r "$MOONCAKE_CONFIG_PATH" || { echo "Cannot read $MOONCAKE_CONFIG_PATH" >&2; exit 1; }');
+  const preflight = lines.join("\n");
+  const launch = workerLaunchCommand(argv, bindings);
+  const command = preflight + "\n" + launch;
+  return { env: resolvedEnv, command, argv: ["bash", "-c", command], frontendRequired: "python",
+    singleEnginePool: { backend, setup_url: pool.setup_url, ...(memcache && { memcache_storage: pool.memcache_storage ?? "ssd" }),
+      inputs, preflight_command: preflight, launch_command: launch, serve_argv: argv.map((arg) => template(arg, bindings)) } };
+}
+
 export function renderAscendPoolLaunch({ preset, pdNodes, poolInputs = {}, build, proxy, selectedConnector, architecture }) {
   const layout = preset.pd_launch, backend = backends[preset.select.kv_offload];
   const unset = unique([...(backend === "mooncake" ? ["MOONCAKE_MASTER", "MOONCAKE_GLOBAL_SEGMENT_SIZE"] : []), ...(layout.unset_env || [])]);
@@ -546,8 +632,7 @@ export function renderAscendPoolLaunch({ preset, pdNodes, poolInputs = {}, build
   const siteFields = new Set(inputs.map((field) => field.key));
   const hostVariables = new Set(layout.hosts.map(poolHostVariable));
   function collectSiteFields(host, values) {
-    for (const value of values) for (const match of String(value).matchAll(reference)) {
-      const variable = match[1] || match[2];
+    for (const value of values) for (const variable of requiredVariables(value)) {
       const key = "hosts." + host + "." + variable;
       if (hostVariables.has(variable) || siteFields.has(key)) continue;
       siteFields.add(key);

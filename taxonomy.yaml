@@ -949,18 +949,18 @@ kv_offload:
   ascend_store_mooncake:
     display_name: "Ascend Store · Mooncake"
     label: "Ascend Store · Mooncake"
-    description: "Reuse an existing Mooncake KV pool from the model's qualified Ascend PD layout."
+    description: "Reuse a prepared Mooncake KV pool with the model's qualified Ascend serving configuration."
     brands: [Huawei]
-    strategies: [pd_cluster]
+    strategies: [single_node_tp, single_node_tep, single_node_dep, pd_cluster]
     requires_pool_preset: true
     pd: { roles: [prefill, decode] }
     docs_url: "https://docs.vllm.ai/projects/ascend/en/v0.32.0rc/user_guide/feature_guide/kv_cache_pool_ascend_store.html#scenario-1-mooncake-backend"
   ascend_store_memcache:
     display_name: "Ascend Store · Memcache"
     label: "Ascend Store · Memcache"
-    description: "Reuse an existing Memcache KV pool from the model's qualified Ascend PD layout."
+    description: "Reuse a prepared Memcache KV pool with the model's qualified Ascend serving configuration."
     brands: [Huawei]
-    strategies: [pd_cluster]
+    strategies: [single_node_tp, single_node_tep, single_node_dep, pd_cluster]
     requires_pool_preset: true
     pd: { roles: [prefill, decode] }
     docs_url: "https://docs.vllm.ai/projects/ascend/en/v0.32.0rc/user_guide/feature_guide/kv_cache_pool_ascend_store.html#scenario-2-memcache-backend"

@@ -137,7 +137,7 @@ function serveSection(r) {
     if (r.router?.command && (r.instances ?? 1) > 1) out.push("", `### ${step++}. Router`, "", fence(r.router.command));
     return out;
   }
-  out.push(fence([envExports(r.env), r.setup, r.command].filter(Boolean).join("\n")));
+  out.push(fence(r.single_engine_pool ? r.command : [envExports(r.env), r.setup, r.command].filter(Boolean).join("\n")));
   for (const c of r.companions || []) {
     out.push("", `### ${c.label}${c.after ? " (start after vLLM)" : ""}`, "");
     if (c.description) out.push(c.description, "");
@@ -333,7 +333,8 @@ function presetSection(recipe, rendering, strategies, origin) {
 // resolved: resolveSelection's result; urls: { page, md, json } (absolute).
 export function selectionMarkdown(recipe, resolved, { strategies, taxonomy, urls }) {
   const { rendering, options, selection } = resolved;
-  const poolSetupUrl = rendering?.pd_launch?.setup_url || taxonomy.kv_offload?.[rendering?.kv_offload]?.docs_url;
+  const pool = rendering?.pd_launch || rendering?.single_engine_pool;
+  const poolSetupUrl = pool?.setup_url || taxonomy.kv_offload?.[rendering?.kv_offload]?.docs_url;
   const hardwareProfiles = taxonomy.hardware_profiles || {};
   const origin = new URL(urls.page).origin;
   const defaultFeatures = defaultFeaturesFor(recipe, selection.hardware, selection.variant);
@@ -367,7 +368,7 @@ export function selectionMarkdown(recipe, resolved, { strategies, taxonomy, urls
     "",
     "## Install",
     "",
-    ...(rendering?.pd_launch ? ["Use the existing container with the qualified image `" + rendering.docker_image + "`.",
+    ...(pool ? ["Run the serve command in the prepared container" + (rendering.docker_image ? " using `" + rendering.docker_image + "`" : "") + ".",
       ...(poolSetupUrl ? ["", "[Pool setup guide](<" + poolSetupUrl + ">)"] : []), ""] :
       installSection(recipe, resolved, taxonomy)),
     "## Serve",

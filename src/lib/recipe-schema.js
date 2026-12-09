@@ -401,6 +401,12 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
         return keyed({ pattern: "^[a-z0-9][a-z0-9_]*$" }, obj({
           label: { type: "string" },
           pd_launch: pdLaunch,
+          single_engine_pool: obj({
+            setup_url: pdLaunch.properties.setup_url,
+            memcache_storage: pdLaunch.properties.memcache_storage,
+            extra_config: { type: "object", properties: { use_layerwise: { type: "boolean" } },
+              propertyNames: { not: { const: "backend" } } },
+          }),
           hardware: gpuId,
           strategy: strategyId,
           data_parallel_lb: { const: "internal" },
