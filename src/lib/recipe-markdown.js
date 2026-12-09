@@ -419,6 +419,15 @@ export function selectionMarkdown(recipe, resolved, { strategies, taxonomy, urls
   return lines.join("\n");
 }
 
+// The builder omits the guide from its initial payload. Fetch it only on copy,
+// keeping site-specific inputs in the locally resolved commands.
+export async function copySelectionMarkdown(recipe, resolved, options) {
+  const response = await fetch(`/${recipe.hf_id}.json`);
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  const { guide } = await response.json();
+  return selectionMarkdown({ ...recipe, guide }, resolved, options);
+}
+
 // The `.md` / `.json` twin of a page URL: same path + extension, same query
 // (selection params only). A bare `/<hf_id>.json` is the static whole-recipe
 // file, so the JSON link always names the hardware to get the rendering.

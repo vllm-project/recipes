@@ -13,7 +13,7 @@ import { envToExports } from "@/lib/env-format";
 import { resolveOmniTasks, resolveOmniTaskForHardware } from "@/lib/omni-tasks";
 import { effectivePreset, isAscendPoolOption, matchingPoolPresets, matchingPresets, poolPresetForSelection, presetPoints, presetSelect, resolvePresetKey, withPreset } from "@/lib/recipe-presets";
 import { requestedPoolPreset, resolveSelection } from "@/lib/recipe-render";
-import { selectionMarkdown, selectionUrls } from "@/lib/recipe-markdown";
+import { copySelectionMarkdown, selectionUrls } from "@/lib/recipe-markdown";
 import { poolClients, resolveClientModelId, resolveClientTarget } from "@/lib/recipe-clients";
 import { poolInstanceDescription, poolLaunchGroups } from "@/lib/pool-stage-view";
 import { selectPdDecode } from "@/lib/pd-decode-selection";
@@ -1419,7 +1419,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
       const query = new URLSearchParams(shareQuery);
       const resolved = resolveSelection(recipe, query, strategies, taxonomy, { poolInputs });
       const urls = selectionUrls(window.location.origin, recipe.hf_id, query, hwId);
-      return selectionMarkdown(recipe, resolved, { strategies, taxonomy, urls });
+      return copySelectionMarkdown(recipe, resolved, { strategies, taxonomy, urls });
     } : null;
     publishSelection({ hfId: recipe.hf_id, hwId, strategy: activeStrategy, variant, features: activeFeatures, preset: selectedPreset, query: shareQuery, copyMarkdown });
   }, [recipe, hwId, activeStrategy, variant, activeFeatures, selectedPreset, shareQuery, poolLayout, poolInputs, strategies, taxonomy]);
