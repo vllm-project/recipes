@@ -8,9 +8,9 @@ import yaml from "js-yaml";
 import { poolRecipe } from "./fixtures/ascend-pool.mjs";
 import { loadStrategies } from "../src/lib/strategies.js";
 import { loadTaxonomy } from "../src/lib/taxonomy.js";
-import { resolveSelection } from "../src/lib/recipe-render.js";
+import { renderCommand, resolveSelection } from "../src/lib/recipe-render.js";
 import { selectionMarkdown } from "../src/lib/recipe-markdown.js";
-import { validatePresets } from "../src/lib/recipe-presets.js";
+import { matchingPoolPresets, poolPresetForSelection, validatePresets } from "../src/lib/recipe-presets.js";
 
 const taxonomy = loadTaxonomy();
 const strategies = loadStrategies();
@@ -90,6 +90,24 @@ test("a backend unavailable on a model is reported and cannot activate a launch"
   assert.ok(selection.adjusted.some((a) => a.param === "kv_offload"));
 });
 
+test("the PD strategy offers only the pool backends enabled for this model", () => {
+  const recipe = poolRecipe();
+  const memcache = recipe.presets.pd;
+  const mooncake = "ascend_store_mooncake";
+  recipe.presets.pd_mooncake = { ...memcache, select: { ...memcache.select, kv_offload: mooncake } };
+  const scope = [recipe, memcache.hardware, memcache.strategy, "default"];
+  const choices = () => matchingPoolPresets(...scope).map((preset) => preset.key);
+  assert.deepEqual(choices(), ["pd", "pd_mooncake"]);
+  assert.equal(poolPresetForSelection(...scope), null);
+
+  recipe.kv_offload_support = { [backend]: "unsupported" };
+  assert.deepEqual(choices(), ["pd_mooncake"]);
+  assert.equal(poolPresetForSelection(...scope), "pd_mooncake");
+  assert.equal(poolPresetForSelection(...scope, backend, "pd"), null);
+  recipe.kv_offload_support[mooncake] = "unsupported";
+  assert.deepEqual(choices(), []);
+});
+
 test("invalid layouts cannot publish a preset", () => {
   const { recipe } = fixture();
   const key = "pd";
@@ -138,5 +156,47 @@ test("shared-host Memcache startup checks both files before executing any worker
     for (const role of ["prefill","decode"]) assert.ok(rendering[role].command.includes("mmc-local-p.conf") && rendering[role].command.includes("mmc-local-d.conf"));
   } finally {
     fs.rmSync(tmp,{recursive:true,force:true});
+  }
+});
+
+test("explicit KV Offload links discard a mismatched pool preset before applying its defaults", () => {
+  const recipe = poolRecipe();
+  for (const key of ["pd", "mooncake"]) {
+    const preset = recipe.presets[key];
+    preset.select.features = { spec_decoding: false };
+    const query = new URLSearchParams({ hardware: preset.hardware, strategy: preset.strategy, preset: key });
+    if (preset.pd_launch) {
+      query.set("pd_router", "smg");
+      query.set("pd_connector", "nixl");
+      query.set("dcp", "4");
+    }
+    const resolve = () => resolveSelection(recipe, query, strategies, taxonomy);
+    const active = resolve();
+    assert.equal(active.selection.kv_offload, preset.select.kv_offload);
+    assert.deepEqual(active.selection.features, []);
+    query.set("kv_offload", preset.select.kv_offload);
+    assert.deepEqual(resolve().rendering, active.rendering);
+
+    query.set("preset", "baseline");
+    query.set("kv_offload", "off");
+    const baseline = resolve();
+    assert.ok(baseline.selection.features.includes("spec_decoding"));
+    if (preset.pd_launch) assert.equal(baseline.rendering.pd_router, "smg");
+    query.set("preset", key);
+    for (const backend of ["", "off", "unknown", "ascend_store_" + (key === "pd" ? "mooncake" : "memcache")]) {
+      query.set("kv_offload", backend);
+      const { selection, rendering } = resolve();
+      assert.equal(selection.preset, null);
+      assert.equal(selection.kv_offload, null);
+      assert.deepEqual(selection.features, baseline.selection.features);
+      assert.deepEqual(selection.pd, baseline.selection.pd);
+      assert.deepEqual(rendering, baseline.rendering);
+    }
+
+    const linked = { linked: new Set(["kv_offload", "pd_router", "pd_connector", "dcp"]),
+      pdRouter: "smg", pdConnector: "nixl", dcp: 4 };
+    const direct = (pick) => renderCommand(recipe, "default", preset.strategy, preset.hardware, 1, ["spec_decoding"],
+      strategies, taxonomy, baseline.selection.pd, null, pick, undefined, false, linked);
+    assert.deepEqual(direct(key), direct("baseline"));
   }
 });
