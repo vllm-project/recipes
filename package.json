@@ -5,7 +5,7 @@
   "packageManager": "pnpm@10.24.0",
   "scripts": {
     "dev": "node scripts/sync-sources.mjs && node scripts/assemble-content.mjs && next dev",
-    "build": "node scripts/sync-sources.mjs && node scripts/build-ascend-pool-preview.mjs && node scripts/fetch-provider-logos.mjs && node scripts/fetch-hf-dates.mjs && next build",
+    "build": "node scripts/sync-sources.mjs && node scripts/build-recipes-api.mjs && node scripts/fetch-provider-logos.mjs && node scripts/fetch-hf-dates.mjs && next build",
     "start": "next start",
     "lint": "next lint",
     "content": "node scripts/sync-sources.mjs && node scripts/assemble-content.mjs",
@@ -13,8 +13,7 @@
     "content:update": "node scripts/sync-sources.mjs --update",
     "test:smg-pd": "node --test scripts/test-smg-pd.mjs",
     "test:pd-connectors": "node --test scripts/test-pd-connectors.mjs",
-    "test:ascend-pools": "node scripts/preview-ascend-pools.mjs test",
-    "preview:ascend-pools": "node scripts/preview-ascend-pools.mjs",
+    "test:ascend-pools": "node --env-file=scripts/fixtures/ascend-pool.env --test \"scripts/test-ascend-pool*.mjs\"",
     "test:pcp": "node --test scripts/test-pcp-native.mjs scripts/test-pcp-native-pd.mjs scripts/test-pcp-ascend-pd.mjs scripts/test-dcp-selector.mjs",
     "test:ppu-platform": "node --test scripts/test-ppu-platform.mjs",
     "validate": "node --experimental-vm-modules hooks/validate.mjs",

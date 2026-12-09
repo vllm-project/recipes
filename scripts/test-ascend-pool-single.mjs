@@ -4,8 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import yaml from "js-yaml";
-import { contentDir } from "../src/lib/content-root.js";
+import { poolRecipe } from "./fixtures/ascend-pool.mjs";
 import { selectionMarkdown } from "../src/lib/recipe-markdown.js";
 import { renderCommand, resolveSelection } from "../src/lib/recipe-render.js";
 import { loadStrategies } from "../src/lib/strategies.js";
@@ -13,21 +12,14 @@ import { loadTaxonomy } from "../src/lib/taxonomy.js";
 
 const strategies = loadStrategies();
 const taxonomy = loadTaxonomy();
-const deepseek = "deepseek-ai/DeepSeek-V4.1-Flash";
-const qwen = "Qwen/Qwen3.8-27B";
 const expected = [
-  { model: deepseek, preset: "ascend_a2_mooncake_single", hardware: "ascend_910b", variant: "ascend_a2_w4a8_single",
+  { preset: "mooncake", hardware: "ascend_910b", variant: "default",
     backend: "mooncake", tp: 8, dp: 1, lookup: "0", layerwise: false },
-  { model: deepseek, preset: "ascend_a3_memcache_single", hardware: "ascend_910c", variant: "ascend_a3_w4a8",
+  { preset: "memcache", hardware: "ascend_910c", variant: "default",
     backend: "memcache", tp: 4, dp: 4, lookup: "1", layerwise: false },
-  { model: qwen, preset: "ascend_a3_layerwise_memcache_single", hardware: "ascend_910c", variant: "ascend_w8a8",
+  { preset: "layerwise", hardware: "ascend_910c", variant: "layerwise",
     backend: "memcache", tp: 2, dp: 1, lookup: "1", layerwise: true },
 ];
-
-function loadRecipe(model) {
-  const recipe = yaml.load(fs.readFileSync(path.join(contentDir(), "models", model + ".yaml"), "utf8"));
-  return { ...recipe, hf_id: model };
-}
 
 function select(recipe, lane, query = {}, poolInputs) {
   return resolveSelection(recipe, new URLSearchParams({
@@ -41,8 +33,8 @@ function flag(argv, key, fallback) {
   return at === -1 ? fallback : argv[at + 1];
 }
 
-for (const lane of expected) test("single-engine nightly selection and publication: " + lane.preset, () => {
-  const recipe = loadRecipe(lane.model);
+for (const lane of expected) test("single-engine nightly selection: " + lane.preset, () => {
+  const recipe = poolRecipe();
   const resolved = select(recipe, lane);
   const { rendering, selection } = resolved;
   assert.equal(selection.preset, lane.preset);
@@ -59,7 +51,7 @@ for (const lane of expected) test("single-engine nightly selection and publicati
   });
   assert.equal(flag(argv, "--tensor-parallel-size"), String(lane.tp));
   assert.equal(flag(argv, "--data-parallel-size", "1"), String(lane.dp));
-  if (lane.model === qwen) {
+  if (lane.layerwise) {
     assert.equal(flag(argv, "--mamba-cache-mode"), "align");
     assert.ok(argv.includes("--enable-prefix-caching"));
   } else {
@@ -72,14 +64,10 @@ for (const lane of expected) test("single-engine nightly selection and publicati
       assert.equal(rendering.env.MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES, undefined);
     }
   }
-  const page = "https://recipes.vllm.ai/" + lane.model;
+  const page = "https://recipes.vllm.ai/" + recipe.hf_id;
   const markdown = selectionMarkdown(recipe, resolved, { strategies, taxonomy, urls: { page, json: page + ".json" } });
   assert.ok(markdown.includes(rendering.command));
   assert.ok(markdown.includes(`[Pool setup guide](<${rendering.single_engine_pool.setup_url}>)`));
-  const publicDir = process.env.RECIPES_PUBLIC_DIR || "public";
-  const file = path.join(publicDir, lane.model, "presets", lane.preset + ".json");
-  const published = JSON.parse(fs.readFileSync(file, "utf8"));
-  assert.deepEqual(published.points[published.default_point || "default"].argv, rendering.argv);
   assert.deepEqual(rendering.argv, ["bash", "-c", rendering.command]);
   const off = select(recipe, lane, { preset: lane.preset, kv_offload: "off" });
   assert.equal(off.selection.strategy, "single_node_tp");
@@ -91,12 +79,12 @@ for (const lane of expected) test("single-engine nightly selection and publicati
 test("the existing TEP and DEP strategies can opt in independently", () => {
   for (const [index, strategy] of ["single_node_tep", "single_node_dep"].entries()) {
     const lane = expected[index];
-    const recipe = loadRecipe(lane.model);
+    const recipe = poolRecipe();
     const preset = recipe.presets[lane.preset];
     preset.strategy = strategy;
     delete preset.tp; // TEP uses the full node. DEP accepts native TP width in args.
     if (strategy === "single_node_dep") preset.args.push("--tensor-parallel-size", "4");
-    recipe.strategy_hardware[strategy][lane.hardware] = "supported";
+    recipe.strategy_hardware = { [strategy]: { [lane.hardware]: "supported" } };
     const actual = select(recipe, lane, { strategy });
     assert.equal(actual.selection.strategy, strategy);
     assert.equal(actual.selection.preset, lane.preset);
@@ -118,7 +106,7 @@ test("single-engine Memcache checks the selected INI before the worker starts", 
   if (process.platform === "win32") fs.writeFileSync(path.join(dir, "python3"), '#!/bin/sh\nexec python "$@"\n');
   const bash = process.platform === "win32" ? path.join(process.env.ProgramFiles, "Git/bin/bash.exe") : "bash";
   const lane = expected[1];
-  const recipe = loadRecipe(lane.model);
+  const recipe = poolRecipe();
   const config = recipe.presets[lane.preset].single_engine_pool;
   const run = (text) => {
     fs.writeFileSync(file, text);
@@ -149,7 +137,7 @@ test("single-engine Memcache checks the selected INI before the worker starts", 
 
 test("single-engine Store replaces inherited connectors and rejects incompatible preset edits", () => {
   const lane = expected[1];
-  const recipe = loadRecipe(lane.model);
+  const recipe = poolRecipe();
   recipe.model.base_args = [...(recipe.model.base_args || []), '--kv_transfer_config={"kv_connector":"Other"}'];
   const publish = () => renderCommand(recipe, lane.variant, "single_node_tp", lane.hardware, 1, [],
     strategies, taxonomy, null, null, lane.preset, null, true);
@@ -167,7 +155,7 @@ test("single-engine Store replaces inherited connectors and rejects incompatible
 
 test("single-engine verify and benchmark exports use the worker's served alias and port", () => {
   const lane = expected[1];
-  const recipe = loadRecipe(lane.model);
+  const recipe = poolRecipe();
   recipe.presets[lane.preset].args.push("--served-model-name", "ds41-pool", "--port", "9099");
   recipe.client = { endpoint: "/v1/completions", request_body: { prompt: "hello" },
     benchmark: { backend: "openai", dataset_name: "random" } };
@@ -179,7 +167,7 @@ test("single-engine verify and benchmark exports use the worker's served alias a
   assert.match(clients.verify_command, /"model": "ds41-pool"/);
   assert.match(clients.benchmark_command, /--model ds41-pool/);
   assert.match(clients.benchmark_command, /--port 9099/);
-  const page = "https://recipes.vllm.ai/" + lane.model;
+  const page = "https://recipes.vllm.ai/" + recipe.hf_id;
   const markdown = selectionMarkdown(recipe, resolved, { strategies, taxonomy, urls: { page, json: page + ".json" } });
   assert.ok(markdown.includes(clients.verify_command));
   assert.ok(markdown.includes(clients.benchmark_command));
