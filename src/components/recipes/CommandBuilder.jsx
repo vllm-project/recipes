@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useMemo, useCallback, useEffect, useRef } from "react";
+import { useState, useMemo, useCallback, useEffect, useId, useRef } from "react";
 import { createPortal } from "react-dom";
 import { track } from "@vercel/analytics";
 import { useSearchParams } from "next/navigation";
@@ -44,7 +44,7 @@ const FEATURE_MODE_NOTES = {
 // `gatedBy(recipe, activeStrategy)` hides an option when the recipe or current
 // strategy can't support it. This keeps casual users from selecting invalid
 // combos (e.g. EP on a dense model) while still exposing parallelism knobs.
-import { loadPreferences, savePreference, loadRecipeState, saveRecipeState } from "@/lib/preferences";
+import { kvOffloadPreference, loadPreferences, savePreference, loadRecipeState, restorePoolPreference, saveRecipeState } from "@/lib/preferences";
 
 function CopyButton({ text, className = "", onCopy }) {
   const [copied, setCopied] = useState(false);
@@ -487,19 +487,24 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
     // mount settles on (scalable + not opted out) — restoring it onto a
     // non-scalable profile would only trip the downgrade effect and hide the
     // pick until the user returns to supported hardware.
-    if (!linkedPool && !searchParams.get("kv_offload") && rs.kvOffload &&
+    let restoredPool = linkedPool;
+    if (!linkedPool && !searchParams.has("kv_offload") && rs.kvOffload &&
         (taxonomy.kv_offload?.[rs.kvOffload] ||
           (strategies[rs.kvOffload]?.deploy_type === "kv_store_lb" &&
             resolvedScalable && isKvStoreBrandSupported(resolvedHw) && isKvStoreSupported(rs.kvOffload, resolvedHwId)))) {
-      const savedPool = isAscendPoolOption(rs.kvOffload)
-        ? requestedPoolPreset(recipe, resolvedHwId, variant, rs.kvOffload, searchParams.get("preset"), searchParams.get("strategy") || rs.strategy)
-        : null;
-      if (savedPool || !isAscendPoolOption(rs.kvOffload)) {
+      const savedPool = restorePoolPreference(recipe, resolvedHwId, variant, searchParams, rs);
+      const pool = recipe.presets?.[savedPool];
+      const nodesAllowPool = !pool?.single_engine_pool || !searchParams.has("nodes") || nodeCount === 1;
+      if ((pool && nodesAllowPool) || !isAscendPoolOption(rs.kvOffload)) {
         setKvOffload(rs.kvOffload);
         setParam("kv_offload", rs.kvOffload);
-        if (savedPool) {
+        if (pool) {
+          restoredPool = savedPool;
+          // The same scope reset handles a restored pick and a click in the Preset row.
+          if (resolvedHwId !== hwId || pool.strategy !== activeStrategy) pendingPreset.current = savedPool;
           setPresetPick(savedPool);
-          setStrategyOverride(recipe.presets[savedPool].strategy);
+          setStrategyOverride(pool.strategy);
+          setParam("strategy", pool.strategy);
           setParam("preset", savedPool);
         }
       }
@@ -529,7 +534,9 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
     // Nodes: prefer the saved value; otherwise auto-bump if the resolved
     // hardware can't fit single-node (mirrors `setHw`'s bump). Non-scalable
     // hardware never bumps — it's locked to one node.
-    if (!searchParams.get("nodes") && !recipe.presets?.[linkedPool]?.single_engine_pool && supportsMultiNode && resolvedScalable) {
+    if (!searchParams.has("nodes") && recipe.presets?.[restoredPool]?.single_engine_pool) {
+      setNodeCount(1);
+    } else if (!searchParams.get("nodes") && supportsMultiNode && resolvedScalable) {
       const saved = parseInt(rs.nodes, 10);
       const v = recipe.variants?.[variant] || recipe.variants?.default || {};
       const multi = resolvedHw && needsMultiNode(recipe, strategies, resolvedHw, v, resolvedHwId);
@@ -998,6 +1005,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
 
   const pdPoolChoices = useMemo(() => matchingPoolPresets(recipe, hwId, "pd_cluster", variant), [recipe, hwId, variant]);
   const pdPoolPick = pdPoolChoices.find((p) => p.key === presetPick);
+  const pdPoolChoiceId = useId();
   const compatibleStrategies = useMemo(() => {
     return effectiveCompatibleStrategies(recipe).filter((s) => {
       const strat = strategies[s];
@@ -1141,7 +1149,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
   // (Intel XPU) regardless of a persisted pick from other hardware — keeps the
   // generated command a plain single-instance serve.
   const activeKvOffload = activePoolPreset?.select.kv_offload || (
-    kvOffloadDisabledByHw
+    isAscendPoolOption(kvOffload) || kvOffloadDisabledByHw
       ? ""
       : kvOffloadOptions[kvOffload]
       ? (kvOptAllowed(kvOffload) ? kvOffload : "")
@@ -1509,6 +1517,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
     const updates = { variant: key };
     if (key !== variant && !presetKey && activePoolPreset) {
       setKvOffload("");
+      saveRecipeState(recipe.hf_id, kvOffloadPreference(recipe));
       Object.assign(updates, { preset: "", kv_offload: "", point: "" });
     }
     if (!isPrecisionCompatible(currentProfile, v) || !isVariantHardwareSupported(v, hwId, currentProfile)) {
@@ -1553,6 +1562,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
   };
 
   const selectHardware = (id) => {
+    if (activePoolPreset && id === hwId) return;
     // Apply per-hw opt-in delta: turn off features the new hw opts out of,
     // and turn back on features the old hw opted out of that the new hw doesn't.
     // Features explicitly in recipe.opt_in_features stay off either way.
@@ -1658,7 +1668,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
       nodes: shouldBumpNodes ? bumpedNodes : shouldUnbumpNodes ? 1 : nodeCount,
       features: next,
       ...(nextModes !== featureModes ? { featureModes: nextModes } : {}),
-      ...(kvOffloadOk ? {} : { kvOffload: undefined, kvInstances: undefined }),
+      ...(kvOffloadOk ? {} : { ...kvOffloadPreference(recipe), kvInstances: undefined }),
     });
   };
 
@@ -1672,13 +1682,20 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
     const grow = needed > nodeCount;
     if (grow) setNodeCount(needed);
     const backend = recipe.presets?.[preset]?.select?.kv_offload;
-    if (activePoolPreset && !isAscendPoolOption(backend)) setKvOffload("");
+    const leavePool = activePoolPreset && !isAscendPoolOption(backend);
+    if (leavePool) {
+      setKvOffload("");
+      setPresetPick(preset || null);
+      setPointPick(null);
+    }
     syncUrl({ strategy: s, preset, point: "", ...((activePoolPreset || isAscendPoolOption(backend)) && { kv_offload: backend || "" }), ...(grow && { nodes: String(needed) }) });
     // Persisted per-recipe (keyed by hf_id), so picking TP here doesn't
     // affect any other recipe's default. Spec-decoding auto-enable for
     // latency strategies is handled by an effect below so it also fires
     // on initial mount when TP is the default recommendation.
-    saveRecipeState(recipe.hf_id, { strategy: s || undefined, ...(grow && { nodes: needed }) });
+    saveRecipeState(recipe.hf_id, {
+      strategy: s || undefined, ...(grow && { nodes: needed }), ...(leavePool && kvOffloadPreference(recipe)),
+    });
   };
 
   // "" = off · "simple"/"lmcache" = connector appended to the current serving
@@ -1704,7 +1721,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
       setKvInstanceIdx(0);
     }
     syncUrl({ kv_offload: v, ...(key || activePoolPreset ? { preset: key || "baseline", point: "", ...(!key && !isStrategySupported(activeServingStrategy) && { strategy: "" }) } : {}), ...(v ? {} : { kv_instances: "", kv_instance: "" }) });
-    saveRecipeState(recipe.hf_id, { kvOffload: v || undefined, ...(v ? {} : { kvInstances: undefined }) });
+    saveRecipeState(recipe.hf_id, { ...kvOffloadPreference(recipe, v, key), ...(v ? {} : { kvInstances: undefined }) });
   };
 
   // Mooncake instance count. The active topology's default stays out of the
@@ -1730,10 +1747,19 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
   };
 
   const selectNodes = (n) => {
+    if (activePoolPreset && n === nodeCount) return;
     setNodeCount(n);
     setStrategyOverride("");
-    syncUrl({ nodes: n === 1 ? "" : String(n), strategy: "" });
-    saveRecipeState(recipe.hf_id, { nodes: n, strategy: undefined });
+    if (activePoolPreset) {
+      setPresetPick(null);
+      setPointPick(null);
+      setKvOffload("");
+    }
+    syncUrl({
+      nodes: n === 1 ? "" : String(n), strategy: "",
+      ...(activePoolPreset && { preset: "", point: "", kv_offload: "" }),
+    });
+    saveRecipeState(recipe.hf_id, { nodes: n, strategy: undefined, ...(activePoolPreset && kvOffloadPreference(recipe)) });
   };
 
   const setPdNodes = (role, n) => {
@@ -1923,7 +1949,10 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
     const target = recipe.presets?.[key];
     const targetBackend = target?.select?.kv_offload;
     const poolUpdate = activePoolPreset || isAscendPoolOption(targetBackend) ? { kv_offload: isAscendPoolOption(targetBackend) ? targetBackend : "" } : {};
-    if (poolUpdate.kv_offload !== undefined) setKvOffload(poolUpdate.kv_offload);
+    if (poolUpdate.kv_offload !== undefined) {
+      setKvOffload(poolUpdate.kv_offload);
+      saveRecipeState(recipe.hf_id, kvOffloadPreference(recipe, poolUpdate.kv_offload, key));
+    }
     const otherVariant = target?.variants?.length && !target.variants.includes(variant) ? target.variants[0] : null;
     const otherStrategy = target?.strategy && target.strategy !== activeStrategy ? target.strategy : null;
     if (otherVariant || otherStrategy) {
@@ -3000,15 +3029,21 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
           <ConfigRow label="Strategy">
             <PillGroup>
               {compatibleStrategies.map((s) => {
-                const poolOnly = s === "pd_cluster" && !isStrategySupported(s) && pdPoolChoices.length === 1;
+                const poolOnly = s === "pd_cluster" && !isStrategySupported(s) && pdPoolChoices.length > 0;
+                const choosePool = poolOnly && pdPoolChoices.length > 1;
                 const supported = isStrategySupported(s) || poolOnly;
                 return (
                   <Pill
                     key={s}
                     active={activeServingStrategy === s}
                     disabled={!supported}
-                    onClick={() => supported && (poolOnly ? selectPreset(pdPoolChoices[0].key) : selectStrategy(s))}
-                    title={supported
+                    controls={choosePool ? pdPoolChoiceId : undefined}
+                    onClick={() => {
+                      if (choosePool) document.getElementById(pdPoolChoiceId)?.focus();
+                      else if (poolOnly) selectPreset(pdPoolChoices[0].key);
+                      else selectStrategy(s);
+                    }}
+                    title={choosePool ? "Choose a qualified PD pool in the Preset row." : supported
                       ? strategies[s]?.description
                       : `${strategies[s]?.display_name || s} isn't supported on ${hwProfile.display_name || hwId} for this model.`}
                   >
@@ -3065,7 +3100,8 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
                     const vName = otherVariant && (recipe.variants?.[otherVariant]?.label || recipe.variants?.[otherVariant]?.precision?.toUpperCase() || otherVariant);
                     const tags = [elsewhere && (strategies[p.strategy]?.short_label || sName), vName].filter(Boolean);
                     return (
-                      <Pill key={p.key} active={selected === p.key} pressed={selected === p.key} onClick={() => selectPreset(p.key)}
+                      <Pill key={p.key} id={p.key === (pdPoolPick || pdPoolChoices[0])?.key ? pdPoolChoiceId : undefined}
+                        active={selected === p.key} pressed={selected === p.key} onClick={() => selectPreset(p.key)}
                         title={[p.description || p.label, elsewhere && `Switches the strategy to ${sName}.`, vName && `Switches the variant to ${vName}.`].filter(Boolean).join("\n\n")}>
                         {p.label}
                         {tags.length > 0 && <span className="ml-1.5 text-[10px] font-normal text-muted-foreground">{tags.join(" · ")}</span>}
@@ -3942,9 +3978,11 @@ function PdNodeInput({ label, value, sharedNode, devices, gpuPerNode, onChange, 
 
 // A pick re-renders the command block above the rows; keep the clicked row
 // where it was on screen (see hold-in-place.js). Buttons only, so links inside
-// a row (Runbook, Source) still navigate.
+// a row (Runbook, Source) still navigate. A button directing focus to a
+// different control also lets the browser scroll its target into view.
 function keepClickedRowInPlace(e) {
-  if (!e.target.closest?.("button")) return;
+  const button = e.target.closest?.("button");
+  if (!button || button.hasAttribute("aria-controls")) return;
   holdInPlace(e.target.closest("[data-config-row]"));
 }
 
@@ -3984,7 +4022,7 @@ function HwStatusDot({ status }) {
   return <span className="inline-block w-1.5 h-1.5 rounded-full mr-1.5 shrink-0 bg-green-500" aria-hidden />;
 }
 
-function Pill({ active, onClick, title, dimmed, disabled, pressed, children }) {
+function Pill({ active, onClick, title, dimmed, disabled, pressed, id, controls, children }) {
   // disabled takes precedence over active — an "active but disabled" pill should
   // clearly look disabled (e.g. PD that was pre-selected but no longer fits).
   // dimmed de-emphasizes a selectable pill (dashed border, muted text).
@@ -3997,6 +4035,8 @@ function Pill({ active, onClick, title, dimmed, disabled, pressed, children }) {
         : "border-border text-muted-foreground hover:text-foreground hover:border-muted-foreground/40 hover:bg-muted/30";
   const btn = (
     <button
+      id={id}
+      aria-controls={controls}
       onClick={onClick}
       disabled={disabled}
       aria-disabled={disabled}

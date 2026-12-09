@@ -92,6 +92,7 @@ export function matchingPresets(recipe, hwId, strategyName, variantKey) {
 export function matchingPoolPresets(recipe, hwId, strategyName, variantKey, backend) {
   return matchingPresets(recipe, hwId, strategyName, variantKey)
     .filter((p) => (p.pd_launch || p.single_engine_pool) && isAscendPoolOption(p.select?.kv_offload)
+      && recipe.kv_offload_support?.[p.select.kv_offload] !== "unsupported"
       && (!backend || backend === p.select.kv_offload));
 }
 

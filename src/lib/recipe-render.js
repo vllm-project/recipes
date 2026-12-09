@@ -212,9 +212,12 @@ export function renderCommand(recipe, variantKey, strategy, hwId, nodeCount, fea
   // builder choices — frontend, PD router, features, DCP, KV offload — which
   // the rendering applies the way the builder does.
   const baseVariant = recipe.variants?.[variantKey] || recipe.variants?.default || {};
-  const presetKey = resolvePresetKey(recipe, hwId, strategy, presetPick, variantKey);
-  const sel = presetSelect(recipe, presetKey, pointPick) || {};
   const linked = opts.linked || new Set();
+  let presetKey = resolvePresetKey(recipe, hwId, strategy, presetPick, variantKey);
+  const candidate = recipe.presets?.[presetKey];
+  if (linked.has("kv_offload") && (candidate?.pd_launch || candidate?.single_engine_pool)
+      && kvOffload !== candidate.select?.kv_offload) presetKey = BASELINE;
+  const sel = presetSelect(recipe, presetKey, pointPick) || {};
   const pick = (param, selValue, optValue) => (linked.has(param) ? optValue : (selValue ?? optValue));
   let feats = [...features];
   const modes = { ...(opts.modes || {}) };
@@ -258,7 +261,7 @@ export function renderCommand(recipe, variantKey, strategy, hwId, nodeCount, fea
   const synthesize = (pools = pdNodes) => resolveCommand(
     recipe, variantKey, strategy, hwId, feats, strategies, taxonomy, opts.advancedArgs || [], nodeCount, pools,
     modes, applied.kvOffload, opts.kvInstances ?? null, applied.frontend,
-    applied.pdRouter, opts.pdTransport ?? "http", applied.dcp, presetPick, pointPick, applied.pdConnector, opts.poolInputs
+    applied.pdRouter, opts.pdTransport ?? "http", applied.dcp, presetKey, pointPick, applied.pdConnector, opts.poolInputs
   );
   const failed = (e) => {
     // A preset is authored config with nothing to fall back to: fail the build
@@ -680,7 +683,8 @@ const parseIntParam = (v) => {
 // null when the selection can't be rendered.
 export function requestedPoolPreset(recipe, hwId, variant, backend, pick, strategyName) {
   const preset = recipe.presets?.[pick];
-  if ((!pick && !backend) || (backend && !isAscendPoolOption(backend))) return null;
+  // A missing backend inherits the named preset. An explicit empty value selects Off.
+  if ((!pick && backend == null) || (backend != null && !isAscendPoolOption(backend))) return null;
   if (pick && ((!preset?.pd_launch && !preset?.single_engine_pool) || (backend && preset.select.kv_offload !== backend))) return null;
   if (recipe.kv_offload_support?.[backend || preset?.select.kv_offload] === "unsupported") return null;
   const strategies = strategyName ? [strategyName] : preset ? [preset.strategy]

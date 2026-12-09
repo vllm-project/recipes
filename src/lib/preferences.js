@@ -1,3 +1,6 @@
+import { isAscendPoolOption } from "./recipe-presets.js";
+import { requestedPoolPreset } from "./recipe-render.js";
+
 /**
  * User preferences persisted across sessions via localStorage.
  *
@@ -45,6 +48,26 @@ export function loadRecipeState(hfId) {
   } catch {
     return {};
   }
+}
+
+// A backend can have several qualified launches on the same hardware. Store
+// the user's explicit preset and its strategy together with the backend.
+export function kvOffloadPreference(recipe, backend, pick) {
+  const preset = recipe.presets?.[pick];
+  const pool = isAscendPoolOption(backend) && preset?.select?.kv_offload === backend;
+  return {
+    kvOffload: backend || undefined,
+    poolPreset: pool ? pick : undefined,
+    ...(pool && { strategy: preset.strategy }),
+  };
+}
+
+export function restorePoolPreference(recipe, hwId, variant, query, saved) {
+  if (query.has("kv_offload") || !isAscendPoolOption(saved.kvOffload)) return null;
+  // Older records have no preset key. They restore only when the backend
+  // selects a unique preset; stale keys and explicit URL choices are respected.
+  return requestedPoolPreset(recipe, hwId, variant, saved.kvOffload,
+    query.get("preset") ?? saved.poolPreset, query.get("strategy") ?? saved.strategy);
 }
 
 // Merge `partial` into the recipe's state. Keys with empty/undefined values
