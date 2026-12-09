@@ -123,6 +123,28 @@ function hardwareKeyedValue(map, hwProfile, hwProfileId) {
 }
 
 /**
+ * The entries of a `hardware_overrides` map (recipe, variant or strategy level)
+ * that apply to one GPU:
+ *   - `general`: the most specific family key present, `arch:<compute_arch>` >
+ *     generation > lowercase brand > `default` (one wins, so a `hopper` block
+ *     takes precedence over an `nvidia` fallback);
+ *   - `exact`: the GPU's own profile id.
+ * Callers apply `general` and then `exact`, so an exact-GPU entry adds to the
+ * family entry instead of replacing it. Every level shares this keyspace.
+ */
+export function hardwareOverrideEntries(map, hwProfile, hwProfileId) {
+  if (!map || typeof map !== "object") return { general: undefined, exact: undefined };
+  const gen = normalizeGeneration(hwProfile?.generation || hwProfile?.gpu_generation);
+  const brand = typeof hwProfile?.brand === "string" ? hwProfile.brand.toLowerCase() : null;
+  const arch = hwProfile?.compute_arch;
+  const general = (arch ? map[`arch:${arch}`] : undefined)
+    ?? (gen ? map[gen] : undefined)
+    ?? (brand ? map[brand] : undefined)
+    ?? map.default;
+  return { general, exact: hwProfileId != null ? map[hwProfileId] : undefined };
+}
+
+/**
  * Resolve a numeric parallel size. A recipe may use a bare number or a
  * hardware-aware map keyed by exact GPU id, compute architecture, generation,
  * brand, or `default`.
@@ -1370,7 +1392,7 @@ export function cu129DockerImage(image, minVllmVersion = null) {
 export function hardwareInstall(recipe, variant, hwProfile, hwId) {
   return variant?.hardware_overrides?.[hwId]?.install
     || recipe?.hardware_overrides?.[hwId]?.install
-    || variant?.hardware_overrides?.[hwProfile?.generation]?.install
+    || hardwareOverrideEntries(variant?.hardware_overrides, hwProfile, hwId).general?.install
     || hwProfile?.install
     || null;
 }
@@ -1420,8 +1442,7 @@ export function computeDockerMeta(recipe, variant, hwProfile, hwId = null, taxon
   const brandKey = isApple ? "apple" : isPpu ? "ppu" : isTpu ? "tpu" : isAmd ? "amd" : isIntel ? "intel" : "nvidia";
   // Exact variant+hardware image overrides win over variant-wide and
   // model-wide images (for example, an MI355X-only ROCm nightly).
-  const exact = variant?.hardware_overrides?.[hwId];
-  const generation = variant?.hardware_overrides?.[hwProfile?.generation];
+  const { exact, general: generation } = hardwareOverrideEntries(variant?.hardware_overrides, hwProfile, hwId);
   const imageOwner = [exact, generation, hwProfile].find((entry) => entry?.docker_image);
 
   const isCudaMap = (v) =>
@@ -1814,21 +1835,14 @@ function shellQuote(s) {
 export function resolveOmniCommand(recipe, variantKey, task, hwProfile, hwProfileId = null) {
   const variant = recipe.variants?.[variantKey] || recipe.variants?.default || {};
   const modelId = task?.modelId || variant.model_id || recipe.model?.model_id || "unknown";
-  const gen = normalizeGeneration(hwProfile?.generation || hwProfile?.gpu_generation);
-  const isNvidia = hwProfile?.brand === "NVIDIA";
-
   const env = {};
   Object.assign(env, recipe.model?.base_env || {});
   if (variantKey !== "default" && variant.extra_env) Object.assign(env, variant.extra_env);
-  const ho = recipe.hardware_overrides?.[gen]
-    || (isNvidia ? recipe.hardware_overrides?.nvidia : null);
+  const { general: ho, exact: recipeExactHo } = hardwareOverrideEntries(recipe.hardware_overrides, hwProfile, hwProfileId);
   if (ho?.extra_env) Object.assign(env, ho.extra_env);
-  const variantGenHo = variant?.hardware_overrides?.[gen]
-    || (isNvidia ? variant?.hardware_overrides?.nvidia : null);
+  const { general: variantGenHo, exact: variantExactHo } = hardwareOverrideEntries(variant?.hardware_overrides, hwProfile, hwProfileId);
   if (variantGenHo?.extra_env) Object.assign(env, variantGenHo.extra_env);
-  const variantExactHo = hwProfileId
-    ? variant?.hardware_overrides?.[hwProfileId]
-    : null;
+  if (recipeExactHo?.extra_env) Object.assign(env, recipeExactHo.extra_env);
   if (variantExactHo?.extra_env) Object.assign(env, variantExactHo.extra_env);
 
   const args = [];
@@ -1837,6 +1851,7 @@ export function resolveOmniCommand(recipe, variantKey, task, hwProfile, hwProfil
   if (task?.extraArgs?.length) args.push(...task.extraArgs);
   if (ho?.extra_args) args.push(...ho.extra_args);
   if (variantGenHo?.extra_args) args.push(...variantGenHo.extra_args);
+  if (recipeExactHo?.extra_args) args.push(...recipeExactHo.extra_args);
   if (variantExactHo?.extra_args) args.push(...variantExactHo.extra_args);
   // `omni.port` is the recipe's port override. Emit it after the arg sources
   // above so dedupeArgs's last-wins rule lets it beat a `--port` already
@@ -2501,23 +2516,24 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
     //    nothing. Unlike the top-level variant `extra_args` (step 2), the
     //    generation HO applies to the `default` variant too — it's hardware-
     //    conditional config, not a checkpoint delta.
-    const isNvidia = hwProfile?.brand === "NVIDIA";
-    const strategyHo = so?.hardware_overrides?.[gen]
-      || (isNvidia ? so?.hardware_overrides?.nvidia : null);
-    if (strategyHo) {
-      if (strategyHo.extra_args) args.push(...strategyHo.extra_args);
+    //    Family keys resolve through `hardwareOverrideEntries` (arch >
+    //    generation > brand > `default`); exact-GPU keys at every level are
+    //    additive and applied after the family layer.
+    const recipeHo = hardwareOverrideEntries(recipe.hardware_overrides, hwProfile, hwProfileId);
+    const strategyHo = hardwareOverrideEntries(so?.hardware_overrides, hwProfile, hwProfileId);
+    if (strategyHo.general) {
+      if (strategyHo.general.extra_args) args.push(...strategyHo.general.extra_args);
     } else {
-      const recipeHo = recipe.hardware_overrides?.[gen]
-        || (isNvidia ? recipe.hardware_overrides?.nvidia : null);
-      if (recipeHo?.extra_args) args.push(...recipeHo.extra_args);
-      const variantGenHo = variant?.hardware_overrides?.[gen]
-        || (isNvidia ? variant?.hardware_overrides?.nvidia : null);
+      if (recipeHo.general?.extra_args) args.push(...recipeHo.general.extra_args);
+      const variantGenHo = hardwareOverrideEntries(variant?.hardware_overrides, hwProfile, hwProfileId).general;
       if (variantGenHo?.extra_args) args.push(...variantGenHo.extra_args);
     }
-    // Exact-GPU strategy and role tweaks are a final, additive layer. They
-    // handle exceptions within one generation without replacing its baseline.
-    const strategyExactHo = so?.hardware_overrides?.[hwProfileId];
-    if (strategyExactHo?.extra_args) args.push(...strategyExactHo.extra_args);
+    // Exact-GPU recipe, strategy and role tweaks are a final, additive layer.
+    // They handle exceptions within one generation without replacing its
+    // baseline. (The variant's exact-GPU entry is applied with the variant's
+    // own args in step 2.)
+    if (recipeHo.exact?.extra_args) args.push(...recipeHo.exact.extra_args);
+    if (strategyHo.exact?.extra_args) args.push(...strategyHo.exact.extra_args);
     const roleExactHo = roleOverride
       ? so?.[roleOverride]?.hardware_overrides?.[hwProfileId]
       : null;
@@ -2828,21 +2844,17 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
     // otherwise the recipe baseline applies to every variant and the variant's
     // own generation block layers on top additively (applies to `default` too).
     // An exact-GPU strategy delta is then applied last.
-    const envIsNvidia = hwProfile?.brand === "NVIDIA";
-    const envStrategyHo = so?.hardware_overrides?.[gen]
-      || (envIsNvidia ? so?.hardware_overrides?.nvidia : null);
-    if (envStrategyHo) {
-      if (envStrategyHo.extra_env) Object.assign(env, envStrategyHo.extra_env);
+    const envRecipeHo = hardwareOverrideEntries(recipe.hardware_overrides, hwProfile, hwProfileId);
+    const envStrategyHo = hardwareOverrideEntries(so?.hardware_overrides, hwProfile, hwProfileId);
+    if (envStrategyHo.general) {
+      if (envStrategyHo.general.extra_env) Object.assign(env, envStrategyHo.general.extra_env);
     } else {
-      const envRecipeHo = recipe.hardware_overrides?.[gen]
-        || (envIsNvidia ? recipe.hardware_overrides?.nvidia : null);
-      if (envRecipeHo?.extra_env) Object.assign(env, envRecipeHo.extra_env);
-      const envVariantGenHo = variant?.hardware_overrides?.[gen]
-        || (envIsNvidia ? variant?.hardware_overrides?.nvidia : null);
+      if (envRecipeHo.general?.extra_env) Object.assign(env, envRecipeHo.general.extra_env);
+      const envVariantGenHo = hardwareOverrideEntries(variant?.hardware_overrides, hwProfile, hwProfileId).general;
       if (envVariantGenHo?.extra_env) Object.assign(env, envVariantGenHo.extra_env);
     }
-    const envStrategyExactHo = so?.hardware_overrides?.[hwProfileId];
-    if (envStrategyExactHo?.extra_env) Object.assign(env, envStrategyExactHo.extra_env);
+    if (envRecipeHo.exact?.extra_env) Object.assign(env, envRecipeHo.exact.extra_env);
+    if (envStrategyHo.exact?.extra_env) Object.assign(env, envStrategyHo.exact.extra_env);
     const envRoleExactHo = roleOverride
       ? so?.[roleOverride]?.hardware_overrides?.[hwProfileId]
       : null;

@@ -101,6 +101,13 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
     additionalProperties: { properties: { docker_ipc: false } },
   };
 
+  // Synthesis reads these only from the selected GPU's own entry, never from a
+  // generation, brand, arch or `default` key, where they would be ignored.
+  const exactOnlyOverrides = {
+    properties: Object.fromEntries(profileIds.map((id) => [id, true])),
+    additionalProperties: { properties: { vram_minimum_gb: false, docker_shm_size: false } },
+  };
+
   const dockerImage = { anyOf: [{ type: "string" }, { type: "object", additionalProperties: { type: "string" }, not: { required: ["ppu"] } }] };
   const variant = obj({
     precision: { type: "string", description: "bf16 | fp16 | fp8 | int8 | awq | gptq | int4 | nvfp4 | fp4 | mxfp4 | mxfp8 | …" },
@@ -148,7 +155,7 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
         },
         then: { required: ["docker_image"], properties: { docker_image: { minLength: 1 } } },
       }),
-      allOf: [npuIpcOverrides],
+      allOf: [npuIpcOverrides, exactOnlyOverrides],
     },
   }, { required: ["precision", "vram_minimum_gb"] });
 
@@ -165,7 +172,8 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
     vllm_args: strings,
     env: envMap,
     parallel_flag: { type: "string" },
-    hardware_overrides: keyed(hwKey, extraArgsEnv()),
+    // Read only for the selected GPU's own id (presets mount here too).
+    hardware_overrides: keyed(gpuId, extraArgsEnv()),
   });
 
   const strategyOverride = obj({
