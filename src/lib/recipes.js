@@ -103,6 +103,23 @@ export function getRecipesByOrg(org) {
 }
 
 /**
+ * Resolve a `meta.related_recipes` entry. Entries are either a `"<org>/<repo>"`
+ * HF id or the older recipe slug, and SCHEMA.md documents the org half as
+ * lowercase while directory names keep the author's casing. Match
+ * case-insensitively so both spellings resolve.
+ */
+export function resolveRecipeRef(recipes, ref) {
+  const target = String(ref).toLowerCase();
+  return (
+    recipes.find(
+      (r) =>
+        r.hf_id.toLowerCase() === target ||
+        (r.meta?.slug && String(r.meta.slug).toLowerCase() === target),
+    ) || null
+  );
+}
+
+/**
  * If `<org>/<repo>` is the `model_id` of some variant of another recipe,
  * return the parent recipe + variant key so the route can redirect to
  * `/<parent.hf_org>/<parent.hf_repo>?variant=<key>`. Otherwise null.
