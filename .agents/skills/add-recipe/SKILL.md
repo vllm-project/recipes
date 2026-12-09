@@ -105,13 +105,15 @@ steps. Those drift from the generated command the moment either side changes.
 2. **Confirm every HF id.** Preserve the exact `<org>/<repo>` string. Resolve the
    canonical recipe repo and every alternate checkpoint independently. Verify access
    using the configured credential through the normal HF client; do not substitute a
-   similarly named cached model or invent an alias.
+   similarly named cached model or invent an alias. If the checkpoint is also on
+   ModelScope, record that repo id too: it becomes a `hub: modelscope` variant
+   (SCHEMA.md → `hub`), not a link in the guide.
 3. **Fetch model metadata.** Run `bash scripts/hf-info.sh <org>/<repo>` (in the recipes checkout) or inspect the
    staged checkpoint's `config.json` / `params.json`. Extract:
    - `architecture`: `moe` if `num_experts`, `num_local_experts`, `moe.num_experts`, or a `*MoE*` architecture name is present. Otherwise `dense`.
    - the exact `architectures[]` / `model_type`; confirm the runtime resolves that
      architecture without a custom alias.
-   - `parameter_count`: total params (e.g. `"671B"`, `"70B"`). Use HF model card or the sum of shard sizes.
+   - `parameter_count`: total params (e.g. `"671B"`, `"70B"`), from the HF API's `safetensors.total` (`curl -s https://huggingface.co/api/models/<org>/<repo> | jq .safetensors.total`) or the model card. Not the model name's rounded figure, and not the sum of shard sizes, which is bytes (see SCHEMA.md → `model`).
    - `active_parameters`: for MoE, the activated-per-token count (e.g. `"37B"` on DeepSeek-V3.2). For dense, equal to `parameter_count`.
    - `context_length`: `max_position_embeddings` from `config.json` (for VL models, from `text_config.max_position_embeddings`).
    - `min_vllm_version`: earliest stable support if known. For a source-only preview,
@@ -249,6 +251,7 @@ some variants). Field reference: the `presets` entry in SCHEMA.md.
 Before committing:
 
 1. From the recipes checkout, `node scripts/validate-source.mjs --source vllm --dir ~/vllm/recipes` (or `--source vllm-omni --dir ~/vllm-omni/recipes`) passes — the same strict assemble + JSON API build the owning repo's PR check runs (or `node scripts/build-recipes-api.mjs` with `sources.local.yaml` pointing at your checkout) — and the new recipe appears in the line count.
+   Fix every `⚠` line the build prints for your recipe: an unverified default hardware (set `meta.default_hardware`) or a missing `## Prerequisites` / `## References` guide section.
 2. `node -e "const d = require('./public/<hf_org>/<hf_repo>.json'); console.log(d.model.parameter_count, d.variants.default.vram_minimum_gb)"` prints sensible values.
 3. In the owning repo, inspect `git diff --check` and confirm the YAML top-level key order matches SCHEMA.md.
 4. If the recipe marks any KV-store mode `unsupported` under `kv_cache_strategy_hardware`, spot-check `public/<hf_org>/<hf_repo>/hw/<gpu>/strategies/`: no `kv_store_*` file may exist for an opted-out GPU (they are emitted for all other scalable hardware by default).
