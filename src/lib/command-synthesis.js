@@ -1979,8 +1979,9 @@ export function resolveCommand(...params) {
       && inheritedRoleMode(role) === mode && (strategyNodes == null || strategyNodes === nodes);
   };
   const eff = raw ? effectivePreset(raw, params[18], inheritedRoleMode, hwProfile?.gpu_count) : null;
-  if ((raw?.pd_launch || raw?.single_engine_pool) && eff.select.kv_offload !== backend) {
-    throw new RangeError("A pool point must keep its preset backend");
+  if ((raw?.pd_launch || raw?.single_engine_pool) && eff.select?.kv_offload !== backend) {
+    const layout = raw.pd_launch ? "pd_launch" : "single_engine_pool";
+    throw new RangeError(`${layout}: a pool point must keep its preset backend`);
   }
   params[0] = withPreset(recipe, presetKey, hwProfileId, strategyName, { variantKey, effectivePreset: eff });
   const result = resolveCommandImpl(dcpOut, ...params.slice(0, 17), params[19] ?? null, eff, inheritsStrategyTp, params[20]);
@@ -3048,7 +3049,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
     if (!ascend || pdConnectorSel !== "mooncake_ascend")
       throw new RangeError("pd_launch requires Ascend PD and the Mooncake transfer connector");
     if (dcpSize != null && dcpSize !== poolRoleMeta(preset, "decode").dcp)
-      throw new RangeError("DCP conflicts with the fixed decode role");
+      throw new RangeError("pd_launch: DCP conflicts with the fixed decode role");
     return renderAscendPoolLaunch({ preset, pdNodes, poolInputs, architecture: recipe.model?.architecture, proxy: ascend, selectedConnector: pdConnectorSel,
       build: (role, instance) => ({ argv: formatArgv(buildArgsRaw(role, null, 0, instance)), env: { ...buildEnv(role), ...instance.env } }),
     });

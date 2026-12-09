@@ -59,7 +59,7 @@ function validBind(bind, hosts) {
 function checkProxyMode(layout, bind, protocols) {
   const mode = layout.proxy.mode ?? "standard";
   if (mode === "standard") return;
-  if (mode !== "layerwise" || !protocols.has(layerwisePush))
+  if (mode !== "layerwise" || (protocols && !protocols.has(layerwisePush)))
     fail("proxy.mode layerwise requires MooncakeConnectorV2 live layerwise push");
   if (layout.proxy.args?.includes("--workers")) fail("the layerwise proxy does not accept --workers");
   if (!validBind(bind, layout.hosts)) fail("the layerwise proxy requires a reachable proxy.bind address");
@@ -310,7 +310,9 @@ export function validateAscendPoolLaunch(preset, hardware, architecture) {
     }
   }
   if (!unresolvedConnector && !storeWorkers.size) fail("a pool launch requires at least one worker with AscendStoreConnector");
-  checkProxyMode(layout, proxy.bind, protocols);
+  // If every connector depends on defaults or JSON edits, only the final
+  // worker argv can establish the live protocol. Still validate the proxy.
+  checkProxyMode(layout, proxy.bind, unresolvedConnector && !protocols.size ? null : protocols);
   if (usedHosts.size !== hosts.length) fail("every declared host must be used");
   if (stages === undefined) return;
   const started = new Set();

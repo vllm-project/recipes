@@ -6,6 +6,7 @@ import path from "node:path";
 import { test } from "node:test";
 import yaml from "js-yaml";
 import { poolRecipe } from "./fixtures/ascend-pool.mjs";
+import { resolveCommand } from "../src/lib/command-synthesis.js";
 import { loadStrategies } from "../src/lib/strategies.js";
 import { loadTaxonomy } from "../src/lib/taxonomy.js";
 import { renderCommand, resolveSelection } from "../src/lib/recipe-render.js";
@@ -106,6 +107,41 @@ test("the PD strategy offers only the pool backends enabled for this model", () 
   assert.equal(poolPresetForSelection(...scope, backend, "pd"), null);
   recipe.kv_offload_support[mooncake] = "unsupported";
   assert.deepEqual(choices(), []);
+});
+
+test("missing pool selectors report preset and point validation errors together", () => {
+  for (const key of ["mooncake", "pd"]) {
+    const recipe = poolRecipe();
+    const preset = recipe.presets[key];
+    delete preset.select;
+    preset.points = { inherited: { label: "Inherited", remove_args: ["invalid-flag"] } };
+    const errors = validatePresets(recipe, taxonomy, recipe.compatible_strategies, [], strategies.pd_cluster.connectors);
+    assert.ok(errors.some((message) => message.startsWith(`presets.${key}:`) && message.includes("backend")), errors);
+    assert.ok(errors.some((message) => message.startsWith(`presets.${key}.points.inherited.remove_args:`)), errors);
+  }
+});
+
+test("pool point and decode conflicts identify their deployment for the builder", () => {
+  const recipe = poolRecipe();
+  const render = (key, point, dcp) => {
+    const preset = recipe.presets[key];
+    return resolveCommand(recipe, "default", preset.strategy, preset.hardware, [], strategies, taxonomy,
+      [], 1, null, {}, preset.select.kv_offload, null, "python", preset.select.pd_router, "http",
+      dcp, key, point, preset.select.pd_connector);
+  };
+  for (const [key, otherBackend, layout] of [
+    ["mooncake", "ascend_store_memcache", "single_engine_pool"],
+    ["pd", "ascend_store_mooncake", "pd_launch"],
+  ]) {
+    recipe.presets[key].points = { conflicting: { label: "Conflicting", select: { kv_offload: otherBackend } } };
+    assert.throws(() => render(key, "conflicting", null), {
+      name: "RangeError", message: `${layout}: a pool point must keep its preset backend`,
+    });
+  }
+  delete recipe.presets.pd.points;
+  assert.throws(() => render("pd", null, 32), {
+    name: "RangeError", message: "pd_launch: DCP conflicts with the fixed decode role",
+  });
 });
 
 test("invalid layouts cannot publish a preset", () => {
