@@ -934,12 +934,9 @@ processes, or an instance's `command/argv` to start one. `serve_argv` exposes
 the model arguments for inspection. Run the commands in the indicated existing
 containers. Site bindings entered in the builder stay out of shared URLs.
 
-The [sample overlays](scripts/fixtures/ascend-pools/overlays) include single-engine
-DeepSeek-V4.1-Flash and Qwen3.8-27B presets, as well as the MiniMax M3.1 Flash
-and Qwen3.8 Flash Next PD examples. Run
-`pnpm preview:ascend-pools` to open these examples through the regular model
-pages or `pnpm test:ascend-pools` to validate their published renderings.
-Production channels obtain model presets through the normal Ascend source lock.
+Model-specific pool presets belong in the Ascend source's `recipes/overlays/`
+directory. Recipes loads them with its normal source lock. Run
+`pnpm test:ascend-pools` to check the launch renderer and exports.
 
 ### Router ports in PD presets
 

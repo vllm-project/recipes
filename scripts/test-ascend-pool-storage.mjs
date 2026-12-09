@@ -4,11 +4,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import yaml from "js-yaml";
+import { memcachePdPreset } from "./fixtures/ascend-pool.mjs";
 import { renderAscendPoolLaunch, validateAscendPoolLaunch } from "../src/lib/ascend-pool-launch.js";
 
-const fixture = new URL("./fixtures/ascend-pools/overlays/Qwen/Qwen3.8-Flash-Next.yaml", import.meta.url);
-const { presets } = yaml.load(fs.readFileSync(fixture, "utf8"));
 const storage = "ock.mmc.local_service.storage.enabled";
 const force = "ubsio.standalone.force_new_disk";
 
@@ -41,32 +39,32 @@ function environment(t) {
   return { dir: dir.replaceAll("\\", "/"), run };
 }
 
-function presetFor(key, mode) {
-  const preset = structuredClone(presets[key]);
+function presetFor(mode, sharedConfig = false) {
+  const preset = memcachePdPreset(sharedConfig);
   if (mode !== undefined) preset.pd_launch.memcache_storage = mode;
   return preset;
 }
 
-function render(dir, mode, key = "ascend_950dt_memcache_pool") {
-  const preset = presetFor(key, mode);
+function render(dir, mode, sharedConfig = false) {
+  const preset = presetFor(mode, sharedConfig);
   validateAscendPoolLaunch(preset, { brand: "Huawei", gpu_count: 16 });
   return renderAscendPoolLaunch({ preset, poolInputs: { MEMCACHE_CONFIG_DIR: dir, HOST_PD0: "127.0.0.1" },
     proxy: { script: "proxy.py" }, selectedConnector: "mooncake_ascend",
     build(role) {
       const lane = preset.roles[role];
       return { argv: ["vllm", "serve", "test-model", ...lane.args],
-        env: { MMC_LOCAL_CONFIG_PATH: lane.env?.MMC_LOCAL_CONFIG_PATH ?? preset.env.MMC_LOCAL_CONFIG_PATH } };
+        env: { MMC_LOCAL_CONFIG_PATH: lane.env.MMC_LOCAL_CONFIG_PATH } };
     },
   });
 }
 
 test("only Memcache presets can select an explicit storage mode", () => {
   for (const mode of ["auto", "", null, true]) {
-    const preset = presetFor("ascend_950dt_memcache_pool", mode);
+    const preset = presetFor(mode);
     assert.throws(() => validateAscendPoolLaunch(preset, { brand: "Huawei", gpu_count: 8 }), /memcache_storage/);
   }
   for (const mode of ["dram", "ssd"]) {
-    const preset = presetFor("ascend_950dt_memcache_pool", mode);
+    const preset = presetFor(mode);
     preset.select.kv_offload = "ascend_store_mooncake";
     assert.throws(() => validateAscendPoolLaunch(preset, { brand: "Huawei", gpu_count: 8 }), /memcache_storage/);
   }
@@ -103,7 +101,7 @@ test("DRAM guard accepts the documented LocalService files and checks both roles
 
 test("DRAM preflight rejects ambiguous, disk-backed, unknown and missing LocalService files", (t) => {
   const { dir, run } = environment(t);
-  const [check] = render(dir, "dram", "ascend_a3_memcache_pool").pdLaunch.preflight;
+  const [check] = render(dir, "dram", true).pdLaunch.preflight;
   assert.equal(check.paths.length, 1, "the shared P/D config is checked once");
   const [file] = check.paths;
   assert.equal(path.dirname(file), dir);
