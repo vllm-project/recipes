@@ -394,6 +394,15 @@ function validateReferences(recipe, sourceFile, taxonomy, platformIds) {
     errors.push(`default_strategy: "${ds}" is not offered by this recipe (offered: ${[...offered].join(", ") || "none"})`);
   }
 
+  // `meta.related_recipes` is resolved by the page case-insensitively (see
+  // resolveRecipeRef). An entry that matches neither an HF id nor a slug renders
+  // no Related row at all, so reject it here instead of losing it silently.
+  for (const ref of recipe?.meta?.related_recipes || []) {
+    if (!allRecipeRefs.has(String(ref).toLowerCase())) {
+      errors.push(`meta.related_recipes: "${ref}" matches no recipe id or slug`);
+    }
+  }
+
   if (errors.length) {
     const rel = sourceRel(sourceFile);
     throw new Error(`Unresolvable references in ${rel}:\n  - ${errors.join("\n  - ")}`);
@@ -505,9 +514,11 @@ const modelsDir = path.join(CONTENT, "models");
 // as its own recipe, so a sibling recipe must not also promote a "Ring-1T-FP8"
 // variant).
 const allRecipeHfIds = new Set();
+const allRecipeRefs = new Set();
 const schemaFailures = [];
 for (const file of findYamlFiles(modelsDir)) {
-  if (!validateRecipe(normalizeDates(readYaml(file)))) {
+  const doc = normalizeDates(readYaml(file));
+  if (!validateRecipe(doc)) {
     schemaFailures.push(`${sourceRel(file)}:\n    - ${schemaErrors(validateRecipe.errors).join("\n    - ")}`);
   }
   const rel = path.relative(modelsDir, file);
@@ -516,7 +527,9 @@ for (const file of findYamlFiles(modelsDir)) {
     const org = parts[0];
     const repo = parts[parts.length - 1].replace(/\.(yaml|yml)$/, "");
     allRecipeHfIds.add(`${org}/${repo}`);
+    allRecipeRefs.add(`${org}/${repo}`.toLowerCase());
   }
+  if (doc?.meta?.slug) allRecipeRefs.add(String(doc.meta.slug).toLowerCase());
 }
 if (schemaFailures.length) {
   throw new Error(`Recipes don't match the schema (SCHEMA.md, /recipe.schema.json):\n  ${schemaFailures.join("\n  ")}`);

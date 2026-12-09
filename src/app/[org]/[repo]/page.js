@@ -1,7 +1,7 @@
 import { Suspense } from "react";
 import Link from "next/link";
 import { notFound, redirect } from "next/navigation";
-import { getAllRecipes, getAllRoutablePairs, findVariantRedirect, getRecipeByHfId } from "@/lib/recipes";
+import { getAllRecipes, getAllRoutablePairs, findVariantRedirect, getRecipeByHfId, resolveRecipeRef } from "@/lib/recipes";
 import { omniOutputs, recipeHref, toBuilderRecipe } from "@/lib/recipe-utils";
 import { siteUrl } from "@/lib/site-url";
 import { loadStrategies } from "@/lib/strategies";
@@ -200,9 +200,10 @@ export default async function RecipePage({ params, searchParams }) {
   const enabledPlatforms = resolveRecipePlatforms(recipe.meta?.platforms);
 
   const allRecipes = getAllRecipes();
-  // related_recipes can be either "org/repo" HF id or the old slug format
+  // related_recipes can be either "org/repo" HF id or the old slug format; both
+  // are matched case-insensitively (see resolveRecipeRef).
   const related = (recipe.meta.related_recipes || [])
-    .map((s) => allRecipes.find((r) => r.hf_id === s || r.meta.slug === s))
+    .map((s) => resolveRecipeRef(allRecipes, s))
     .filter(Boolean);
 
   // JSON-LD @graph: TechArticle is the spec'd primary type (PROD-8), but
