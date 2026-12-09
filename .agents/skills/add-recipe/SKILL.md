@@ -251,11 +251,12 @@ some variants). Field reference: the `presets` entry in SCHEMA.md.
 Before committing:
 
 1. From the recipes checkout, `node scripts/validate-source.mjs --source vllm --dir ~/vllm/recipes` (or `--source vllm-omni --dir ~/vllm-omni/recipes`) passes — the same strict assemble + JSON API build the owning repo's PR check runs (or `node scripts/build-recipes-api.mjs` with `sources.local.yaml` pointing at your checkout) — and the new recipe appears in the line count.
-   Fix every `⚠` line the build prints for your recipe: an unverified default hardware (set `meta.default_hardware`) or a missing `## Prerequisites` / `## References` guide section.
+   Fix every `⚠` line the build prints for your recipe, such as a missing `## Prerequisites` / `## References` guide section.
 2. `node -e "const d = require('./public/<hf_org>/<hf_repo>.json'); console.log(d.model.parameter_count, d.variants.default.vram_minimum_gb)"` prints sensible values.
 3. In the owning repo, inspect `git diff --check` and confirm the YAML top-level key order matches SCHEMA.md.
 4. If the recipe marks any KV-store mode `unsupported` under `kv_cache_strategy_hardware`, spot-check `public/<hf_org>/<hf_repo>/hw/<gpu>/strategies/`: no `kv_store_*` file may exist for an opted-out GPU (they are emitted for all other scalable hardware by default).
 5. Preview the recipe route and select each authored hardware, variant, strategy, and feature. Verify the Install tabs, serve command, Verify model id, Bench model id, verified badge, and Guide links.
+   If the recipe is written for one specific hardware (its guide, numbers and `performance_headline` all come from it, e.g. a single consumer card), set `meta.default_hardware` to it so the page opens there with the verified badge. A general-purpose model with extra verifications on other hardware keeps the default.
 6. Compare the displayed command with the exact successful runtime command. Clearly label any advertised-but-untested context length or optional feature.
 7. The guide has no launch commands or env blocks for anything the builder renders (`grep -n "vllm serve\|dynamo.vllm\|^  export " <recipe>`), and no "select … in the builder" steps.
 8. For each preset: open `public/<hf_org>/<hf_repo>/presets/<key>.json` and check every point's command; in the preview, pick the preset and each point and confirm `select` set the router / frontend / features you expect and the docker command uses the pinned image.
