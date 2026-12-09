@@ -61,6 +61,7 @@ export const PROVIDERS = {
   "autotrust":       { display_name: "AutoTrust",                logo: "/providers/autotrust.jpeg" },
   "adventists-ai":   { display_name: "Adventists AI",            logo: "/providers/adventists-ai.jpeg" },
   "Amazon-FMR":      { display_name: "Amazon FMR",               logo: "/providers/Amazon-FMR.png" },
+  "GensPI":          { display_name: "Vidu (Shengshu Technology)", logo: "/providers/GensPI.png" },
 };
 
 export function getProviderLogo(hfOrg) {
