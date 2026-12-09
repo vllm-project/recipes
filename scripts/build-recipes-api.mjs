@@ -29,6 +29,7 @@ import { buildRecipeSchema } from "../src/lib/recipe-schema.js";
 import { BASELINE, effectivePreset, presetImage, presetPoints, presetSelect, resolvePresetKey, validatePresets, withPreset } from "../src/lib/recipe-presets.js";
 import { hasExternalModelReference, hasManualModelScopeEnv } from "../src/lib/checkpoint-link.js";
 import { CONTEXT_KINDS, validateContextEntries } from "../src/lib/recipe-context.js";
+import { missingGuideSections } from "../src/lib/recipe-lint.js";
 import {
   pickDefaultHardware,
   listCompatibleHardware,
@@ -708,6 +709,11 @@ for (const file of findYamlFiles(modelsDir)) {
   if (presetErrors.length) throw new Error(`Invalid presets in ${sourceRel(file)}:\n  - ${presetErrors.join("\n  - ")}`);
   const contextErrors = validateContextEntries(r);
   if (contextErrors.length) throw new Error(`Invalid notes/troubleshooting in ${sourceRel(file)}:\n  - ${contextErrors.join("\n  - ")}`);
+  // Authoring warnings (SCHEMA.md): the build still succeeds.
+  const missingSections = missingGuideSections(r);
+  if (missingSections.length) {
+    console.warn(`  ⚠ ${sourceRel(file)}: guide has no ${missingSections.map((name) => `## ${name}`).join(" or ")} section`);
+  }
   // Derive HF identity from path. Only `hf_id` is exposed in the public JSON;
   // `org` and `repo` are trivially `hf_id.split("/")` for consumers.
   const rel = path.relative(modelsDir, file);
