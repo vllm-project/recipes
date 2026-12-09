@@ -76,6 +76,7 @@ const HARDWARE_BRAND_LOGOS = {
   AMD: "/providers/amd.png",
   Google: "/providers/Google.png",
   Intel: "/providers/intel.png",
+  "AMD EPYC": "/providers/amd.png",
   Huawei: "/providers/huawei.png",
 };
 
