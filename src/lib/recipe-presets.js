@@ -617,7 +617,7 @@ export function validatePresets(recipe, taxonomy, strategyIds, kvStoreIds = [], 
       if (isAscendPoolOption(pt.select?.kv_offload) && !p.pd_launch && !p.single_engine_pool) errors.push(`${at}: select the Ascend pool on the preset`);
       if (p.pd_launch || p.single_engine_pool) {
         const active = effectivePreset(p, pt.key, undefined, gpus);
-        if (active.select.kv_offload !== p.select?.kv_offload) errors.push(`${at}: a pool point must keep its preset backend`);
+        if (active.select?.kv_offload !== p.select?.kv_offload) errors.push(`${at}: a pool point must keep its preset backend`);
         try {
           if (p.single_engine_pool) validateSingleEnginePool(active, taxonomy?.hardware_profiles?.[p.hardware]);
           else validatePoolPreset(active, taxonomy?.hardware_profiles?.[p.hardware], recipe.model?.architecture);

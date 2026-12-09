@@ -43,10 +43,10 @@ function preset() {
   };
 }
 
-function render(p) {
+function render(p, strategies = loadStrategies()) {
   const recipe = ascendPdRecipe();
   recipe.presets = { example: p };
-  return resolveCommand(recipe, "default", "pd_cluster", p.hardware, [], loadStrategies(), loadTaxonomy(),
+  return resolveCommand(recipe, "default", "pd_cluster", p.hardware, [], strategies, loadTaxonomy(),
     [], 1, null, {}, p.select.kv_offload, null, "python", "ascend", "http", null, "example", null, p.select.pd_connector);
 }
 function connector(worker) {
@@ -155,6 +155,51 @@ test("validate the role, topology and selected backend of the actual children", 
   delete incomplete.kv_connector_extra_config.connectors[1].kv_connector_extra_config.decode;
   p.roles.prefill.args = cli(incomplete);
   assert.throws(() => validateAscendPoolLaunch(p, hardware), /requires the declared decode\.dp_size/);
+});
+
+test("the layerwise proxy uses the final live protocol from JSON edits or catalog defaults", () => {
+  const p = preset();
+  const proxy = p.pd_launch.proxy;
+  Object.assign(proxy, { mode: "layerwise", bind: "$HOST_P" });
+  const strategies = structuredClone(loadStrategies());
+  const catalog = strategies.pd_cluster.connectors.mooncake_ascend;
+  const push = { kv_connector_extra_config: { use_layerwise: true } };
+  for (const cfg of Object.values(p.roles)) {
+    delete cfg.args; // Both roles inherit the catalog's Mooncake V2 config.
+    cfg.json_args = { "--kv-transfer-config": push };
+  }
+  const assertPush = () => {
+    validateAscendPoolLaunch(p, hardware);
+    const output = render(p, strategies);
+    assert.match(output.router.argv[1], /load_balance_proxy_layerwise_server_example\.py$/);
+    for (const worker of [...output.prefill.instances, ...output.decode.instances]) {
+      const live = connector(worker).kv_connector_extra_config.connectors[0];
+      assert.equal(live.kv_connector, "MooncakeConnectorV2");
+      assert.equal(live.kv_connector_extra_config.use_layerwise, true);
+    }
+  };
+  assertPush();
+  for (const role of ["prefill", "decode"]) {
+    delete p.roles[role].json_args;
+    catalog[role].config.kv_connector_extra_config.use_layerwise = true;
+  }
+  assertPush();
+
+  catalog.decode.config.kv_connector_extra_config.use_layerwise = false;
+  assert.throws(() => render(p, strategies), /live transfer protocol differs/);
+  catalog.prefill.config.kv_connector_extra_config.use_layerwise = false;
+  assert.throws(() => render(p, strategies), /requires MooncakeConnectorV2 live layerwise push/);
+  proxy.mode = "invalid";
+  assert.throws(() => validateAscendPoolLaunch(p, hardware), /proxy.mode/);
+  proxy.mode = "layerwise";
+  proxy.bind = "0.0.0.0";
+  assert.throws(() => validateAscendPoolLaunch(p, hardware), /reachable/);
+  proxy.bind = "$HOST_P";
+  proxy.args = ["--workers", "2"];
+  assert.throws(() => validateAscendPoolLaunch(p, hardware), /--workers/);
+  delete proxy.args;
+  p.roles.prefill.args = cli(multi("kv_producer"));
+  assert.throws(() => validateAscendPoolLaunch(p, hardware), /requires MooncakeConnectorV2 live layerwise push/);
 });
 
 test("shared Mooncake base reserves actual worker and scheduler listeners by rank", () => {
