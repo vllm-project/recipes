@@ -10,7 +10,7 @@ meta:
   slug: "todo-model-name"
   provider: "TODO Org"
   description: "TODO: one-sentence summary of the model and what it's good at."
-  date_added: 2026-01-01          # TODO: today; never change it afterwards
+  date_added: 2026-01-01          # TODO: the model's public release date; never change it afterwards
   date_updated: 2026-01-01        # TODO: today; bump on material recipe changes
   tasks:
     - text                        # text | multimodal | embedding
