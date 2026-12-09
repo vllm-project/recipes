@@ -874,8 +874,10 @@ existing defaults.
   A layerwise **Store** alone does not change the proxy. An optional `model_path` points to mounted
   weights. Otherwise each role uses the variant's checkpoint. Use `unset_env`
   to clear inherited environment variables.
-- In each role, set `tp`, optional `pp`, Prefill `pcp` or Decode `dcp`, and
-  one `instances` entry per launched process. DCP must divide TP. Each entry
+- In each role, set `tp`, optional `pp` and `dcp`, and one `instances` entry
+  per launched process. Prefill can also set `pcp`. With PCP1, DCP must
+  divide TP. With PCP greater than one, DCP can be 1, PCP, or TP × PCP.
+  DCP reuses those ranks and does not increase the number of devices. Each entry
   has a unique `id`, a `host`, visible `devices`, `dp_start` and `local_dp`.
   To share a physical host, assign P and D instances to the same host ID.
   With `pd_launch`, specify devices on instances and omit `shared_node`.
@@ -897,25 +899,29 @@ existing defaults.
   connector alone in `--kv-transfer-config` to compose it with the selected
   Store, or provide the complete role-specific `MultiConnector` JSON to
   preserve outer fields, ordered children and Store options. A complete tree
-  includes one live Mooncake V1, V2 or Hybrid connector and one
-  `AscendStoreConnector` for the selected backend. Additional children such as
-  `PreemptOffloadConnector` retain their order. Optional instance `kv_port`
+  includes one live Mooncake V1, V2 or Hybrid connector. Include one
+  `AscendStoreConnector` on each worker that uses the selected pool. For a
+  Prefill-only pool, supply a complete Decode tree containing just the live
+  connector. At least one worker must use the Store. Additional children such
+  as `PreemptOffloadConnector` retain their order. Optional instance `kv_port`
   (transfer base) and `lookup_id` (Store IPC identifier) override the
   corresponding fields. Preserve the tutorial's JSON types. Multiple ranks
   can use the same transfer base when their actual listening ports differ.
-- Pool environment values can refer to shell variables. To append an
-  inherited library path only when it has a value, use
-  `${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}`. This also works with `set -u`
-  when the prepared container has no existing library path.
-- Memcache defaults to `pd_launch.memcache_storage: ssd`. Every local
-  configuration used by P or D on the host must contain exactly one explicit
+- Pool environment values can refer to shell variables. Use `${VAR:-}` to
+  substitute an empty string when a variable is unset. To append an inherited
+  library path, use `${VAR:+:${VAR}}` or `${VAR:+:$VAR}`. To prepend it
+  before another directory, use `${VAR:+$VAR:}`. These forms also work under
+  `set -u`. Paths entered in the builder are treated as literal values.
+- Memcache defaults to `pd_launch.memcache_storage: ssd`. Before starting a
+  Store worker, Recipes checks all LocalService files used by Store workers
+  on that host. Each SSD configuration must contain exactly one explicit
   `ubsio.standalone.force_new_disk=false`. Choose `dram` only for memory-only
   engine LocalService configurations. Each file must declare a recognized
   protocol and DRAM size (including `0GB` for clients of a separate provider).
   The SDK's default disabled storage is accepted. Explicit storage or
   disk-initialization switches must be `false`. Unknown settings, duplicate
-  entries and disk-backed configurations fail the DRAM check. Both modes
-  read the existing files before launching a worker.
+  entries and disk-backed configurations fail the DRAM check. A worker with
+  only the live connector starts without a Store file or storage check.
 - Optionally set `pd_launch.stages` when a model requires a particular
   startup order. A `start` list names instances or `proxy`.
   `wait: http_ready` specifies which serving instances need to be ready.

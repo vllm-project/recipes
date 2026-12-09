@@ -45,8 +45,7 @@ function presetFor(mode, sharedConfig = false) {
   return preset;
 }
 
-function render(dir, mode, sharedConfig = false) {
-  const preset = presetFor(mode, sharedConfig);
+function render(dir, preset) {
   validateAscendPoolLaunch(preset, { brand: "Huawei", gpu_count: 16 });
   return renderAscendPoolLaunch({ preset, poolInputs: { MEMCACHE_CONFIG_DIR: dir, HOST_PD0: "127.0.0.1" },
     proxy: { script: "proxy.py" }, selectedConnector: "mooncake_ascend",
@@ -72,7 +71,7 @@ test("only Memcache presets can select an explicit storage mode", () => {
 
 test("DRAM guard accepts the documented LocalService files and checks both roles before either starts", (t) => {
   const { dir, run } = environment(t);
-  const result = render(dir, "dram");
+  const result = render(dir, presetFor("dram"));
   const [check] = result.pdLaunch.preflight;
   const [p, d] = check.paths;
   assert.equal(check.paths.length, 2);
@@ -101,7 +100,7 @@ test("DRAM guard accepts the documented LocalService files and checks both roles
 
 test("DRAM preflight rejects ambiguous, disk-backed, unknown and missing LocalService files", (t) => {
   const { dir, run } = environment(t);
-  const [check] = render(dir, "dram", true).pdLaunch.preflight;
+  const [check] = render(dir, presetFor("dram", true)).pdLaunch.preflight;
   assert.equal(check.paths.length, 1, "the shared P/D config is checked once");
   const [file] = check.paths;
   assert.equal(path.dirname(file), dir);
@@ -129,8 +128,8 @@ test("DRAM preflight rejects ambiguous, disk-backed, unknown and missing LocalSe
 
 test("unspecified and explicit SSD both retain the existing disk reuse guard", (t) => {
   const { dir, run } = environment(t);
-  const [existing] = render(dir, undefined).pdLaunch.preflight;
-  const [ssd] = render(dir, "ssd").pdLaunch.preflight;
+  const [existing] = render(dir, presetFor()).pdLaunch.preflight;
+  const [ssd] = render(dir, presetFor("ssd")).pdLaunch.preflight;
   assert.deepEqual(ssd, existing);
   for (const file of ssd.paths) fs.writeFileSync(file, glm);
   assert.equal(run(ssd.command).status, 1, "a DRAM-only file cannot opt out through SSD mode");
@@ -139,4 +138,32 @@ test("unspecified and explicit SSD both retain the existing disk reuse guard", (
   const ok = run(ssd.command);
   assert.equal(ok.status, 0, ok.stderr);
   for (const file of ssd.paths) assert.equal(fs.readFileSync(file, "utf8"), safe);
+});
+
+test("a colocated live-only Decode starts without a cache file; Prefill still rejects unsafe SSD reuse", (t) => {
+  const { dir, run } = environment(t);
+  const preset = presetFor("ssd"), decode = preset.roles.decode;
+  const live = JSON.parse(decode.args[1]);
+  decode.args[1] = JSON.stringify({ kv_connector: "MultiConnector", kv_role: live.kv_role,
+    kv_connector_extra_config: { connectors: [live] } });
+  delete decode.instances[0].lookup_id;
+  const result = render(dir, preset);
+  const [check] = result.pdLaunch.preflight;
+  const file = dir + "/mmc-local-p.conf";
+  assert.deepEqual(check.paths, [file]);
+  const unsafe = force + "=true\n";
+  fs.writeFileSync(file, unsafe);
+  for (const command of [check.command, result.prefill.command]) {
+    const blocked = run(command);
+    assert.equal(blocked.status, 1, blocked.stderr);
+    assert.doesNotMatch(blocked.stdout, /worker-started/);
+  }
+  assert.equal(fs.readFileSync(file, "utf8"), unsafe);
+  const independent = run(result.decode.command);
+  assert.equal(independent.status, 0, independent.stderr);
+  assert.match(independent.stdout, /worker-started/);
+  fs.writeFileSync(file, force + "=false\n");
+  const allowed = run(result.prefill.command);
+  assert.equal(allowed.status, 0, allowed.stderr);
+  assert.match(allowed.stdout, /worker-started/);
 });

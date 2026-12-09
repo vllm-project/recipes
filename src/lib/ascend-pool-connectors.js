@@ -15,7 +15,7 @@ function invalid(instance, message) {
 
 // Preserve complete, authored MultiConnector trees. The legacy shorthand supplies
 // only the live connector; its missing topology and Store child are synthesized.
-export function poolConnector(backend, role, inst, input, topology, protocols) {
+export function poolConnector(backend, role, inst, input, topology, protocols, storeWorkers) {
   const expected = roleName(role);
   const complete = input?.kv_connector === "MultiConnector";
   let lives = 0, stores = 0, liveBase;
@@ -64,6 +64,7 @@ export function poolConnector(backend, role, inst, input, topology, protocols) {
         const dims = { dp_size: meta.dpSize, tp_size: meta.tp };
         if (meta.pp !== 1 || extra[lane]?.pp_size != null) dims.pp_size = meta.pp;
         if (extra[lane]?.pcp_size != null) dims.pcp_size = meta.pcp;
+        if (extra[lane]?.dcp_size != null) dims.dcp_size = meta.dcp;
         for (const [key, val] of Object.entries(dims)) {
           const authored = extra[lane]?.[key];
           if (complete && requiresLayout && authored == null && (key === "dp_size" || key === "tp_size" || (key === "pp_size" && val !== 1)))
@@ -88,7 +89,9 @@ export function poolConnector(backend, role, inst, input, topology, protocols) {
     return config;
   }
   const result = visit(children);
-  if (lives !== 1 || stores !== 1) invalid(inst, "requires exactly one live Mooncake transfer connector and one AscendStoreConnector");
+  if (lives !== 1 || stores > 1) invalid(inst, "requires exactly one live Mooncake transfer connector and at most one AscendStoreConnector");
+  if (!stores && inst.lookup_id != null) invalid(inst, "lookup_id requires an AscendStoreConnector");
+  if (stores) storeWorkers?.add(inst.id);
   return result;
 }
 

@@ -573,7 +573,7 @@ export function validatePresets(recipe, taxonomy, strategyIds, kvStoreIds = [], 
         checkDelta(d, rolePath);
         if (delta !== p && (d.instances || d.rank_arg)) errors.push(`${rolePath}: define the launch instances and rank mode on the preset`);
         if (d?.pcp > 1 && role !== "prefill") errors.push(`${rolePath}.pcp: only the prefill pool sets pcp`);
-        if (d?.dcp !== undefined && (!p.pd_launch || role !== "decode")) errors.push(`${rolePath}.dcp: only the decode role of a pd_launch preset sets dcp`);
+        if (d?.dcp !== undefined && !p.pd_launch) errors.push(`${rolePath}.dcp: requires a pd_launch preset`);
         if (d?.devices === undefined) continue;
         if (delta.shared_node ?? p.shared_node) {
           errors.push(`${rolePath}.devices: shared_node assigns this role's devices automatically`);
