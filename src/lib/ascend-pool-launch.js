@@ -1,5 +1,6 @@
 import { layerwisePush, poolConnector, reservePoolConnector } from "./ascend-pool-connectors.js";
 import { isEnvPassthrough } from "./env-format.js";
+import { supportsDcpSize } from "./context-parallel.js";
 // An instance starts one command in a prepared container. Multiple commands
 // can participate in one model-parallel group or serve separate DP ranks.
 const roles = ["prefill", "decode"];
@@ -212,8 +213,11 @@ export function validateAscendPoolLaunch(preset, hardware, architecture) {
     if (!cfg || !positive(cfg.tp) || !positive(cfg.pp ?? 1) || !positive(cfg.pcp ?? 1) || !cfg.instances?.length)
       fail(role + " requires positive TP, PP, PCP and at least one instance");
     const dcp = roleDcp(preset, role);
-    if (!positive(dcp) || cfg.tp % dcp !== 0) fail(role + ": DCP must divide TP");
-    if (role === "decode" && (cfg.pcp ?? 1) > 1) fail("decode cannot set PCP");
+    const pcp = cfg.pcp ?? 1;
+    if (!supportsDcpSize(cfg.tp, pcp, dcp)) {
+      fail(role + (pcp === 1 ? ": DCP must divide TP" : ": DCP must be 1, PCP or TP × PCP"));
+    }
+    if (role === "decode" && pcp > 1) fail("decode cannot set PCP");
     if (!["tp", "tep", "dep"].includes(cfg.parallelism)) fail(role + " requires an explicit parallelism");
     if (cfg.rank_arg && !["rank", "start_rank"].includes(cfg.rank_arg)) fail(role + ".rank_arg is invalid");
     if (cfg.data_parallel_lb === "internal" && cfg.rank_arg === "rank") fail(role + ": internal DP peers use start_rank");
@@ -281,7 +285,8 @@ export function validateAscendPoolLaunch(preset, hardware, architecture) {
     if (cfg.nodes != null && cfg.nodes !== unique(cfg.instances.map((i) => i.host)).length) fail(role + ".nodes conflicts with the physical layout");
     checkRendezvous(preset, role, cfg.instances, (inst) => [...(preset.args || []), ...(cfg.args || []), ...(inst.args || [])]);
   }
-  const topology = topologyOf(preset, architecture), protocols = new Set();
+  const topology = topologyOf(preset, architecture), protocols = new Set(), storeWorkers = new Set();
+  let unresolvedConnector = false;
   for (const role of roles) {
     const cfg = preset.roles[role];
     for (const inst of cfg.instances) {
@@ -292,15 +297,19 @@ export function validateAscendPoolLaunch(preset, hardware, architecture) {
       // Defaults and JSON patch operations depend on the assembled catalog.
       // The final argv check in renderAscendPoolLaunch covers those cases.
       if (value == null || layers.some((entry) => Object.keys(entry.json_args || {})
-          .some((key) => key.replaceAll("_", "-") === "--kv-transfer-config"))) continue;
+          .some((key) => key.replaceAll("_", "-") === "--kv-transfer-config"))) {
+        unresolvedConnector = true;
+        continue;
+      }
       let input;
       try { input = JSON.parse(value); }
       catch { fail(inst.id + ": invalid --kv-transfer-config JSON"); }
       const env = Object.assign({}, ...layers.map((entry) => entry.env));
-      const config = poolConnector(backends[selection.kv_offload], role, inst, input, topology, protocols);
+      const config = poolConnector(backends[selection.kv_offload], role, inst, input, topology, protocols, storeWorkers);
       checkListeners(ports, ipc, config, inst, topology[role], env);
     }
   }
+  if (!unresolvedConnector && !storeWorkers.size) fail("a pool launch requires at least one worker with AscendStoreConnector");
   checkProxyMode(layout, proxy.bind, protocols);
   if (usedHosts.size !== hosts.length) fail("every declared host must be used");
   if (stages === undefined) return;
@@ -367,12 +376,13 @@ export function poolInstanceFlags(preset, role, instance) {
 
 // The argv is safe to pass to execve directly. Only references in author-owned
 // templates expand in the shell; operator input is always one literal argument.
-// Group 3 matches only an optional colon followed by the same variable, as
-// used to append an inherited library path. No arbitrary shell words expand.
-const reference = /\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)(:\+:\$\2)?\})/g;
+// Besides plain references, allow an empty default or the same variable with
+// optional path separators: ${VAR:-}, ${VAR:+:${VAR}}, ${VAR:+$VAR:}.
+const reference = /\$(?<plain>[A-Za-z_]\w*)|\$\{(?<name>[A-Za-z_]\w*)(?<modifier>:-|:\+(?<before>:?)\$(?:\k<name>|\{\k<name>\})(?<after>:?))?\}/g;
 function* requiredVariables(value) {
   for (const match of String(value).matchAll(reference)) {
-    if (!match[3]) yield match[1] || match[2];
+    const { plain, name, modifier } = match.groups;
+    if (!modifier) yield name || plain;
   }
 }
 function quote(value) {
@@ -385,12 +395,12 @@ function template(value, bindings, shell = false) {
   const literal = (s) => shell ? quote(s) : s;
   for (const match of text.matchAll(reference)) {
     if (match.index > cursor) pieces.push(literal(text.slice(cursor, match.index)));
-    const name = match[1] || match[2];
+    const { plain, name = plain, modifier, before = "", after = "" } = match.groups;
     if (Object.hasOwn(bindings, name)) {
       const bound = String(bindings[name]);
-      pieces.push(literal(match[3] && bound ? ":" + bound : bound));
+      pieces.push(literal(bound && before + bound + after));
     } else {
-      const expansion = match[3] ? match[0] : "${" + name + "}";
+      const expansion = modifier ? match[0] : "${" + name + "}";
       pieces.push(shell ? '"' + expansion + '"' : match[0]);
     }
     cursor = match.index + match[0].length;
@@ -614,7 +624,9 @@ export function renderSingleEnginePool(preset, argv, env, poolInputs = {}) {
 
 export function renderAscendPoolLaunch({ preset, pdNodes, poolInputs = {}, build, proxy, selectedConnector, architecture }) {
   const layout = preset.pd_launch, backend = backends[preset.select.kv_offload];
-  const unset = unique([...(backend === "mooncake" ? ["MOONCAKE_MASTER", "MOONCAKE_GLOBAL_SEGMENT_SIZE"] : []), ...(layout.unset_env || [])]);
+  const configPath = backend === "memcache" ? "MMC_LOCAL_CONFIG_PATH" : "MOONCAKE_CONFIG_PATH";
+  const unset = layout.unset_env || [];
+  const storeUnset = backend === "mooncake" ? unique(["MOONCAKE_MASTER", "MOONCAKE_GLOBAL_SEGMENT_SIZE", ...unset]) : unset;
   const bindings = {}, addresses = {}, inputs = [];
   for (const host of layout.hosts) {
     const variable = poolHostVariable(host);
@@ -642,27 +654,32 @@ export function renderAscendPoolLaunch({ preset, pdNodes, poolInputs = {}, build
   }
   const workers = [], paths = new Map(layout.hosts.map((h) => [h, []]));
   const ports = new Map([[layout.proxy.host + ":" + preset.router_port, "proxy"]]);
-  const ipc = new Map(), topology = topologyOf(preset, architecture), protocols = new Set();
+  const ipc = new Map(), topology = topologyOf(preset, architecture), protocols = new Set(), storeWorkers = new Set();
   for (const role of roles) for (const inst of preset.roles[role].instances) {
     const base = build(role, inst);
     const serve = [...base.argv];
     if (layout.model_path != null) serve[2] = layout.model_path;
     const at = serve.lastIndexOf("--kv-transfer-config");
     if (at < 0) fail(role + "." + inst.id + ": missing transfer connector");
-    const connector = poolConnector(backend, role, inst, JSON.parse(serve[at + 1]), topology, protocols);
+    const connector = poolConnector(backend, role, inst, JSON.parse(serve[at + 1]), topology, protocols, storeWorkers);
     serve[at + 1] = JSON.stringify(connector);
     const argv = serve.map((token) => normalize(token, inst.host));
-    const env = Object.fromEntries(Object.entries(instanceEnv(preset, role, inst, base.env, unset)).map(([k, v]) => [k, normalize(v, inst.host)]));
+    const usesStore = storeWorkers.has(inst.id);
+    const env = Object.fromEntries(Object.entries(instanceEnv(preset, role, inst, base.env, usesStore ? storeUnset : unset)).map(([k, v]) => [k, normalize(v, inst.host)]));
+    if (usesStore) {
+      if (!env[configPath]) fail(role + "." + inst.id + ": missing " + configPath);
+      paths.get(inst.host).push(env[configPath]);
+    } else {
+      delete env[configPath];
+    }
     collectSiteFields(inst.host, [...Object.values(env), ...argv]);
-    const key = backend === "memcache" ? "MMC_LOCAL_CONFIG_PATH" : "MOONCAKE_CONFIG_PATH";
-    if (!env[key]) fail(role + "." + inst.id + ": missing " + key);
-    paths.get(inst.host).push(env[key]);
     for (const port of poolHttpPorts(inst)) reserve(ports, inst.host + ":" + port, inst.id + ".http_port");
     const resolvedEnv = Object.fromEntries(Object.entries(env).map(([k, v]) => [k, template(v, hostBindings.get(inst.host))]));
     reserveControlPorts(ports, role, inst, topology[role], argv);
     checkListeners(ports, ipc, connector, inst, topology[role], resolvedEnv);
     workers.push({ ...inst, role, argv, env });
   }
+  if (!storeWorkers.size) fail("a pool launch requires at least one worker with AscendStoreConnector");
   for (const role of roles) {
     checkRendezvous(preset, role, workers.filter((worker) => worker.role === role), (worker) => worker.argv,
       (value, host) => template(value, hostBindings.get(host)));
@@ -683,13 +700,17 @@ export function renderAscendPoolLaunch({ preset, pdNodes, poolInputs = {}, build
       const vars = hostBindings.get(host);
       const instances = workers.filter((w) => w.host === host && w.role === role).map((worker) => {
         const env = {}, lines = ["set -eu"];
-        if (unset.length) lines.push("unset " + unset.join(" "));
+        const usesStore = storeWorkers.has(worker.id);
+        const workerUnset = usesStore ? storeUnset : unset;
+        if (workerUnset.length) lines.push("unset " + workerUnset.join(" "));
         for (const [key, value] of Object.entries(worker.env)) {
           env[key] = template(value, vars);
           lines.push("export " + key + "=" + template(value, vars, true));
         }
-        if (backend === "memcache") lines.push(makeCheck(paths.get(host), vars, layout.memcache_storage));
-        else lines.push('test -r "$MOONCAKE_CONFIG_PATH" || { echo "Cannot read $MOONCAKE_CONFIG_PATH" >&2; exit 1; }');
+        if (usesStore) {
+          if (backend === "memcache") lines.push(makeCheck(paths.get(host), vars, layout.memcache_storage));
+          else lines.push('test -r "$MOONCAKE_CONFIG_PATH" || { echo "Cannot read $MOONCAKE_CONFIG_PATH" >&2; exit 1; }');
+        }
         const preflight_command = lines.join("\n");
         const launch_command = workerLaunchCommand(worker.argv, vars);
         const command = preflight_command + "\n" + launch_command;

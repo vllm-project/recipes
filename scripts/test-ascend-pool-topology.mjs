@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { resolveCommand } from "../src/lib/command-synthesis.js";
 import { poolLaunchGroups } from "../src/lib/pool-stage-view.js";
 import { resolveSelection } from "../src/lib/recipe-render.js";
+import { validatePresets } from "../src/lib/recipe-presets.js";
 import { loadStrategies } from "../src/lib/strategies.js";
 import { loadTaxonomy } from "../src/lib/taxonomy.js";
 import { ascendPdRecipe } from "./fixtures/ascend-pd.mjs";
@@ -12,10 +13,9 @@ const strategies = loadStrategies();
 const mask = (size) => Array.from({ length: size }, (_, i) => i);
 const option = (argv, key) => argv.includes(key) ? argv[argv.indexOf(key) + 1] : undefined;
 
-// Topology from v0.34.0rc Kimi-K3.1-Pro, §5.3. The four P nodes split
-// TP4 / PP4 / PCP4; each D node serves one TP16 / DCP16 rank on A3.
-function kimi() {
-  const recipe = ascendPdRecipe(), hardware = "ascend_910c";
+// Four-host PP group on Prefill, four independent serving ranks on Decode.
+function kimi(hardware = "ascend_910c") {
+  const recipe = ascendPdRecipe();
   recipe.meta.hardware = { [hardware]: "supported" };
   recipe.variants.default.supported_hardware = [hardware];
   const prefill = [], decode = [];
@@ -84,6 +84,62 @@ test("Kimi A3 model-parallel Prefill spans four hosts; only the leader enters th
   assert.equal(groups[0].processes.length, 4);
   assert.match(groups[1].hint, /prefill \(p0\)/);
   assert.doesNotMatch(groups[1].hint, /p[123]/);
+});
+
+// Kimi-K3.1-Pro §5.3.5: TP1/PP4 Prefill reuses the PCP ranks for DCP.
+// https://github.com/vllm-project/vllm-ascend/blob/5da459848/docs/source/tutorials/models/Kimi-K3.1-Pro.md#L1595-L1608
+for (const [hardware, width] of [["ascend_910c", 16], ["ascend_950dt_8x", 8]]) {
+  test("Kimi §5.3 renders the published Prefill and Decode layout on " + hardware, () => {
+    const recipe = kimi(hardware), preset = recipe.presets.pool;
+    const { prefill, decode } = preset.roles;
+    Object.assign(prefill, { tp: 1, pcp: width, dcp: width });
+    Object.assign(decode, { tp: width, dcp: width });
+    const layout = {
+      prefill: { dp_size: 1, pp_size: 4, tp_size: 1, pcp_size: width, dcp_size: width },
+      decode: { dp_size: 4, pp_size: 1, tp_size: width, pcp_size: 1, dcp_size: width },
+    };
+    delete preset.env.MMC_LOCAL_CONFIG_PATH;
+    for (const [role, cfg] of Object.entries(preset.roles)) {
+      const usesStore = role === "prefill" || hardware === "ascend_910c";
+      const kv_role = role === "prefill" ? "kv_producer" : "kv_consumer";
+      const connectors = [{ kv_connector: "MooncakeConnectorV2", kv_role, kv_connector_extra_config: layout }];
+      if (usesStore) {
+        cfg.env = { MMC_LOCAL_CONFIG_PATH: "/srv/local.ini" };
+        connectors.push({ kv_connector: "AscendStoreConnector", kv_role,
+          kv_connector_extra_config: { backend: "memcache", use_layerwise: role === "prefill" } });
+      }
+      cfg.args.push("--kv-transfer-config", JSON.stringify({ kv_connector: "MultiConnector", kv_role,
+        kv_connector_extra_config: { connectors } }));
+      for (const inst of cfg.instances) {
+        inst.devices = mask(width);
+        if (!usesStore) delete inst.lookup_id;
+      }
+    }
+    preset.pd_launch.memcache_storage = "dram";
+    assert.deepEqual(validatePresets(recipe, taxonomy, ["pd_cluster"], [], strategies.pd_cluster.connectors), []);
+    const { rendering } = resolveSelection(recipe, new URLSearchParams({ hardware, preset: "pool" }), strategies, taxonomy);
+    for (const [role, cfg] of Object.entries(preset.roles)) {
+      assert.equal(rendering[role].node_commands.length, 4);
+      for (const { instances: [worker] } of rendering[role].node_commands) {
+        const argv = worker.serve_argv;
+        assert.equal(Number(option(argv, "--tensor-parallel-size")), cfg.tp);
+        assert.equal(Number(option(argv, "--pipeline-parallel-size")), cfg.pp ?? 1);
+        assert.equal(Number(option(argv, "--prefill-context-parallel-size") ?? 1), cfg.pcp ?? 1);
+        assert.equal(Number(option(argv, "--decode-context-parallel-size")), cfg.dcp);
+        const children = JSON.parse(option(argv, "--kv-transfer-config")).kv_connector_extra_config.connectors;
+        assert.deepEqual(children[0].kv_connector_extra_config, layout);
+        assert.equal(children.some((child) => child.kv_connector === "AscendStoreConnector"),
+          role === "prefill" || hardware === "ascend_910c");
+      }
+    }
+  });
+}
+
+test("pooled Prefill can reuse the full TP × PCP group for DCP", () => {
+  const recipe = kimi();
+  recipe.presets.pool.roles.prefill.dcp = 16; // TP4 × PCP4
+  const argv = direct(recipe).prefill.node_commands[0].instances[0].serve_argv;
+  assert.equal(option(argv, "--decode-context-parallel-size"), "16");
 });
 
 test("DeepSeek-V4-Pro 950DT keeps each PP2 prefill replica at DP1", () => {
@@ -181,6 +237,7 @@ test("invalid groups, actual endpoint readiness, DCP, and proxy bind fail before
       cfg.pcp = 2;
     }, /multi-port/],
     [(p) => { p.roles.decode.dcp = 3; }, /DCP/],
+    [(p) => { p.roles.prefill.dcp = 2; }, /DCP/], // divides TP4 but is neither PCP4 nor TP × PCP
     [(p) => { p.select.dcp = 8; }, /dcp/],
     [(p) => { p.pd_launch.proxy.bind = "$HOST_UNKNOWN"; }, /bind/],
   ]) {

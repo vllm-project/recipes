@@ -75,6 +75,65 @@ test("normal synthesis preserves full ordered connector trees, outer fields, and
   assert.equal(connector(render(p).prefill.instances[1]).kv_port, "42000");
 });
 
+// Kimi-K3.1-Pro §5.3.5 on 950DT: Prefill accesses the pool, Decode only
+// receives the live KV transfer. The authored single-child tree is intentional.
+// https://github.com/vllm-project/vllm-ascend/blob/5da459848f8859c3bcd707c4e6d464ddc20ef1db/docs/source/tutorials/models/Kimi-K3.1-Pro.md#L2036-L2066
+function liveOnly(role) {
+  return { kv_connector: "MultiConnector", kv_role: role, kv_connector_extra_config: {
+    connectors: [{ kv_connector: "MooncakeConnectorV2", kv_role: role, kv_port: "30000" }],
+  } };
+}
+
+for (const backend of ["memcache", "mooncake"]) test(backend + " pool access and config inputs follow each worker's connector tree", () => {
+  const p = preset(), prefill = multi("kv_producer"), decode = liveOnly("kv_consumer");
+  const configPath = backend === "memcache" ? "MMC_LOCAL_CONFIG_PATH" : "MOONCAKE_CONFIG_PATH";
+  prefill.kv_connector_extra_config.connectors[0].kv_connector_extra_config.backend = backend;
+  p.select.kv_offload = "ascend_store_" + backend;
+  p.roles.prefill.args = cli(prefill);
+  p.roles.decode.args = cli(decode);
+  p.env = { [configPath]: "$POOL_CONFIG" };
+  const output = render(p);
+  assert.deepEqual(connector(output.decode.instances[0]), decode);
+  assert.deepEqual(connector(output.prefill.instances[0]), prefill);
+  assert.equal(output.prefill.instances[0].env[configPath], "$POOL_CONFIG");
+  assert.equal(output.decode.instances[0].env[configPath], undefined);
+  assert.deepEqual(output.pdLaunch.inputs.filter((field) => field.variable === "POOL_CONFIG").map((field) => field.host), ["p"]);
+  assert.doesNotMatch(output.decode.command, /POOL_CONFIG|MOONCAKE_CONFIG_PATH|MMC_LOCAL_CONFIG_PATH|force_new_disk/);
+  assert.deepEqual(output.pdLaunch.preflight.map((check) => check.host), backend === "memcache" ? ["p"] : []);
+  if (backend === "mooncake") {
+    assert.match(output.prefill.instances[0].preflight_command, /test -r "\$MOONCAKE_CONFIG_PATH"/);
+    assert.doesNotMatch(output.decode.command, /unset MOONCAKE_MASTER/);
+  }
+  // Only Prefill needs a config; it may be supplied directly on that role.
+  delete p.env[configPath];
+  assert.throws(() => render(p), new RegExp("missing " + configPath));
+  p.roles.prefill.env = { [configPath]: "/srv/pool/config" };
+  assert.doesNotThrow(() => render(p));
+});
+
+test("an explicitly unpooled worker has no Store lookup override; a pooled preset requires a Store participant", () => {
+  const p = preset();
+  p.roles.prefill.args = cli(multi("kv_producer"));
+  p.roles.decode.args = cli(liveOnly("kv_consumer"));
+  const worker = p.roles.decode.instances[0];
+  worker.lookup_id = "1";
+  assert.throws(() => validateAscendPoolLaunch(p, hardware), /lookup_id requires an AscendStoreConnector/);
+  delete worker.lookup_id;
+  p.roles.prefill.args = cli(liveOnly("kv_producer"));
+  assert.throws(() => validateAscendPoolLaunch(p, hardware), /at least one worker with AscendStoreConnector/);
+
+  // Preset JSON edits run after the raw flags. Check the actual worker's
+  // resulting tree before emitting commands or requiring a pool file.
+  const first = p.roles.prefill.instances[0];
+  first.args = cli(multi("kv_producer"));
+  const output = render(p);
+  assert.match(output.prefill.instances[0].command, /force_new_disk/);
+  assert.doesNotMatch(output.prefill.instances[1].command, /force_new_disk|MMC_LOCAL_CONFIG_PATH/);
+  p.roles.prefill.json_args = { "--kv-transfer-config": { kv_connector_extra_config: liveOnly("kv_producer").kv_connector_extra_config } };
+  assert.doesNotThrow(() => validateAscendPoolLaunch(p, hardware));
+  assert.throws(() => render(p), /at least one worker with AscendStoreConnector/);
+});
+
 test("validate the role, topology and selected backend of the actual children", () => {
   for (const change of [
     (tree) => { tree.kv_role = "kv_consumer"; },
@@ -82,6 +141,7 @@ test("validate the role, topology and selected backend of the actual children", 
     (tree) => { tree.kv_connector_extra_config.connectors[1].kv_role = "kv_consumer"; },
     (tree) => { tree.kv_connector_extra_config.connectors[1].kv_connector_extra_config = { prefill: { tp_size: 42 } }; },
     (tree) => { tree.kv_connector_extra_config.connectors.splice(1, 1); },
+    (tree) => { tree.kv_connector_extra_config.connectors.push(tree.kv_connector_extra_config.connectors[0]); },
   ]) {
     const p = preset(), tree = multi("kv_producer");
     change(tree);

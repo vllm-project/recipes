@@ -1,4 +1,5 @@
 import { reserveTransferPorts } from "./transfer-ports.js";
+import { supportsDcpSize } from "./context-parallel.js";
 import { poolInstanceFlags, poolRoleMeta, renderAscendPoolLaunch, renderSingleEnginePool, singleEnginePoolConnector, validateSingleEnginePool, verifyPoolInstanceFlags } from "./ascend-pool-launch.js";
 import { BASELINE, applyPresetArgOps, effectivePreset, overrideCompanion, toggleOwnedFlags, matchingPresets, presetImage, presetPoints, resolvePresetKey, validatePoolPreset, withPreset } from "./recipe-presets.js";
 import { isEnvPassthrough } from "./env-format.js";
@@ -255,7 +256,7 @@ function nativePcpArgs(args, declaredPcp, declaredTp, nodes, rank, devicesPerNod
   }
   if (pcp === 1) return out;
   const dcp = value("--decode-context-parallel-size");
-  if (dcp !== 1 && dcp !== pcp && dcp !== tp * pcp) {
+  if (!supportsDcpSize(tp, pcp, dcp)) {
     throw new RangeError(`PCP launch requires DCP 1, PCP (${pcp}) or TP × PCP (${tp * pcp}); got ${dcp}.`);
   }
   const dcpBackend = lastFlagValue(out, "--dcp-comm-backend");
@@ -2293,11 +2294,12 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
       const tp = tps[i], pcp = pcps[i];
       if (ascendPdPcp && raws.some((args) => transferConnectorOf(args) === "MooncakeHybridConnector")) return false;
       if (matchTp && size !== tp) return false;
-      if (pcp === 1) return tp % size === 0;
+      if (!supportsDcpSize(tp, pcp, size)) return false;
+      if (pcp === 1) return true;
       const backend = lastFlagValue(raws[i], "--dcp-comm-backend") ?? recipe.decode_context_parallel.comm_backend;
       if ((nativePcp > 1 || nativePdPcp) && backend && backend !== "ag_rs") return false;
       if (nativePdPcp) return tp === 1 && size === pcp;
-      return size === pcp || size === tp * pcp;
+      return true;
     }
     const allowed = sizes.filter((n) => tps.every((_, i) => allowsDcp(n, i)));
     const defaults = raws.map((args, i) => {
