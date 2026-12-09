@@ -1,0 +1,137 @@
+meta:
+  hardware:
+    ascend_910c: supported
+variants:
+  ascend_a2_w4a8_single:
+    label: W4A8 (Ascend A2 TP8)
+    model_id: Eco-Tech/DeepSeek-V4.1-Flash-1017-w4a8
+    hub: modelscope
+    precision: int4
+    # The nightly A/B case runs both legs on one 8 × 64 GB A2 node.
+    # This is the qualified node budget, not a measured minimum.
+    vram_minimum_gb: 512
+    supported_hardware: [ascend_910b]
+    tp: {ascend_910b: 8}
+    extra_env:
+      VLLM_USE_V2_MODEL_RUNNER: '1'
+      VLLM_ENGINE_READY_TIMEOUT_S: '360000'
+      HCCL_CONNECT_TIMEOUT: '1200'
+      PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
+    extra_args:
+      - --quantization
+      - ascend
+      - --trust-remote-code
+      - --block-size
+      - '128'
+      - --distributed-executor-backend
+      - mp
+      - --enable-expert-parallel
+      - --max-model-len
+      - '16640'
+      - --max-num-batched-tokens
+      - '16384'
+      - --max-num-seqs
+      - '4'
+      - --gpu-memory-utilization
+      - '0.85'
+      - --seed
+      - '1024'
+      - --enable-chunked-prefill
+      - --async-scheduling
+      - --safetensors-load-strategy
+      - lazy
+      - --enforce-eager
+      - --speculative-config
+      - '{"method":"dspark","num_speculative_tokens":5,"enforce_eager":true}'
+      - --engram-config
+      - '{"cpu_offload":true,"dp_shared_memory":false}'
+  ascend_a3_w4a8:
+    label: W4A8 (Ascend A3)
+    model_id: Eco-Tech/DeepSeek-V4.1-Flash-1017-w4a8
+    hub: modelscope
+    precision: int4
+    vram_minimum_gb: 529
+    supported_hardware: [ascend_910c]
+    extra_args: [--quantization, ascend, --trust-remote-code, --block-size, '128', --enable-expert-parallel]
+strategy_hardware:
+  single_node_tp:
+    ascend_910b: supported
+    ascend_910c: supported
+presets:
+  ascend_a2_mooncake_single:
+    label: A2 · Mooncake TP8
+    hardware: ascend_910b
+    strategy: single_node_tp
+    variants: [ascend_a2_w4a8_single]
+    tp: 8
+    source:
+      label: DeepSeek-V4.1-Flash A2 Mooncake A/B
+      href: https://github.com/vllm-project/vllm-ascend/blob/9eccfbff0ccf74c20db677123dc02bcd797a864b/tests/SIT/cases/features/kv_pool/test_deepseek_v41_flash_kv_pool_ab_a2.py#L750-L823
+    select:
+      kv_offload: ascend_store_mooncake
+      frontend: python
+      features: {spec_decoding: true, encoder_parallel: false}
+    single_engine_pool:
+      setup_url: https://docs.vllm.ai/projects/ascend/en/latest/user_guide/feature_guide/kv_cache_pool_ascend_store.html#scenario-1-mooncake-backend
+      extra_config: {lookup_rpc_port: '0', use_layerwise: false}
+    env:
+      MOONCAKE_CONFIG_PATH: ${MOONCAKE_CONFIG_PATH}
+      HCCL_INTRA_ROCE_ENABLE: '1'
+      PYTHONHASHSEED: '0'
+    args: [--no-enable-prefix-caching]
+    json_args:
+      --speculative-config: {enforce_eager: true}
+    points:
+      dram:
+        label: DRAM
+        default: true
+      ssd:
+        label: DRAM + SSD
+        env:
+          MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES: '107374182400'
+          MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE: '107374182400'
+          MOONCAKE_OFFLOAD_BUCKET_EVICTION_POLICY: lru
+          MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES: '1073741824'
+  ascend_a3_memcache_single:
+    label: A3 · Memcache DP4 × TP4
+    hardware: ascend_910c
+    strategy: single_node_tp
+    variants: [ascend_a3_w4a8]
+    tp: 4
+    source:
+      label: DeepSeek-V4.1-Flash A3 Memcache colocation
+      href: https://github.com/vllm-project/vllm-ascend/blob/9eccfbff0ccf74c20db677123dc02bcd797a864b/tests/SIT/cases/features/kv_pool/test_dsv41_flash_w4a8_a3.py#L62-L99
+    select:
+      kv_offload: ascend_store_memcache
+      frontend: python
+      features: {spec_decoding: false, encoder_parallel: false}
+    single_engine_pool:
+      setup_url: https://docs.vllm.ai/projects/ascend/en/latest/user_guide/feature_guide/kv_cache_pool_ascend_store.html#scenario-2-memcache-backend
+      extra_config: {lookup_rpc_port: '1', use_layerwise: false}
+      memcache_storage: dram
+    env:
+      MMC_LOCAL_CONFIG_PATH: ${MMC_LOCAL_CONFIG_PATH}
+      HCCL_BUFFSIZE: '1024'
+      PYTHONHASHSEED: '0'
+      VLLM_USE_V2_MODEL_RUNNER: '1'
+      PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
+      TASK_QUEUE_ENABLE: '1'
+    args:
+      - --data-parallel-size
+      - '4'
+      - --max-model-len
+      - '65668'
+      - --max-num-seqs
+      - '16'
+      - --max-num-batched-tokens
+      - '16384'
+      - --gpu-memory-utilization
+      - '0.92'
+      - --attention-config
+      - '{"indexer_kv_dtype":"int8"}'
+      - --engram-config
+      - '{"cpu_offload":true,"dp_shared_memory":true}'
+      - --no-enable-prefix-caching
+      - --compilation-config
+      - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+      - --no-swa-bounded-replay

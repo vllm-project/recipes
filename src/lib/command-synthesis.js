@@ -1,5 +1,5 @@
 import { reserveTransferPorts } from "./transfer-ports.js";
-import { poolInstanceFlags, poolRoleMeta, renderAscendPoolLaunch, verifyPoolInstanceFlags } from "./ascend-pool-launch.js";
+import { poolInstanceFlags, poolRoleMeta, renderAscendPoolLaunch, renderSingleEnginePool, singleEnginePoolConnector, validateSingleEnginePool, verifyPoolInstanceFlags } from "./ascend-pool-launch.js";
 import { BASELINE, applyPresetArgOps, effectivePreset, overrideCompanion, toggleOwnedFlags, matchingPresets, presetImage, presetPoints, resolvePresetKey, validatePoolPreset, withPreset } from "./recipe-presets.js";
 import { isEnvPassthrough } from "./env-format.js";
 
@@ -882,7 +882,7 @@ export function isKvOffloadSupportedForRecipe(option, optionKey, recipe) {
   const support = recipe?.kv_offload_support?.[optionKey];
   if (support === "unsupported") return false;
   if (option.requires_pool_preset) return Object.values(recipe?.presets || {})
-    .some((p) => p.pd_launch && p.select?.kv_offload === optionKey);
+    .some((p) => (p.pd_launch || p.single_engine_pool) && p.select?.kv_offload === optionKey);
   return option.requires_opt_in ? support === "verified" : true;
 }
 
@@ -1964,7 +1964,7 @@ export function resolveCommand(...params) {
   const pick = resolvePresetKey(recipe, hwProfileId, strategyName, params[17], variantKey);
   const candidate = recipe?.presets?.[pick];
   const backend = candidate?.select?.kv_offload;
-  const presetKey = candidate?.pd_launch && (params[11] !== backend || recipe.kv_offload_support?.[backend] === "unsupported")
+  const presetKey = (candidate?.pd_launch || candidate?.single_engine_pool) && (params[11] !== backend || recipe.kv_offload_support?.[backend] === "unsupported")
     ? BASELINE : pick;
   const raw = recipe?.presets?.[presetKey];
   const hwProfile = taxonomy?.hardware_profiles?.[hwProfileId];
@@ -1978,6 +1978,9 @@ export function resolveCommand(...params) {
       && inheritedRoleMode(role) === mode && (strategyNodes == null || strategyNodes === nodes);
   };
   const eff = raw ? effectivePreset(raw, params[18], inheritedRoleMode, hwProfile?.gpu_count) : null;
+  if ((raw?.pd_launch || raw?.single_engine_pool) && eff.select.kv_offload !== backend) {
+    throw new RangeError("A pool point must keep its preset backend");
+  }
   params[0] = withPreset(recipe, presetKey, hwProfileId, strategyName, { variantKey, effectivePreset: eff });
   const result = resolveCommandImpl(dcpOut, ...params.slice(0, 17), params[19] ?? null, eff, inheritsStrategyTp, params[20]);
   if (result && typeof result === "object" && !Array.isArray(result)) {
@@ -2022,6 +2025,11 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
   const hwProfile = taxonomy.hardware_profiles?.[hwProfileId] || {};
   const poolLaunch = preset?.pd_launch && kvOffload === presetSelect?.kv_offload;
   if (poolLaunch) validatePoolPreset(preset, hwProfile, recipe.model?.architecture);
+  const singlePool = preset?.single_engine_pool && kvOffload === presetSelect?.kv_offload;
+  if (singlePool) {
+    validateSingleEnginePool(preset, hwProfile);
+    frontend = "python";
+  }
   const gen = normalizeGeneration(hwProfile.generation || hwProfile.gpu_generation);
   const gpuCount = typeof hwProfile.gpu_count === "number" ? hwProfile.gpu_count : 1;
   const sharedNode = strategy.deploy_type === "pd_cluster" && preset?.shared_node === true;
@@ -2319,7 +2327,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
   // so existing two-node callers are unchanged.
   function buildArgsRaw(roleOverride, nodeRole, nodeRank = 1, instance) {
     const mpRank = nodeRole === "worker" ? Math.max(1, nodeRank) : 0;
-    const args = [];
+    let args = [];
 
     // Order:
     // 1. base_args         (trust-remote-code, required flags)
@@ -2593,6 +2601,15 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
     //    dedupe over any earlier occurrence. `kvOpt` is pre-gated above.
     if (kvOpt && strategy.deploy_type !== "pd_cluster") {
       args.push(...(kvOpt.args || []));
+    }
+    if (singlePool) {
+      // Canonicalize aliases before the usual preset JSON edits and last-wins
+      // dedupe so a recipe's previous transfer config cannot survive beside it.
+      args = args.flatMap((arg) => {
+        const match = /^--kv[-_]transfer[-_]config(?:=(.*))?$/s.exec(arg);
+        return match ? (match[1] === undefined ? ["--kv-transfer-config"] : ["--kv-transfer-config", match[1]]) : [arg];
+      });
+      args.push("--kv-transfer-config", JSON.stringify(singleEnginePoolConnector(preset)));
     }
     // Mooncake composes the same way on any non-PD serving strategy: the
     // MooncakeStoreConnector config appends after the strategy/feature args
@@ -2945,8 +2962,8 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
       }
     }
 
-    if (smgGrpc || ascend) {
-      // The SMG-compatible gRPC servicer only runs on the Python frontend.
+    if (smgGrpc || ascend || singlePool) {
+      // gRPC and the qualified Ascend pool launches use the Python frontend.
       env.VLLM_USE_RUST_FRONTEND = "0";
     } else {
       Object.assign(env, taxonomy.frontends?.[resolveFrontend(recipe, frontend, taxonomy, variant)]?.env);
@@ -3530,9 +3547,8 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
   return {
     deployType,
     ...nativeTopology(singleArgs),
-    command: formatCommand(singleArgs),
-    argv: formatArgv(singleArgs),
-    env,
+    ...(singlePool ? renderSingleEnginePool(preset, formatArgv(singleArgs), env, poolInputs)
+      : { command: formatCommand(singleArgs), argv: formatArgv(singleArgs), env }),
     // Its last line ends with `&&`, so `<setup>` + newline + `<command>` stops
     // before vllm serve when the setup fails (e.g. setvars.sh finds fewer QAT
     // devices than TP_SIZE). kvOffloadOptionErrors keeps that line a command.

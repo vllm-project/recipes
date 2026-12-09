@@ -14,7 +14,7 @@ import { resolveOmniTasks, resolveOmniTaskForHardware } from "@/lib/omni-tasks";
 import { effectivePreset, isAscendPoolOption, matchingPoolPresets, matchingPresets, poolPresetForSelection, presetPoints, presetSelect, resolvePresetKey, withPreset } from "@/lib/recipe-presets";
 import { requestedPoolPreset, resolveSelection } from "@/lib/recipe-render";
 import { selectionMarkdown, selectionUrls } from "@/lib/recipe-markdown";
-import { poolClients } from "@/lib/recipe-clients";
+import { poolClients, resolveClientModelId, resolveClientTarget } from "@/lib/recipe-clients";
 import { poolInstanceDescription, poolLaunchGroups } from "@/lib/pool-stage-view";
 import { selectPdDecode } from "@/lib/pd-decode-selection";
 import ShellCode from "@/components/recipes/ShellCode";
@@ -238,7 +238,7 @@ function EndpointsPopoverButton({ clientHostKey, clientPortKey, clientPortHint, 
             if (!error) setOpen(false);
           }}>
             <p className="text-[11px] text-muted-foreground">Optional values for this deployment. Leave a field empty to use its shell variable.</p>
-            {poolLayout.hosts.map((host) => (
+            {(poolLayout.hosts ?? ["engine"]).map((host) => (
               <fieldset key={host} className="space-y-1">
                 <legend className="mb-1 text-xs font-semibold">{host}</legend>
                 {poolLayout.inputs.filter((field) => field.host === host).map((field) => (
@@ -412,6 +412,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
     && isHardwareSupported(recipe, requestedHwId)
     && isVariantHardwareSupported(requestedVariant, requestedHwId, requestedHwProfile);
   const [hwId, setHwId] = useState(requestedHwAllowed ? requestedHwId : defaultHw);
+  const linkedPool = requestedPoolPreset(recipe, hwId, variant, searchParams.get("kv_offload"), searchParams.get("preset"), searchParams.get("strategy"));
   const hwIdRef = useRef(hwId);
   hwIdRef.current = hwId;
 
@@ -465,7 +466,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
       setFrontend(f);
       if (f !== resolveFrontend(recipe, null, taxonomy)) setParam("frontend", f);
     }
-    if (!searchParams.get("strategy") && rs.strategy &&
+    if (!linkedPool && !searchParams.get("strategy") && rs.strategy &&
         effectiveCompatibleStrategies(recipe).includes(rs.strategy) &&
         strategies[rs.strategy]?.deploy_type !== "kv_store_lb") {
       setStrategyOverride(rs.strategy);
@@ -486,12 +487,22 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
     // mount settles on (scalable + not opted out) — restoring it onto a
     // non-scalable profile would only trip the downgrade effect and hide the
     // pick until the user returns to supported hardware.
-    if (!searchParams.get("kv_offload") && rs.kvOffload &&
+    if (!linkedPool && !searchParams.get("kv_offload") && rs.kvOffload &&
         (taxonomy.kv_offload?.[rs.kvOffload] ||
           (strategies[rs.kvOffload]?.deploy_type === "kv_store_lb" &&
             resolvedScalable && isKvStoreBrandSupported(resolvedHw) && isKvStoreSupported(rs.kvOffload, resolvedHwId)))) {
-      setKvOffload(rs.kvOffload);
-      setParam("kv_offload", rs.kvOffload);
+      const savedPool = isAscendPoolOption(rs.kvOffload)
+        ? requestedPoolPreset(recipe, resolvedHwId, variant, rs.kvOffload, searchParams.get("preset"), searchParams.get("strategy") || rs.strategy)
+        : null;
+      if (savedPool || !isAscendPoolOption(rs.kvOffload)) {
+        setKvOffload(rs.kvOffload);
+        setParam("kv_offload", rs.kvOffload);
+        if (savedPool) {
+          setPresetPick(savedPool);
+          setStrategyOverride(recipe.presets[savedPool].strategy);
+          setParam("preset", savedPool);
+        }
+      }
     }
     if (!searchParams.get("kv_instances")) {
       const savedInstances = parseInt(rs.kvInstances, 10);
@@ -518,7 +529,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
     // Nodes: prefer the saved value; otherwise auto-bump if the resolved
     // hardware can't fit single-node (mirrors `setHw`'s bump). Non-scalable
     // hardware never bumps — it's locked to one node.
-    if (!searchParams.get("nodes") && supportsMultiNode && resolvedScalable) {
+    if (!searchParams.get("nodes") && !recipe.presets?.[linkedPool]?.single_engine_pool && supportsMultiNode && resolvedScalable) {
       const saved = parseInt(rs.nodes, 10);
       const v = recipe.variants?.[variant] || recipe.variants?.default || {};
       const multi = resolvedHw && needsMultiNode(recipe, strategies, resolvedHw, v, resolvedHwId);
@@ -553,6 +564,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
   );
   const [nodeCount, setNodeCount] = useState(() => {
     if (!supportsMultiNode) return 1;
+    if (!searchParams.has("nodes") && recipe.presets?.[linkedPool]?.single_engine_pool) return 1;
     const initialHwId = searchParams.get("hardware") || defaultHw;
     const initialHw = taxonomy.hardware_profiles?.[initialHwId];
     // Non-scalable hardware (single-GPU workstation) is single-node by
@@ -596,8 +608,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
   // for this hardware + strategy, "baseline" opts out, a key selects it.
   const [presetPick, setPresetPick] = useState(() => {
     const pick = searchParams.get("preset");
-    const pool = requestedPoolPreset(recipe, hwId, variant, searchParams.get("kv_offload"), pick);
-    return pool || (recipe.presets?.[pick]?.pd_launch ? "baseline" : pick) || null;
+    return linkedPool || (isAscendPoolOption(recipe.presets?.[pick]?.select?.kv_offload) ? "baseline" : pick) || null;
   });
   const [siteBindings, setSiteBindings] = useState({});
   const poolInputs = useMemo(() => siteBindings[presetPick] || {}, [siteBindings, presetPick]);
@@ -688,7 +699,8 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
   const [strategyOverride, setStrategyOverride] = useState(() => {
     // A kv_store id in ?strategy= must never become the serving strategy —
     // Mooncake selection travels in ?kv_offload= instead.
-    const s = searchParams.get("strategy") || (recipe.presets?.[presetPick]?.pd_launch ? "pd_cluster" : "");
+    const preset = recipe.presets?.[presetPick];
+    const s = searchParams.get("strategy") || (isAscendPoolOption(preset?.select?.kv_offload) ? preset.strategy : "");
     return strategies[s]?.deploy_type === "kv_store_lb" ? "" : s;
   });
   // KV offload: "" = off, a taxonomy option key ("simple"/"lmcache") whose
@@ -984,8 +996,8 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
     return [...new Set([...base, ...presetNodes])].sort((a, b) => a - b);
   }, [recipe, perNode, hwId]);
 
-  const poolChoices = useMemo(() => matchingPoolPresets(recipe, hwId, "pd_cluster", variant), [recipe, hwId, variant]);
-  const poolPick = poolChoices.find((p) => p.key === presetPick);
+  const pdPoolChoices = useMemo(() => matchingPoolPresets(recipe, hwId, "pd_cluster", variant), [recipe, hwId, variant]);
+  const pdPoolPick = pdPoolChoices.find((p) => p.key === presetPick);
   const compatibleStrategies = useMemo(() => {
     return effectiveCompatibleStrategies(recipe).filter((s) => {
       const strat = strategies[s];
@@ -996,9 +1008,9 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
       if (nodeCount > 1 && strat.deploy_type === "single_node") return false;
       // Listed while reachable at SOME node count, not just the current one —
       // picking it grows the count (selectStrategy).
-      return (s === "pd_cluster" && poolChoices.length > 0) || isStrategyReachable(recipe, s, strat.deploy_type, perNode, hwId);
+      return (s === "pd_cluster" && pdPoolChoices.length > 0) || isStrategyReachable(recipe, s, strat.deploy_type, perNode, hwId);
     });
-  }, [recipe, strategies, nodeCount, perNode, hwId, poolChoices]);
+  }, [recipe, strategies, nodeCount, perNode, hwId, pdPoolChoices]);
 
   // Mooncake KV-store deployments (deploy_type: kv_store_lb) — offered on
   // every recipe by default (omni recipes never reach this row), no
@@ -1041,7 +1053,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
   const recommendedServingStrategy = (compatibleStrategies.includes(recommended) && isStrategySupported(recommended))
     ? recommended
     : (compatibleStrategies.find((s) => isStrategySupported(s)) || compatibleStrategies[0] || recommended);
-  const activeServingStrategy = (compatibleStrategies.includes(strategyOverride) && (isStrategySupported(strategyOverride) || strategyOverride === "pd_cluster" && poolPick))
+  const activeServingStrategy = (compatibleStrategies.includes(strategyOverride) && (isStrategySupported(strategyOverride) || strategyOverride === "pd_cluster" && pdPoolPick))
     ? strategyOverride
     : recommendedServingStrategy;
   // Downgrade an unusable KV-offload pick instead of rendering a broken
@@ -1053,6 +1065,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
   // empty command can't disagree.
   // Resolved for the selected hardware (`hardware_overrides`), so the install
   // block, description and header all describe this platform's variant.
+  const poolChoices = useMemo(() => matchingPoolPresets(recipe, hwId, activeServingStrategy, variant), [recipe, hwId, activeServingStrategy, variant]);
   const kvOffloadOptions = useMemo(() => {
     const profile = taxonomy.hardware_profiles?.[hwId] || {};
     return Object.fromEntries(
@@ -1066,7 +1079,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
   const servingPreset = useMemo(() => effectivePreset(rawPreset, pointPick), [rawPreset, pointPick]);
   const pdSelect = servingPreset?.select;
   const sharedNode = activeServingStrategy === "pd_cluster" && servingPreset?.shared_node === true;
-  const activePoolPreset = activeServingStrategy === "pd_cluster" ? poolPick : null;
+  const activePoolPreset = poolChoices.find((p) => p.key === presetPick);
   const pcpDeployment = activeServingStrategy === "pd_cluster" && !activePoolPreset ? pdPcpDeployment(pdRecipe, hwProfile, hwId, pdSelect) : null;
   const ascendPcp = pcpDeployment?.router === "ascend";
   const workerRouter = activePoolPreset?.select.pd_router ?? pcpDeployment?.router ?? pdRouter;
@@ -1088,7 +1101,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
     if (pcpDeployment && !isAscendPoolOption(key)) return pcpDeployment.offloadReason;
     const opt = kvOffloadOptions[key];
     const name = opt?.display_name || key;
-    if (isAscendPoolOption(key)) return "Select a matching Prefill/Decode preset for this hardware and variant.";
+    if (isAscendPoolOption(key)) return "Select a matching pool preset for this strategy, hardware and variant.";
     if (kvOffloadDisabledByHw) {
       return `${name} isn't validated on Intel XPU — serve directly with the Docker image.`;
     }
@@ -1294,9 +1307,9 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
           nodesFor: (mode) => sharedNode ? 1 : Math.max(pdDecodeNodes, nodesNeededFor(mode, decodePerNode)),
         } : null;
         return selectPdDecode(pdNodes, options, (pools) =>
-          resolveCommand(recipe, variant, activeStrategy, hwId, features, strategies, taxonomy, advArgs, nodeCount, pools, featureModes, activeKvOffload || null, { count: kvInstances ?? undefined, current: kvInstanceIdx }, frontend, workerRouter, pdTransport, activePoolPreset ? null : dcpSize, presetPick, pointPick, workerConnector, poolInputs));
+          resolveCommand(recipe, variant, activeStrategy, hwId, features, strategies, taxonomy, advArgs, nodeCount, pools, featureModes, activeKvOffload || null, { count: kvInstances ?? undefined, current: kvInstanceIdx }, frontend, workerRouter, pdTransport, activePoolPreset?.pd_launch ? null : dcpSize, presetPick, pointPick, workerConnector, poolInputs));
       } catch (error) {
-        if (error instanceof RangeError && error.message.startsWith("PCP ")) {
+        if (error instanceof RangeError && /^(PCP |single_engine_pool\b)/.test(error.message)) {
           return { result: { deployType: strategies[activeStrategy]?.deploy_type, nodeCount, deploymentError: error.message } };
         }
         if (!(error instanceof RangeError) || !/^(PD |pd_launch\b)/.test(error.message)) throw error;
@@ -1315,6 +1328,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
     [recipe, variant, activeStrategy, activePoolPreset, hwId, features, featureModes, poolInputs, advanced, advancedById, strategies, taxonomy, nodeCount, effPdPrefillNodes, requestedDecodeNodes, effPdPrefillRank, effPdDecodeRank, effPdPrefillPar, requestedDecodeMode, activeKvOffload, kvInstances, kvInstanceIdx, frontend, workerRouter, pdTransport, dcpSize, presetPick, pointPick, workerConnector, pcpDeployment?.router, pdAvailableModes, pdDefaultPar.decode, pdDecodeNodes, nodesNeededFor, decodePerNode, hasDeviceSelection, sharedNode, servingPresetKey, servingPreset, pdSelect, rawPreset]
   );
   const { result } = selection;
+  const poolLayout = result.pdLaunch || result.singleEnginePool;
   const pooledSharedNode = !!result.pdLaunch && result.nodeCount === 1;
   const effPdDecodePar = selection.pools?.decode.parallelism ?? requestedDecodeMode;
   const effPdDecodeNodes = selection.pools?.decode.nodes ?? requestedDecodeNodes;
@@ -1341,8 +1355,9 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
   };
   // A preset can run DEP on part of the node (`--data-parallel-size 2`);
   // say so the way the TP hint does.
-  const depWidth = isSingleNode && activeStrategy === "single_node_dep" && Array.isArray(result?.argv)
-    ? lastIntFlag(result.argv, "--data-parallel-size", hwGpuCount)
+  const engineArgv = result.singleEnginePool?.serve_argv ?? result.argv;
+  const depWidth = isSingleNode && activeStrategy === "single_node_dep" && Array.isArray(engineArgv)
+    ? lastIntFlag(engineArgv, "--data-parallel-size", hwGpuCount)
     : hwGpuCount;
   const showDepUsageHint = depWidth < hwGpuCount;
   // The whole selection as an explicit page query, for the `.md` / `.json`
@@ -1392,14 +1407,14 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
     return q.toString();
   }, [recipe, hwId, variant, currentVariant, omniTask, activeStrategy, effectiveFeatures, featureModes, advanced, effectiveFrontend, result.frontendRequired, result.pdRouter, result.pdLaunch, result.prefill?.currentNode, result.decode?.currentNode, result.kvConnector?.selected, result.deploymentError, hasDeviceSelection, selectedPreset, selectedPoint, activeKvOffload, kvInstances, kvInstanceIdx, dcpSize, effPdPrefillNodes, effPdDecodeNodes, effPdPrefillPar, effPdDecodePar, effPdPrefillRank, effPdDecodeRank, workerRouter, workerConnector, pdTransport, nodeCount]);
   useEffect(() => {
-    const copyMarkdown = result.pdLaunch ? () => {
+    const copyMarkdown = poolLayout ? () => {
       const query = new URLSearchParams(shareQuery);
       const resolved = resolveSelection(recipe, query, strategies, taxonomy, { poolInputs });
       const urls = selectionUrls(window.location.origin, recipe.hf_id, query, hwId);
       return selectionMarkdown(recipe, resolved, { strategies, taxonomy, urls });
     } : null;
     publishSelection({ hfId: recipe.hf_id, hwId, strategy: activeStrategy, variant, features: activeFeatures, preset: selectedPreset, query: shareQuery, copyMarkdown });
-  }, [recipe, hwId, activeStrategy, variant, activeFeatures, selectedPreset, shareQuery, result.pdLaunch, poolInputs, strategies, taxonomy]);
+  }, [recipe, hwId, activeStrategy, variant, activeFeatures, selectedPreset, shareQuery, poolLayout, poolInputs, strategies, taxonomy]);
 
   // Visual feedback when any rendered command changes. Covers single-node
   // (result.command), multi-node (headCommand), pd_cluster (prefill.command),
@@ -1677,7 +1692,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
     if (key || activePoolPreset) {
       setPresetPick(key || "baseline");
       setPointPick(null);
-      if (!key && !isStrategySupported("pd_cluster")) setStrategyOverride("");
+      if (!key && !isStrategySupported(activeServingStrategy)) setStrategyOverride("");
     }
     setKvOffload(v);
     // Off resets the Mooncake sub-state (instances count + rendered instance)
@@ -1688,7 +1703,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
       setKvInstances(null);
       setKvInstanceIdx(0);
     }
-    syncUrl({ kv_offload: v, ...(key || activePoolPreset ? { preset: key || "baseline", point: "", ...(!key && !isStrategySupported("pd_cluster") && { strategy: "" }) } : {}), ...(v ? {} : { kv_instances: "", kv_instance: "" }) });
+    syncUrl({ kv_offload: v, ...(key || activePoolPreset ? { preset: key || "baseline", point: "", ...(!key && !isStrategySupported(activeServingStrategy) && { strategy: "" }) } : {}), ...(v ? {} : { kv_instances: "", kv_instance: "" }) });
     saveRecipeState(recipe.hf_id, { kvOffload: v || undefined, ...(v ? {} : { kvInstances: undefined }) });
   };
 
@@ -1906,7 +1921,8 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
   const selectPreset = (key, via = "row") => {
     track("select_preset", { preset: key, via });
     const target = recipe.presets?.[key];
-    const poolUpdate = activePoolPreset || target?.pd_launch ? { kv_offload: target?.pd_launch ? target.select.kv_offload : "" } : {};
+    const targetBackend = target?.select?.kv_offload;
+    const poolUpdate = activePoolPreset || isAscendPoolOption(targetBackend) ? { kv_offload: isAscendPoolOption(targetBackend) ? targetBackend : "" } : {};
     if (poolUpdate.kv_offload !== undefined) setKvOffload(poolUpdate.kv_offload);
     const otherVariant = target?.variants?.length && !target.variants.includes(variant) ? target.variants[0] : null;
     const otherStrategy = target?.strategy && target.strategy !== activeStrategy ? target.strategy : null;
@@ -1915,7 +1931,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
       // reset picks it up (pendingPreset). Its default needs no pick.
       const pick = target.default ? null : key;
       pendingPreset.current = pick;
-      if (target.pd_launch) setPresetPick(pick);
+      if (isAscendPoolOption(targetBackend)) setPresetPick(pick);
       if (otherVariant) selectVariant(otherVariant, key);
       if (otherStrategy) selectStrategy(otherStrategy, { preset: pick ?? "" });
       else syncUrl({ preset: pick ?? "", point: "", ...poolUpdate });
@@ -2041,28 +2057,21 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
   const isPd = result.deployType === "pd_cluster";
   const isMultiNode = result.deployType === "multi_node";
   const isKvStore = result.deployType === "kv_store_lb";
-  // Single-instance Mooncake renders no router — clients hit the engine
-  // directly, so the curl/bench target falls back to VLLM_HOST:8000.
-  const kvHasRouter = isKvStore && !!result.router;
-  const modelId = recipe.variants?.[variant]?.model_id || recipe.model?.model_id || "model";
-
-  // PD / KV-store clients hit the router; everyone else hits `vllm serve` on 8000.
-  const clientPort = String(result.router?.port ?? (isPd ? 30000 : kvHasRouter ? 30080 : 8000));
+  const modelId = resolveClientModelId(recipe, variant, result);
+  const { hostKey: clientHostKey, portKey: clientPortKey, port: clientPort } = resolveClientTarget(result);
 
   // curl/bench target. PD / routed KV-store → router host:port; everyone else
   // (incl. single-instance Mooncake) → the vllm-serve node (head node for
   // multi-node TP). Defaults to localhost so the single-node demo case still
   // works copy-paste; user can fill the Cluster endpoints panel to point at a
   // real cluster.
-  const clientHostKey = (isPd || kvHasRouter) ? "ROUTER_HOST" : (isMultiNode ? "HEAD_IP" : "VLLM_HOST");
-  const clientPortKey = (isPd || kvHasRouter) ? "ROUTER_PORT" : "VLLM_PORT";
   const clientHost = endpoints[clientHostKey] || "localhost";
   const clientPortStr = endpoints[clientPortKey] || clientPort;
 
   const poolClient = result.pdLaunch && poolClients(recipe, result, poolInputs);
   const { verifyCmd, benchCmd: clientBenchCmd } = poolClient ? { verifyCmd: poolClient.verify_command, benchCmd: poolClient.benchmark_command } : resolveClientCommands({
     client: recipe.client,
-    argv: result.argv ?? result.headArgv ?? result.decode?.argv ?? result.vllm?.argv,
+    argv: engineArgv ?? result.headArgv ?? result.decode?.argv ?? result.vllm?.argv,
     tasks: recipe.meta?.tasks,
     modelId,
     host: clientHost,
@@ -2118,7 +2127,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
   }, [clientPortKey, clientPort, isMultiNode, clientHostKey, endpoints]);
 
   const displayedResult = useMemo(() => {
-    if (result.deploymentError || result.pdLaunch) return result;
+    if (result.deploymentError || result.pdLaunch || result.singleEnginePool) return result;
     const sub = (s) => substitute(s, effectiveEndpoints);
     if (result.deployType === "pd_cluster") {
       return {
@@ -2659,7 +2668,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
       <div className="space-y-4" onClickCapture={keepClickedRowInPlace}>
         {/* ── Install (tabs: pip / docker — mirrors the command-card mode toggle
           so switching from either place keeps them in sync). */}
-        {!result.pdLaunch && <InstallBlock
+        {!poolLayout && <InstallBlock
           recipe={recipe}
           variant={currentVariant}
           dockerMeta={dockerMeta}
@@ -2678,7 +2687,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
             `pip install` / `bash install_*.sh`, which doesn't apply when
             vLLM ships as a container image. Revisit if a dep ever needs
             to run inside the container. */}
-        {!result.pdLaunch && modeDependencies.length > 0 && (
+        {!poolLayout && modeDependencies.length > 0 && (
           <DependenciesBlock deps={modeDependencies} />
         )}
 
@@ -2705,19 +2714,19 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
               clientPortKey={clientPortKey}
               clientPortHint={clientPort}
               placeholders={placeholdersInUse}
-              poolLayout={result.pdLaunch}
-              endpoints={result.pdLaunch ? poolInputs : endpoints}
+              poolLayout={poolLayout}
+              endpoints={poolLayout ? poolInputs : endpoints}
               onChange={updateEndpoint}
               onApplyBindings={(values) => {
                 try {
                   const bound = resolveSelection(recipe, new URLSearchParams(shareQuery), strategies, taxonomy, { poolInputs: values });
-                  if (!bound.rendering?.pd_launch) return "These values cannot be used with this preset.";
+                  if (!(bound.rendering?.pd_launch || bound.rendering?.single_engine_pool)) return "These values cannot be used with this preset.";
                 } catch (error) {
                   return error.message;
                 }
                 setSiteBindings((before) => ({ ...before, [presetPick]: values }));
               }}
-              onReset={result.pdLaunch ? () => setSiteBindings((before) => ({ ...before, [presetPick]: {} })) : resetEndpoints}
+              onReset={poolLayout ? () => setSiteBindings((before) => ({ ...before, [presetPick]: {} })) : resetEndpoints}
             />
           );
           return (
@@ -2772,6 +2781,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
           ) : (
             <SingleCommandBlock
               command={displayedResult.command}
+              pool={displayedResult.singleEnginePool}
               env={displayedResult.env}
               setup={displayedResult.setup}
               companions={displayedResult.companions}
@@ -2990,14 +3000,14 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
           <ConfigRow label="Strategy">
             <PillGroup>
               {compatibleStrategies.map((s) => {
-                const poolOnly = s === "pd_cluster" && !isStrategySupported(s) && poolChoices.length === 1;
+                const poolOnly = s === "pd_cluster" && !isStrategySupported(s) && pdPoolChoices.length === 1;
                 const supported = isStrategySupported(s) || poolOnly;
                 return (
                   <Pill
                     key={s}
                     active={activeServingStrategy === s}
                     disabled={!supported}
-                    onClick={() => supported && (poolOnly ? selectPreset(poolChoices[0].key) : selectStrategy(s))}
+                    onClick={() => supported && (poolOnly ? selectPreset(pdPoolChoices[0].key) : selectStrategy(s))}
                     title={supported
                       ? strategies[s]?.description
                       : `${strategies[s]?.display_name || s} isn't supported on ${hwProfile.display_name || hwId} for this model.`}
@@ -3370,7 +3380,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
                 || kvOffloadOptions[activeKvOffload];
               const text = pcpDeployment ? pcpDeployment.offloadReason
                 : opt?.description || (isKvStoreActive ? MOONCAKE_BACKGROUND : null);
-              const docs = activePoolPreset?.pd_launch.setup_url || opt?.docs_url || (isKvStoreActive ? MOONCAKE_DOCS_URL : null);
+              const docs = poolLayout?.setup_url || opt?.docs_url || (isKvStoreActive ? MOONCAKE_DOCS_URL : null);
               const pdRoles = activeServingStrategy === "pd_cluster" ? kvOffloadOptions[activeKvOffload]?.pd?.roles : null;
               return text ? (
                 <p className="text-[11px] text-muted-foreground mt-2 leading-snug">
@@ -4171,11 +4181,18 @@ function CommandNote({ note }) {
   );
 }
 
-function SingleCommandBlock({ command, env, setup, companions, verifyCmd, benchCmd, statusHeader, installMode, dockerMeta, configSummary, endpointsControls, commandNote, onCopy }) {
+function PoolStartupCheck({ command }) {
+  return <details className="px-4 pt-2 text-[11px] text-[var(--command-fg)]/70">
+    <summary className="cursor-pointer">Environment and startup check (included in Copy)</summary>
+    <pre className="mt-2 overflow-x-auto font-mono"><ShellCode>{command}</ShellCode></pre>
+  </details>;
+}
+
+function SingleCommandBlock({ command, env, setup, pool, companions, verifyCmd, benchCmd, statusHeader, installMode, dockerMeta, configSummary, endpointsControls, commandNote, onCopy }) {
   const [tab, setTab] = useState("vllm");
   // The `docker pull` for the image lives in the Install block above.
   const isXpu = !!dockerMeta?.isXpu;
-  const isDocker = installMode === "docker";
+  const isDocker = !pool && installMode === "docker";
   // Docker mode: env vars fold into `-e` flags inside the wrapped `docker run`,
   // so there's no separate prelude (the `docker pull` lives in the Install
   // block tabs above). Pip mode: prelude = `export KEY=VAL` lines.
@@ -4217,7 +4234,7 @@ function SingleCommandBlock({ command, env, setup, companions, verifyCmd, benchC
   }, [companionIds]);
   // Companions are host-side helper binaries (not `vllm serve`), so they get
   // neither the docker-run wrapper nor the env prelude.
-  const activePrelude = activeCompanion ? "" : prelude;
+  const activePrelude = activeCompanion || pool ? "" : prelude;
   // Leading # lines render in the dimmed comment area (same treatment as a
   // companion's description line); the bright pre keeps only the executable
   // body. Applies to both sources: a companion's own comments and the
@@ -4281,7 +4298,8 @@ function SingleCommandBlock({ command, env, setup, companions, verifyCmd, benchC
           <ShellCode>{activePrelude}</ShellCode>
         </pre>
       )}
-      <CommandBody command={rawActive} />
+      {!activeCompanion && pool && <PoolStartupCheck command={pool.preflight_command} />}
+      <CommandBody command={activeCompanion ? rawActive : pool?.launch_command || rawActive} />
     </div>
   );
 }
@@ -4795,12 +4813,7 @@ function PdClusterBlock({ result, verifyCmd, benchCmd, statusHeader, onRankChang
           <ShellCode>{prelude}</ShellCode>
         </pre>
       )}
-      {instance?.preflight_command && (
-        <details className="px-4 pt-2 text-[11px] text-[var(--command-fg)]/70" key={instance.id}>
-          <summary className="cursor-pointer">Environment and startup check (included in Copy)</summary>
-          <pre className="mt-2 overflow-x-auto font-mono"><ShellCode>{instance.preflight_command}</ShellCode></pre>
-        </details>
-      )}
+      {instance?.preflight_command && <PoolStartupCheck key={instance.id} command={instance.preflight_command} />}
       <CommandBody command={instance?.launch_command || instance?.command || active.command} />
     </div>
   );

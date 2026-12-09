@@ -56,7 +56,7 @@
 // topology together with its flags.
 
 import { envToExports } from "./env-format.js";
-import { isAscendPoolOption, validateAscendPoolLaunch } from "./ascend-pool-launch.js";
+import { isAscendPoolOption, validateAscendPoolLaunch, validateSingleEnginePool } from "./ascend-pool-launch.js";
 export { isAscendPoolOption } from "./ascend-pool-launch.js";
 
 export const BASELINE = "baseline";
@@ -91,7 +91,7 @@ export function matchingPresets(recipe, hwId, strategyName, variantKey) {
 
 export function matchingPoolPresets(recipe, hwId, strategyName, variantKey, backend) {
   return matchingPresets(recipe, hwId, strategyName, variantKey)
-    .filter((p) => p.pd_launch && isAscendPoolOption(p.select?.kv_offload)
+    .filter((p) => (p.pd_launch || p.single_engine_pool) && isAscendPoolOption(p.select?.kv_offload)
       && (!backend || backend === p.select.kv_offload));
 }
 
@@ -475,7 +475,10 @@ export function validatePresets(recipe, taxonomy, strategyIds, kvStoreIds = [], 
       if (!recipe.variants?.[v]) errors.push(`${where}.variants: no variant "${v}"`);
     }
     const isPd = p.strategy === "pd_cluster";
-    if (p.pd_launch || isAscendPoolOption(p.select?.kv_offload)) {
+    if (p.single_engine_pool) {
+      try { validateSingleEnginePool(p, taxonomy?.hardware_profiles?.[p.hardware]); }
+      catch (error) { errors.push(`${where}: ${error.message}`); }
+    } else if (p.pd_launch || isAscendPoolOption(p.select?.kv_offload)) {
       if (!isPd || taxonomy?.hardware_profiles?.[p.hardware]?.brand !== "Huawei"
           || p.select?.pd_router !== "ascend" || p.select?.pd_connector !== "mooncake_ascend"
           || !isAscendPoolOption(p.select?.kv_offload) || !p.pd_launch) {
@@ -610,12 +613,14 @@ export function validatePresets(recipe, taxonomy, strategyIds, kvStoreIds = [], 
     if (points.filter((pt) => pt.default).length > 1) errors.push(`${where}.points: more than one default point`);
     for (const pt of points) {
       const at = `${where}.points.${pt.key}`;
-      if (isAscendPoolOption(pt.select?.kv_offload) && !p.pd_launch) errors.push(`${at}: select the Ascend pool on the preset`);
-      if (p.pd_launch) {
+      if (isAscendPoolOption(pt.select?.kv_offload) && !p.pd_launch && !p.single_engine_pool) errors.push(`${at}: select the Ascend pool on the preset`);
+      if (p.pd_launch || p.single_engine_pool) {
         const active = effectivePreset(p, pt.key, undefined, gpus);
         if (active.select.kv_offload !== p.select?.kv_offload) errors.push(`${at}: a pool point must keep its preset backend`);
-        try { validatePoolPreset(active, taxonomy?.hardware_profiles?.[p.hardware], recipe.model?.architecture); }
-        catch (error) { errors.push(`${at}.pd_launch: ${error.message}`); }
+        try {
+          if (p.single_engine_pool) validateSingleEnginePool(active, taxonomy?.hardware_profiles?.[p.hardware]);
+          else validatePoolPreset(active, taxonomy?.hardware_profiles?.[p.hardware], recipe.model?.architecture);
+        } catch (error) { errors.push(`${at}: ${error.message}`); }
       }
       if (pt.roles && !isPd) errors.push(`${at}.roles: only a pd_cluster preset has roles`);
       checkDelta(pt, at);

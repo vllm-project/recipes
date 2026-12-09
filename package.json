@@ -5,7 +5,7 @@
   "packageManager": "pnpm@10.24.0",
   "scripts": {
     "dev": "node scripts/sync-sources.mjs && node scripts/assemble-content.mjs && next dev",
-    "build": "node scripts/sync-sources.mjs && node scripts/build-recipes-api.mjs && node scripts/fetch-provider-logos.mjs && node scripts/fetch-hf-dates.mjs && next build",
+    "build": "node scripts/sync-sources.mjs && node scripts/build-ascend-pool-preview.mjs && node scripts/fetch-provider-logos.mjs && node scripts/fetch-hf-dates.mjs && next build",
     "start": "next start",
     "lint": "next lint",
     "content": "node scripts/sync-sources.mjs && node scripts/assemble-content.mjs",

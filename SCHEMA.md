@@ -830,6 +830,30 @@ Specify device IDs only on dedicated presets or points.
 
 ### Ascend Store pool launches
 
+For a single engine on one Huawei host, add `single_engine_pool` to the
+model's hardware- and variant-specific serving preset. Select its backend in
+the existing **KV Offload** row. The normal single-node TP, TEP or DEP
+strategy supplies the parallelism. For example:
+
+```yaml
+strategy: single_node_tp
+select: {kv_offload: ascend_store_memcache}
+env:
+  MMC_LOCAL_CONFIG_PATH: ${MMC_LOCAL_CONFIG_PATH}
+single_engine_pool:
+  memcache_storage: dram
+  extra_config: {lookup_rpc_port: '1', use_layerwise: false}
+```
+
+This produces one `vllm serve` command with an `AscendStoreConnector` and
+`kv_role: kv_both`. The renderer sets the connector backend from the
+selection. For `ascend_store_mooncake`, supply `MOONCAKE_CONFIG_PATH`.
+For Memcache, omitting `memcache_storage` selects the strict SSD reuse
+check described below. Use `single_engine_pool.setup_url` to link the
+model's storage preparation instructions. In the JSON rendering, `command`
+and `argv` include the startup check. `single_engine_pool.serve_argv` holds
+the engine arguments for inspection.
+
 For an existing pool, an opt-in Huawei `pd_cluster` preset can declare a fixed
 process layout. Set `select.pd_router: ascend`, `select.pd_connector: mooncake_ascend`
 and `select.kv_offload` to `ascend_store_mooncake` or `ascend_store_memcache`.
@@ -879,6 +903,10 @@ existing defaults.
   (transfer base) and `lookup_id` (Store IPC identifier) override the
   corresponding fields. Preserve the tutorial's JSON types. Multiple ranks
   can use the same transfer base when their actual listening ports differ.
+- Pool environment values can refer to shell variables. To append an
+  inherited library path only when it has a value, use
+  `${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}`. This also works with `set -u`
+  when the prepared container has no existing library path.
 - Memcache defaults to `pd_launch.memcache_storage: ssd`. Every local
   configuration used by P or D on the host must contain exactly one explicit
   `ubsio.standalone.force_new_disk=false`. Choose `dram` only for memory-only
@@ -906,8 +934,9 @@ processes, or an instance's `command/argv` to start one. `serve_argv` exposes
 the model arguments for inspection. Run the commands in the indicated existing
 containers. Site bindings entered in the builder stay out of shared URLs.
 
-The [sample overlays](scripts/fixtures/ascend-pools/overlays) exercise MiniMax
-M3.1 Flash on A3 and 950DT and Qwen3.8 Flash Next on A2, A3 and 950DT. Run
+The [sample overlays](scripts/fixtures/ascend-pools/overlays) include single-engine
+DeepSeek-V4.1-Flash and Qwen3.8-27B presets, as well as the MiniMax M3.1 Flash
+and Qwen3.8 Flash Next PD examples. Run
 `pnpm preview:ascend-pools` to open these examples through the regular model
 pages or `pnpm test:ascend-pools` to validate their published renderings.
 Production channels obtain model presets through the normal Ascend source lock.
