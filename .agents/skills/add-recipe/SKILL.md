@@ -113,7 +113,7 @@ steps. Those drift from the generated command the moment either side changes.
    - `architecture`: `moe` if `num_experts`, `num_local_experts`, `moe.num_experts`, or a `*MoE*` architecture name is present. Otherwise `dense`.
    - the exact `architectures[]` / `model_type`; confirm the runtime resolves that
      architecture without a custom alias.
-   - `parameter_count`: the official total (e.g. `"671B"`, `"70B"`) from the model card or name; cross-check it against the HF API's `safetensors.total` and explain a large gap (embedding tables, MTP, encoders) in the description. `vram_minimum_gb` comes from the checkpoint's real size, never from this figure (SCHEMA.md → VRAM formula).
+   - `parameter_count`: the official total from the model card or name (e.g. `"671B"`, `"70B"`). `vram_minimum_gb` is measured from the checkpoint, not derived from it (SCHEMA.md → VRAM formula).
    - `active_parameters`: for MoE, the activated-per-token count (e.g. `"37B"` on DeepSeek-V3.2). For dense, equal to `parameter_count`.
    - `context_length`: `max_position_embeddings` from `config.json` (for VL models, from `text_config.max_position_embeddings`).
    - `min_vllm_version`: earliest stable support if known. For a source-only preview,
@@ -193,7 +193,7 @@ steps. Those drift from the generated command the moment either side changes.
 ## Schema and VRAM sizing
 
 Every field, its precedence rules, an annotated example, and the VRAM formula
-(including the mixed-precision NVFP4 exception) are in [SCHEMA.md](https://github.com/vllm-project/recipes/blob/main/SCHEMA.md) —
+(measured from the checkpoint) are in [SCHEMA.md](https://github.com/vllm-project/recipes/blob/main/SCHEMA.md) —
 the single authoritative copy, versioned with the renderer. Keep the top-level
 key order it lists.
 
