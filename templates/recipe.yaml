@@ -50,7 +50,7 @@ opt_in_features: []               # features that default OFF (e.g. spec_decodin
 variants:
   default:
     precision: bf16
-    vram_minimum_gb: 20           # TODO: ceil(total params × 2 × 1.2) for bf16 — see SCHEMA.md
+    vram_minimum_gb: 20           # TODO: ceil(checkpoint GB × 1.2), from its real size — see SCHEMA.md
     description: "TODO: BF16 weights."
 
 compatible_strategies:            # MoE: also single_node_tep/dep, multi_node_tep/dep

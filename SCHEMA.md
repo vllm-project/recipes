@@ -71,7 +71,7 @@ model:
       command: "uv pip install vllm --pre --index-url https://wheels.vllm.ai/nightly"
       note: "nightly wheel required — stable release does not yet support this model"
   architecture: moe                               # dense | moe
-  parameter_count: "671B"                         # total params with B/T suffix, from the checkpoint (not the model name)
+  parameter_count: "671B"                         # official total params with B/T suffix (model card / name)
   active_parameters: "37B"                        # same as parameter_count for dense models
   context_length: 163840                          # integer (tokens)
   supports_dcp: true                              # optional — MLA-attention models (DeepSeek, Kimi-K2 family)
@@ -127,7 +127,7 @@ opt_in_features:                                  # features that default OFF (u
 variants:
   default:                                        # ALWAYS include a `default` variant
     precision: fp8                                # bf16|fp8|nvfp4|fp4|int4|int8|awq|gptq|mxfp4
-    vram_minimum_gb: 805                          # params × bytes × 1.2 (see formula below)
+    vram_minimum_gb: 805                          # checkpoint GB on the GPU × 1.2 (see formula below)
     description: "…"
   nvfp4:                                          # optional additional variants
     model_id: "nvidia/*-NVFP4"                    # only if the quantized checkpoint is a different HF repo
@@ -424,7 +424,7 @@ sequence in `model.install.pip.command` and set `model.install.docker: false`.
 Top-level keys, in this order:
 
 - `meta` — title, slug, provider, description, date_added, date_updated, difficulty (deprecated — nothing reads it; omit it in new recipes), tasks[], performance_headline, related_recipes[], optional `default_hardware`, optional `default_variant`, optional `hardware: { gpu_id: verified | unsupported }`. `default_variant` is a map in the variant-`tp` keyspace (exact GPU id > generation > brand > `default`), e.g. `{ amd: mxfp4 }`: when the active variant can't run on the selected hardware, `pickFittingVariant` switches to this variant if it runs there, instead of the largest-footprint fit. For a hardware-only page link or parent JSON API hardware rendering, a compatible author recommendation also takes precedence when the default variant can run there. Without a recommendation, these entry points retain a runnable default; when it cannot run, they prefer an exact hardware match before compatibility fallback. A compatible explicit UI selection is retained on hardware switches. Promoted checkpoint API endpoints retain their own checkpoint identity. A value naming no variant is a build error: the lookup misses silently and the reader gets the largest-footprint fit instead, which is the choice the key exists to override. `meta.platforms` is checked the same way against `platforms.yaml` — an unknown id there renders no Deploy option at all. Overlay sources may add `meta.default_variant` entries for hardware keys granted by their scope, e.g. `{ ascend_910c: ascend_int8 }` (or `npu` / `huawei` for a Huawei scope), referencing a variant in the merged recipe. These entries are add-only: an identical existing value is allowed, but a conflicting value, the global `default` key, or hardware outside the scope is rejected. `split-overlay.mjs` moves the scoped defaults into the overlay with its variants. `date_added` is the model's public release date (the day its weights or announcement went public, not the Hugging Face repo's `createdAt`, which can predate launch while the repo is private), set once and never changed; it drives the homepage's "Latest recipes" ranking; `date_updated` records the latest material recipe change. Hardware states: `verified` = tested end-to-end (green ✓ badge); `unsupported` = not yet runnable on this hardware today — compat gap / missing kernel / upstream blocker that could lift later (pill rendered but disabled + struck through, tooltip says "Not yet supported"); `supported` = declared without a verified claim — only needed for a `restricted` profile (DGX Spark/Station, RTX Pro, TPU, Xeon), which appears in the picker only when listed here; absent = silent default, assumed to work. Any other value is a schema error. Don't use `unsupported` for "untested" — only when you've confirmed it currently fails. `default_hardware` is a single GPU profile id (`b300`, `dgx_spark_gb10`, …) — the hardware the page and the JSON API open on. **Precedence: URL `?hardware=` > the user's stored global preference (set only by an explicit pill click) > `default_hardware` > the `pickDefaultHardware` heuristic (B200 for Blackwell-constrained variants, else H200).** A returning visitor's own GPUs therefore still win — this key only replaces the model-blind heuristic. It's validated and fail-open: an id that's unknown to the taxonomy, precision-incompatible with the resolved variant, marked `unsupported`, or a `restricted` profile the recipe doesn't declare in `meta.hardware` falls through silently to the heuristic. **Authoring rule: set it to the hardware the guide's numbers, the `performance_headline` and the `verified` badge were taken on — not to the biggest GPU.** Landing on a `verified` profile is what makes the command block's green "Verified on <hw>" badge the built-in explanation for the choice, so no extra banner is needed; pointing it at an unverified GPU loses that badge and is worse than leaving the key absent. Most important for the JSON API, which has no URL or localStorage — `default_hardware` is the only way an author steers `recommended_command` (everything else stays addressable under `by_hardware`). The build warns when the recipe has `verified` hardware the default variant can open on, but opens on hardware that isn't verified, and names the ids `default_hardware` could take.
-- `model` — `model_id`, `min_vllm_version` (a release number such as `"0.34.0"` — the renderer compares it numerically, so a word like `"nightly"` reads as version 0; unreleased support is the upcoming release plus `nightly_required: true`, and the flag comes off when that release ships), `architecture` (`dense` or `moe`), `parameter_count`, `active_parameters`, `context_length`, `base_args[]`, `base_env{}`, optional `default_frontend: python | rust` (defaults to Python), optional `rust_frontend: unsupported`. Frontends are defined once in `taxonomy.yaml → frontends` (`{ label, env? }`, pill order = key order); synthesis merges the selected frontend's `env` into every rendering — Rust's is `VLLM_USE_RUST_FRONTEND: "1"`, Python sets nothing. Keep that variable in the taxonomy entry, never in `base_env`; use `default_frontend` to express recipe defaults. Set `default_frontend: rust` for recipes that recommend it. The selector is saved per recipe and in `?frontend=python|rust`; the JSON API uses the same recipe default. `rust_frontend: unsupported` (the general form is `<frontend_id>_frontend`; Python is the baseline and can't be opted out) disables the Rust pill with a tooltip, and `resolveFrontend` falls back to Python for every path — URL, saved state, JSON API — so no rendering ever carries the Rust env for that recipe. Same rule as `meta.hardware: unsupported`: only when Rust is confirmed to fail today (typically a `--tool-call-parser`/`--reasoning-parser` the Rust frontend hasn't registered, which aborts startup), not for "untested"; put the reason in the guide, and remove the key once a vLLM release fixes it. The build rejects unknown frontend ids, any value other than `unsupported`, and `default_frontend` naming an unsupported frontend.
+- `model` — `model_id`, `min_vllm_version` (a release number such as `"0.34.0"` — the renderer compares it numerically, so a word like `"nightly"` reads as version 0; unreleased support is the upcoming release plus `nightly_required: true`, and the flag comes off when that release ships), `architecture` (`dense` or `moe`), `parameter_count` (the official total parameter count, as the model card or the model's name gives it: `"4B"` for a Qwen3-VL-4B whose checkpoint holds 4.4B. Cross-check it against the Hugging Face API's `safetensors.total` (`curl -s https://huggingface.co/api/models/<org>/<repo> | jq .safetensors.total`). When the two differ by more than rounding, find out what the extra weights are and say so in `meta.description`. Qwen4-35B-A3B's checkpoint holds 56.8B, which is 35B plus 20.5B of N-gram embedding tables and an MTP module; its description reads "35B with 3B active, plus 20B N-gram embeddings and 2B MTP". Never derive `vram_minimum_gb` from this figure: see [VRAM formula](#vram-formula)), `active_parameters`, `context_length`, `base_args[]`, `base_env{}`, optional `default_frontend: python | rust` (defaults to Python), optional `rust_frontend: unsupported`. Frontends are defined once in `taxonomy.yaml → frontends` (`{ label, env? }`, pill order = key order); synthesis merges the selected frontend's `env` into every rendering — Rust's is `VLLM_USE_RUST_FRONTEND: "1"`, Python sets nothing. Keep that variable in the taxonomy entry, never in `base_env`; use `default_frontend` to express recipe defaults. Set `default_frontend: rust` for recipes that recommend it. The selector is saved per recipe and in `?frontend=python|rust`; the JSON API uses the same recipe default. `rust_frontend: unsupported` (the general form is `<frontend_id>_frontend`; Python is the baseline and can't be opted out) disables the Rust pill with a tooltip, and `resolveFrontend` falls back to Python for every path — URL, saved state, JSON API — so no rendering ever carries the Rust env for that recipe. Same rule as `meta.hardware: unsupported`: only when Rust is confirmed to fail today (typically a `--tool-call-parser`/`--reasoning-parser` the Rust frontend hasn't registered, which aborts startup), not for "untested"; put the reason in the guide, and remove the key once a vLLM release fixes it. The build rejects unknown frontend ids, any value other than `unsupported`, and `default_frontend` naming an unsupported frontend.
   - `base_env` and other recipe environment maps can pass through a host variable by referring to its own key, for example `NCCL_IB_HCA: "$NCCL_IB_HCA"`.
     Docker commands use `-e NCCL_IB_HCA` and bare commands use `export NCCL_IB_HCA`. An unset variable stays unset in the child process.
     References to a different variable retain normal shell expansion.
@@ -821,8 +821,35 @@ launch port. No client host/port query parameters are introduced.
 
 ## VRAM formula
 
-`vram_minimum_gb = ceil(params × bytes_per_param × 1.2)` — uses **total**
-params (MoE counts inactive experts; they still live in VRAM).
+`vram_minimum_gb = ceil(gpu_resident_weight_GB × 1.2)`, where the weight size is
+the checkpoint's real size on disk in GB (10⁹ bytes), not a figure derived from
+`parameter_count`. MoE models count every expert, since inactive experts still
+live in VRAM. Read it from the checkpoint:
+
+```bash
+# Sharded checkpoints: total_size in the index is bytes
+curl -sL "https://huggingface.co/<org>/<repo>/resolve/main/model.safetensors.index.json" \
+  | python3 -c "import json,sys; print(json.load(sys.stdin)['metadata']['total_size']/1e9)"
+# Any checkpoint, including a single model.safetensors without an index: sum the files
+curl -s "https://huggingface.co/api/models/<org>/<repo>?blobs=true" \
+  | python3 -c "import json,sys; print(sum(f.get('size') or 0 for f in json.load(sys.stdin)['siblings'] if f['rfilename'].endswith('.safetensors'))/1e9)"
+```
+
+For example, WeVisOne-VL-4B ships one 9.66 GB `model.safetensors`, so
+`ceil(9.66 × 1.2) = 12`. Its name says 4B, and `4 × 2 × 1.2` gives 10, which
+barely covers the weights.
+
+**Weights that stay off the GPU** are left out. Qwen4-35B-A3B's N-gram embedding
+tables (20.5 GB in FP8, 41 GB in BF16) are kept in host memory, so its variants
+size only the rest of the checkpoint, and the guide's Prerequisites list the
+host memory the tables need.
+
+If a `model_id`-override variant points to a different checkpoint, size it from
+**that** checkpoint.
+
+**Bytes-per-param table: an estimate only.** Use it when the checkpoint isn't
+published yet, and to sanity-check the measured size. It holds for uniform
+precisions:
 
 | Precision | Bytes per param |
 |-----------|-----------------|
@@ -830,20 +857,8 @@ params (MoE counts inactive experts; they still live in VRAM).
 | fp8, int8, awq, gptq | 1 |
 | int4, nvfp4, fp4, mxfp4 | 0.5 |
 
-Examples:
-- 70B BF16 → `70 × 2 × 1.2 = 168 GB`
-- 671B FP8 → `671 × 1 × 1.2 = 805 GB`
-- 235B NVFP4 → `235 × 0.5 × 1.2 = 141 GB`
-
-If a `model_id`-override variant points to a different base (e.g., a distilled
-FP4 checkpoint), use **that** model's parameter count, not the base.
-
-**Mixed-precision quants (NVFP4 / ModelOpt) — don't trust the bytes-per-param table.** NVIDIA ModelOpt NVFP4 checkpoints are *not* uniformly 4-bit: only the MLP linears drop to NVFP4 (W4A16), while attention linears + KV cache stay FP8 and embeddings/norms stay higher precision. `hf_quant_config.json` shows `quant_algo: MIXED_PRECISION` in this case. The pure `params × 0.5 × 1.2` formula then **underestimates** — e.g. `nvidia/Qwen3.6-27B-NVFP4` is ~21.9 GB on disk, not the 13.5 GB the table implies, so `27B × 0.5 × 1.2 = 17` is wrong (the weights alone exceed it). For any mixed-precision checkpoint, size from the **real weight footprint** instead:
-
-```bash
-# total_size is in bytes → GB; then × 1.2 for KV/activation overhead
-curl -sL "https://huggingface.co/<org>/<repo>/resolve/main/model.safetensors.index.json" \
-  | python3 -c "import json,sys; print(round(json.load(sys.stdin)['metadata']['total_size']/1e9*1.2))"
-```
-
-So `vram_minimum_gb = ceil(real_checkpoint_GB × 1.2)` (Qwen3.6-27B-NVFP4 → `ceil(21.9 × 1.2) = 27`). The bytes-per-param table stays correct for *uniform* quants (plain int4/awq/gptq/fp8, and full-model FP4).
+It underestimates mixed-precision quants. NVIDIA ModelOpt NVFP4 checkpoints
+(`quant_algo: MIXED_PRECISION` in `hf_quant_config.json`) keep attention linears
+in FP8 and embeddings and norms in higher precision, so `nvidia/Qwen3.6-27B-NVFP4`
+is 21.9 GB on disk, not the 13.5 GB the table implies: `ceil(21.9 × 1.2) = 27`,
+where `27 × 0.5 × 1.2` gives 17.

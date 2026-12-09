@@ -113,7 +113,7 @@ steps. Those drift from the generated command the moment either side changes.
    - `architecture`: `moe` if `num_experts`, `num_local_experts`, `moe.num_experts`, or a `*MoE*` architecture name is present. Otherwise `dense`.
    - the exact `architectures[]` / `model_type`; confirm the runtime resolves that
      architecture without a custom alias.
-   - `parameter_count`: total params (e.g. `"671B"`, `"70B"`), from the HF API's `safetensors.total` (`curl -s https://huggingface.co/api/models/<org>/<repo> | jq .safetensors.total`) or the model card. Not the model name's rounded figure, and not the sum of shard sizes, which is bytes (see SCHEMA.md → `model`).
+   - `parameter_count`: the official total (e.g. `"671B"`, `"70B"`) from the model card or name; cross-check it against the HF API's `safetensors.total` and explain a large gap (embedding tables, MTP, encoders) in the description. `vram_minimum_gb` comes from the checkpoint's real size, never from this figure (SCHEMA.md → VRAM formula).
    - `active_parameters`: for MoE, the activated-per-token count (e.g. `"37B"` on DeepSeek-V3.2). For dense, equal to `parameter_count`.
    - `context_length`: `max_position_embeddings` from `config.json` (for VL models, from `text_config.max_position_embeddings`).
    - `min_vllm_version`: earliest stable support if known. For a source-only preview,
