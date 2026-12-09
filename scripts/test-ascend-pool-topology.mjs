@@ -50,6 +50,41 @@ function direct(recipe, inputs = {}) {
     p.select.kv_offload, null, "python", "ascend", "http", null, "pool", null, "mooncake_ascend", inputs);
 }
 
+// MiniMax-M3.1-Flash §5.4 A3: one Prefill host and four TP4 Decode engines on each of two hosts.
+test("MiniMax pool ranks select physical hosts independently of the engine count", () => {
+  const recipe = ascendPdRecipe();
+  const hardware = "ascend_910c";
+  recipe.meta.hardware = { [hardware]: "supported" };
+  recipe.variants.default.supported_hardware = [hardware];
+  const preset = recipe.presets.ascend_pd;
+  preset.hardware = hardware;
+  preset.router_port = 19080;
+  preset.env = { MOONCAKE_CONFIG_PATH: "/etc/mooncake.json" };
+  preset.select.kv_offload = "ascend_store_mooncake";
+  preset.pd_launch = { hosts: ["p", "d1", "d2"], proxy: { host: "p" } };
+  preset.roles = {
+    prefill: { parallelism: "tep", tp: 4, pp: 4, instances: [
+      { id: "p", host: "p", devices: mask(16), dp_start: 0, local_dp: 1, http_port: 19100, lookup_id: 37000 },
+    ] },
+    decode: { parallelism: "dep", tp: 4, rank_arg: "rank", instances: Array.from({ length: 8 }, (_, rank) => ({
+      id: "worker" + rank, host: rank < 4 ? "d1" : "d2", dp_start: rank, local_dp: 1,
+      devices: mask(4).map((i) => i + 4 * (rank % 4)), http_port: 19200 + rank, lookup_id: 37100 + rank,
+    })) },
+  };
+  const query = new URLSearchParams({ hardware, preset: "ascend_pd" });
+  for (const [rank, expectedHost] of [[0, "d1"], [1, "d2"], [99, "d2"]]) {
+    query.set("decode_rank", String(rank));
+    const { selection, rendering } = resolveSelection(recipe, query, strategies, taxonomy);
+    const used = selection.pd.decode.rank;
+    assert.equal(rendering.decode.node_commands[used].host, expectedHost);
+    const adjusted = selection.adjusted.find((entry) => entry.param === "decode_rank");
+    if (rank === 99) {
+      assert.equal(adjusted.used, 1);
+      assert.match(adjusted.reason, /decode host rank.*0 to 1/);
+    } else assert.equal(adjusted, undefined);
+  }
+});
+
 test("Kimi A3 model-parallel Prefill spans four hosts; only the leader enters the proxy", () => {
   const recipe = kimi();
   const query = new URLSearchParams({ hardware: "ascend_910c", variant: "default", strategy: "pd_cluster", preset: "pool" });

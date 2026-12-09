@@ -905,9 +905,10 @@ export function resolveSelection(recipe, query, strategies, taxonomy, { poolInpu
     pdNodes = applied.pdNodes;
     for (const role of ["prefill", "decode"]) {
       if (rendering?.pd_launch) {
-        for (const [param, field] of [["nodes", "nodes"], ["mode", "parallelism"], ["rank", "rank"]]) {
-          note(role + "_" + param, get(role + "_" + param), pdNodes[role][field], "fixed by the pool preset");
-        }
+        const { nodes, parallelism, rank } = pdNodes[role];
+        note(`${role}_nodes`, get(`${role}_nodes`), nodes, "fixed by the pool preset");
+        note(`${role}_mode`, get(`${role}_mode`), parallelism, "fixed by the pool preset");
+        note(`${role}_rank`, get(`${role}_rank`), rank, `the ${role} host rank must be an integer from 0 to ${nodes - 1}`);
       } else if (role === "decode") note("decode_mode", get("decode_mode"), pdNodes.decode.parallelism, applied.decodeModeReason);
     }
   }
