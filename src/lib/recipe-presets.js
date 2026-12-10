@@ -188,6 +188,19 @@ const leadingComments = (lines) => {
   return i;
 };
 
+// Env exports reach a command only through what it reads from the
+// environment: an assignment of its own (`KEY=v cmd`, `export KEY=v`) wins over
+// an exported KEY unless its value refers back to $KEY (`${KEY:-default}`,
+// `${KEY:+:$KEY}`). Returns the keys such an assignment would shadow.
+function shadowedEnvKeys(command, keys) {
+  return keys.filter((key) => command.split("\n").some((line) => {
+    if (line.trimStart().startsWith("#")) return false;
+    const at = line.search(new RegExp(`(^|[\\s;&|(])(export\\s+)?${key}=`));
+    if (at < 0) return false;
+    return !new RegExp(`\\$\\{?${key}(?![A-Za-z0-9_])`).test(line.slice(at));
+  }));
+}
+
 /**
  * A companion process (`{ label, description?, command }`, from a feature, a
  * KV Offload option or a strategy) with the active preset's
@@ -195,19 +208,22 @@ const leadingComments = (lines) => {
  * companion's own; `env` becomes `export` lines after the command's leading
  * `#` comments, so the notes still head the tab. Null env values render
  * nothing. Same companion, same tab and gating; only its configuration
- * changes.
+ * changes. `shadowed` lists env keys the command assigns itself, which the
+ * exports therefore can't change.
  */
 export function overrideCompanion(def, override) {
   if (!override) return { description: def.description || "", command: String(def.command).trimEnd() };
   const command = String(override.command ?? def.command).trimEnd();
-  const exports = envToExports(Object.fromEntries(Object.entries(override.env || {}).filter(([, v]) => v != null)));
+  const env = Object.fromEntries(Object.entries(override.env || {}).filter(([, v]) => v != null));
+  const shadowed = shadowedEnvKeys(command, Object.keys(env));
+  const exports = envToExports(env);
   let out = command;
   if (exports) {
     const lines = command.split("\n");
     const at = leadingComments(lines);
     out = [...lines.slice(0, at), exports, ...lines.slice(at)].join("\n");
   }
-  return { description: override.description ?? def.description ?? "", command: out };
+  return { description: override.description ?? def.description ?? "", command: out, ...(shadowed.length ? { shadowed } : {}) };
 }
 
 /** `image` as an object: { vllm?, dynamo?, pip?, model_revision? }. */

@@ -737,6 +737,25 @@ test("companion_overrides reconfigure a running companion; points layer env and 
     [], 1, null, {}, "umbp", null, undefined, null, "http", null, "ssd").companions[0].command.split("\n");
   const at = c.indexOf("export UMBP_DRAM_CAPACITY=64000000000");
   assert.ok(at > 0 && c.slice(0, at).every((l) => l.startsWith("#")) && !c[at + 1].startsWith("#"));
+  // …and the default command reads the exported capacity instead of assigning its own.
+  assert.ok(c.some((l) => l.includes("UMBP_DRAM_CAPACITY=${UMBP_DRAM_CAPACITY:-")));
+});
+
+test("an env-only override of a variable the command assigns itself is reported, not silently ignored", () => {
+  const envOnly = (env, command) => ({ ...umbpLane, presets: { ssd: { label: "s", hardware: "mi355x", strategy: "single_node_tp", select: { kv_offload: "umbp" },
+    companion_overrides: { "kv_offload:umbp": { env, ...(command ? { command } : {}) } } } } });
+  const warnings = (r) => resolveCommand(r, "default", "single_node_tp", "mi355x", [], strategies, taxonomy,
+    [], 1, null, {}, "umbp", null, undefined, null, "http", null, "ssd").presetWarnings || [];
+  // The default command pins hugepages off with a command-local assignment.
+  assert.deepEqual(warnings(envOnly({ UMBP_DRAM_USE_HUGEPAGES: "1" })),
+    ["companion_overrides: kv_offload:umbp env UMBP_DRAM_USE_HUGEPAGES is assigned by the companion's own command, so the export can't change it; replace the command"]);
+  assert.throws(() => renderCommand(envOnly({ UMBP_DRAM_USE_HUGEPAGES: "1" }), "default", "single_node_tp", "mi355x", 1, [], strategies, taxonomy, null, null, "ssd", undefined, true),
+    /UMBP_DRAM_USE_HUGEPAGES is assigned by the companion's own command/);
+  // Assignments that refer back to the variable keep the exported value.
+  assert.deepEqual(warnings(envOnly({ UMBP_DRAM_CAPACITY: "64000000000", LD_LIBRARY_PATH: "/opt/x" })), []);
+  // A replacement command is checked too, `export KEY=` included; a null env value exports nothing.
+  assert.equal(warnings(envOnly({ A: "1", B: "2" }, "export A=0\nB=${B:-0} run")).length, 1);
+  assert.deepEqual(warnings(envOnly({ A: null }, "export A=0\nrun")), []);
 });
 
 test("a strategy companion's override keeps its placeholders, launch order and install line", () => {

@@ -493,7 +493,11 @@ least one of:
 - `description`, which replaces its description (a KV Offload option's
   `Requires:` install line is kept);
 - `env`, rendered as `export KEY=value` lines after the command's leading `#`
-  comments. A `null` value drops a variable the preset sets.
+  comments. A `null` value drops a variable the preset sets. An export reaches
+  only what the command reads from the environment: if the command assigns the
+  variable itself (`KEY=value server …` or `export KEY=value`) without
+  referring back to it (`KEY=${KEY:-default}`), the export can't change it, and
+  the build reports the override; replace the `command` instead.
 
 A point's entry layers on the preset's: `command` and `description` replace,
 `env` merges by key. Put the values that change between points in `env` and

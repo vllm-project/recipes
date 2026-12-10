@@ -3489,7 +3489,14 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
   // (command, description, env); an id it names that isn't running here is
   // reported by resolveCommand.
   const companionOverrides = preset?.companion_overrides || {};
-  const companionFrom = (id, def) => overrideCompanion(def, companionOverrides[id]);
+  // An exported variable the command assigns itself would be silently ignored.
+  const companionFrom = (id, def) => {
+    const { shadowed, ...c } = overrideCompanion(def, companionOverrides[id]);
+    for (const key of shadowed || []) {
+      presetWarnings.add(`companion_overrides: ${id} env ${key} is assigned by the companion's own command, so the export can't change it; replace the command`);
+    }
+    return c;
+  };
   const companions = (enabledFeatures || []).flatMap((f) => {
     const feat = recipe.features?.[f];
     if (!feat?.companion?.command) return [];
