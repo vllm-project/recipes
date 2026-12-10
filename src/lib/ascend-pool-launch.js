@@ -11,6 +11,7 @@ const positive = (x) => Number.isSafeInteger(x) && x > 0;
 const tcpPort = (x) => (positive(x) || (typeof x === "string" && /^[0-9]+$/.test(x))) && Number(x) > 0 && Number(x) <= 65535;
 const unique = (values) => [...new Set(values)];
 const fail = (message) => { throw new RangeError(`pd_launch: ${message}`); };
+const isText = (value) => typeof value === "string" && value.trim().length > 0;
 
 export const poolHostVariable = (host) => "HOST_" + host.toUpperCase();
 export const isAscendPoolOption = (key) => Object.hasOwn(backends, key);
@@ -160,6 +161,89 @@ function topologyOf(preset, architecture) {
   return Object.fromEntries(roles.map((role) => [role, { ...poolRoleMeta(preset, role), architecture }]));
 }
 
+// Steps that run before any worker: one container per host, the pool's
+// configuration files and the pool service. A preset declares them; the
+// renderer turns each into a copyable command.
+function validatePoolSteps(layout, hosts) {
+  const { container, pool_config = [], pool_service = [] } = layout;
+  if (container != null) {
+    if (typeof container !== "object" || Array.isArray(container)) fail("container must be an object");
+    for (const key of ["host_prep", "note", "name"]) {
+      if (container[key] != null && !isText(container[key])) fail("container." + key + " must be a nonempty string");
+    }
+    for (const key of ["volumes", "devices", "passthrough_env"]) {
+      const list = container[key];
+      if (list != null && (!Array.isArray(list) || list.some((value) => !isText(value)))) fail("container." + key + " must be an array of nonempty strings");
+    }
+    if ((container.passthrough_env || []).some((name) => !envName.test(name))) fail("container.passthrough_env must name environment variables");
+    if (container.shm_size != null && !/^\d+[kmg]?b?$/i.test(container.shm_size)) fail("container.shm_size must be a Docker size such as 500g");
+    if (container.ipc != null && container.ipc !== "host") fail("container.ipc must be host");
+  }
+  const seen = new Set();
+  for (const [name, entries] of [["pool_config", pool_config], ["pool_service", pool_service]]) {
+    if (!Array.isArray(entries)) fail(name + " must be an array");
+    for (const entry of entries) {
+      if (!entry || !/^[a-z][a-z0-9_-]*$/.test(entry.id || "")) fail(name + " entries need a lowercase id");
+      if (seen.has(entry.id)) fail("duplicate pool step id: " + entry.id);
+      seen.add(entry.id);
+      if (entry.host != null && !hosts.includes(entry.host)) fail(name + "." + entry.id + " names an undeclared host");
+      if (entry.roles != null && (!Array.isArray(entry.roles) || !entry.roles.length || entry.roles.some((role) => !roles.includes(role))))
+        fail(name + "." + entry.id + " names an unknown role");
+    }
+  }
+  for (const entry of pool_config) {
+    if (!isText(entry.path) || ![...requiredVariables(entry.path)].length) fail("pool_config." + entry.id + " needs a path that names its environment variable");
+    if ((entry.content != null) === (entry.text != null)) fail("pool_config." + entry.id + " needs exactly one of content or text");
+  }
+  for (const entry of pool_service) {
+    if (!hosts.includes(entry.host)) fail("pool_service." + entry.id + " needs a declared host");
+    if (!isText(entry.command)) fail("pool_service." + entry.id + " needs a command");
+  }
+}
+
+function commentLines(note) {
+  const text = String(note || "").trim();
+  return text ? text.split("\n").map((line) => "# " + line) : [];
+}
+
+// `docker run` for one pool host. The image and NPU flags come from the page's
+// Docker metadata; the preset adds only what pooling needs on top of them.
+export function poolContainerCommand(host, meta) {
+  if (!meta?.image || !meta.isNpu) return null;
+  const flags = [
+    ...(meta.gpuFlags ? [meta.gpuFlags] : []),
+    "--privileged --net=host",
+    host.ipc === "host" || meta.ipc === "host" ? "--ipc=host" : "--shm-size=" + (host.shm_size || meta.shmSize || "16g"),
+    ...(host.devices || []).map((device) => "--device " + device),
+    ...(host.volumes || []).map((volume) => "-v " + volume),
+    ...(host.passthrough_env || []).map((name) => "-e " + name),
+    "-v " + (meta.cacheMount || "~/.cache/huggingface:/root/.cache/huggingface"),
+  ];
+  return [
+    ...commentLines(host.note),
+    // An unset variable would otherwise become an empty mount or device path.
+    ...(host.required?.length ? ["set -eu", ...host.required
+      .map((name) => ': "${' + name + ':?Set this value in the Endpoints panel or export it on the host before pasting}"')] : []),
+    "export IMAGE=" + quote(meta.image),
+    'export NAME="' + (host.name || "vllm-ascend-pool") + '"',
+    ...(host.host_prep ? [host.host_prep, ""] : []),
+    'docker run -it --name "$NAME" \\',
+    ...flags.map((flag) => "  " + flag + " \\"),
+    '  -it "$IMAGE" bash',
+  ].join("\n");
+}
+
+// Resolves each host's container command once the Docker metadata is known.
+// `metaForDevices` keeps the container on the NPUs its workers use.
+export function attachPoolContainers(pdLaunch, dockerMeta, metaForDevices) {
+  const container = pdLaunch?.steps?.container;
+  if (!container) return pdLaunch;
+  return { ...pdLaunch, steps: { ...pdLaunch.steps, container: { ...container,
+    hosts: container.hosts.map((source) => {
+      const host = { ...source, note: container.note };
+      return { ...host, command: poolContainerCommand(host, metaForDevices(dockerMeta, host.npu_ids.length ? host.npu_ids : undefined)) };
+    }) } } };
+}
 export function validateAscendPoolLaunch(preset, hardware, architecture) {
   const layout = preset.pd_launch;
   if (!layout) return;
@@ -179,6 +263,7 @@ export function validateAscendPoolLaunch(preset, hardware, architecture) {
     fail("hosts must be unique physical host IDs");
   if (!hosts.includes(proxy?.host) || !tcpPort(preset.router_port)) fail("proxy host or router_port is invalid");
   if (proxy.bind != null && !validBind(proxy.bind, hosts)) fail("proxy.bind requires a valid IP, hostname, or declared host reference");
+  validatePoolSteps(layout, hosts);
   if (layout.model_path != null && (typeof layout.model_path !== "string"
       || !/^(?:\/|\${[A-Za-z_][A-Za-z0-9_]*}(?:\/|$))/.test(layout.model_path)))
     fail("model_path must be absolute or start with a container variable");
@@ -694,6 +779,60 @@ export function renderAscendPoolLaunch({ preset, pdNodes, poolInputs = {}, build
     const script = "set -eu\n" + makeCheck(files, vars, layout.memcache_storage);
     preflight.push({ host, paths: files.map((p) => template(p, vars)), command: script, argv: ["bash","-c",script] });
   }
+  // Steps before the workers. Unbound `$VAR` references stay in the command
+  // for the Endpoints panel or the pasting shell to supply.
+  const steps = {}, configDefaults = new Map();
+  if (layout.container) {
+    const spec = layout.container;
+    steps.container = { note: spec.note || "", shm_size: spec.shm_size, ipc: spec.ipc, name: spec.name,
+      hosts: layout.hosts.map((host) => {
+        const vars = hostBindings.get(host);
+        collectSiteFields(host, [spec.host_prep, ...(spec.volumes || []), ...(spec.devices || [])]);
+        return { host, shm_size: spec.shm_size, ipc: spec.ipc, name: spec.name,
+          npu_ids: unique(workers.filter((worker) => worker.host === host).flatMap((worker) => worker.devices)).sort((a, b) => a - b),
+          // Authored as a shell line; a bound site value replaces its variable verbatim.
+        host_prep: template((spec.host_prep || "").trim(), vars),
+          volumes: (spec.volumes || []).map((volume) => template(volume, vars, true)),
+          devices: (spec.devices || []).map((device) => template(device, vars, true)),
+          passthrough_env: spec.passthrough_env || [],
+          // Variables the host shell must supply before `docker run`.
+          required: unique([...[spec.host_prep, ...(spec.volumes || []), ...(spec.devices || [])]
+            .flatMap((value) => [...requiredVariables(value)]), ...(spec.passthrough_env || [])])
+            .filter((name) => !Object.hasOwn(vars, name)) };
+      }) };
+  }
+  steps.config = (layout.pool_config || []).map((entry) => {
+    const targets = entry.roles ? unique(entry.roles.flatMap((role) => preset.roles[role].instances.map((instance) => instance.host))) : layout.hosts;
+    const vars = hostBindings.get(targets[0]);
+    const body = template(entry.text != null ? entry.text.trimEnd() : JSON.stringify(entry.content, null, 2), vars);
+    const path = template(entry.path, vars, true);
+    collectSiteFields(targets[0], [entry.path, body]);
+    // A path variable with a default is exported. Any other unset variable
+    // stops the step instead of writing an empty address into the file.
+    const variable = /^\$\{?([A-Za-z_]\w*)\}?$/.exec(entry.path.trim())?.[1];
+    const bound = (name) => Object.hasOwn(vars, name);
+    // Workers on these hosts get the same default for the path variable.
+    if (variable && entry.default) for (const target of targets) {
+      if (!configDefaults.has(target)) configDefaults.set(target, {});
+      configDefaults.get(target)[variable] = entry.default;
+    }
+    return { id: entry.id, label: entry.label || entry.id, hosts: targets, path: template(entry.path, vars), note: entry.note || "",
+      command: [
+        ...commentLines(entry.note), "set -eu",
+        ...(variable && entry.default ? ["export " + variable + '="${' + variable + ":-" + entry.default + '}"'] : []),
+        ...(variable && !entry.default && !bound(variable) ? [': "${' + variable + ':?Export this path or set it in the Endpoints panel before pasting}"'] : []),
+        ...unique([...requiredVariables(entry.path), ...requiredVariables(body)]).filter((name) => !bound(name) && name !== variable)
+          .map((name) => ': "${' + name + ':?Set this value in the Endpoints panel or export it before pasting}"'),
+        'mkdir -p "$(dirname ' + path + ')"',
+        "cat > " + path + " <<EOF", body, "EOF",
+      ].join("\n") };
+  });
+  steps.service = (layout.pool_service || []).map((entry) => {
+    const vars = hostBindings.get(entry.host);
+    collectSiteFields(entry.host, [entry.command]);
+    return { id: entry.id, label: entry.label || entry.id, host: entry.host, description: entry.description || "", note: entry.note || "",
+      command: [...commentLines(entry.note), template(entry.command, vars)].join("\n") };
+  });
   const result = {};
   for (const role of roles) {
     const cfg = preset.roles[role];
@@ -705,6 +844,8 @@ export function renderAscendPoolLaunch({ preset, pdNodes, poolInputs = {}, build
         const usesStore = storeWorkers.has(worker.id);
         const workerUnset = usesStore ? storeUnset : unset;
         if (workerUnset.length) lines.push("unset " + workerUnset.join(" "));
+        for (const [name, fallback] of Object.entries(configDefaults.get(host) || {}))
+          lines.push("export " + name + '="${' + name + ":-" + fallback + '}"');
         for (const [key, value] of Object.entries(worker.env)) {
           env[key] = template(value, vars);
           lines.push("export " + key + "=" + template(value, vars, true));
@@ -742,7 +883,7 @@ export function renderAscendPoolLaunch({ preset, pdNodes, poolInputs = {}, build
   const proxyArgv = ["python", script, "--host", bind, "--port", String(preset.router_port), ...endpointArgs, ...(layout.proxy.args || [])];
   return { deployType: "pd_cluster", nodeCount: layout.hosts.length, pdRouter: "ascend", orchestrator: "ascend-proxy",
     frontendRequired: "python", kvConnector: { selected: selectedConnector, install: [], unavailableReason: null },
-    pdLaunch: { ...layout, backend: preset.select.kv_offload, preflight, inputs },
+    pdLaunch: { ...layout, backend: preset.select.kv_offload, preflight, inputs, steps },
     router: { host: layout.proxy.host, bind: template(bind, bindings), label: proxy.display_name, port: preset.router_port,
       argv: proxyArgv.map((x) => template(x, bindings)), command: proxyArgv.map((x) => template(x, bindings, true)).join(" ") }, ...result };
 }
