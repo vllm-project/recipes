@@ -519,8 +519,10 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
     const resolvedHwId = restoredFitsHw ? prefs.hardware : hwId;
 
     const rs = loadRecipeState(recipe.hf_id);
-    if (!searchParams.get("frontend") && rs.frontend && taxonomy.frontends?.[rs.frontend]) {
-      const f = resolveFrontend(recipe, rs.frontend, taxonomy, recipe.meta?.supported_variants?.[resolvedHwId] ? recipe.variants[restoredVariant] : undefined);
+    // Saved as `frontend_choice`: a `frontend` saved before Auto existed meant
+    // "no variable" for Python, which the Python pill no longer renders.
+    if (!searchParams.get("frontend") && rs.frontend_choice && taxonomy.frontends?.[rs.frontend_choice]) {
+      const f = resolveFrontend(recipe, rs.frontend_choice, taxonomy, recipe.meta?.supported_variants?.[resolvedHwId] ? recipe.variants[restoredVariant] : undefined);
       setFrontend(f);
       if (f !== resolveFrontend(recipe, null, taxonomy)) setParam("frontend", f);
     }
@@ -1646,7 +1648,7 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
     const next = resolveFrontend(recipe, value, taxonomy, currentVariant);
     setFrontend(next);
     syncUrl({ frontend: next });
-    saveRecipeState(recipe.hf_id, { frontend: next });
+    saveRecipeState(recipe.hf_id, { frontend_choice: next, frontend: undefined });
   };
 
   const selectOmniTask = (key) => {
@@ -4008,13 +4010,17 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
                 "The selected PD router uses native Python vLLM workers."
               ) : isSmgGrpc ? (
                 "The SMG-compatible gRPC servicer runs through vllm serve --grpc."
-              ) : isFrontendSupported(recipe, "rust", currentVariant) ? (
+              ) : effectiveFrontend === "rust" ? (
                 <>
-                  The experimental Rust frontend can improve throughput and latency, especially under high concurrency.
-                  {" "}Switch to Python if you encounter unsupported features or compatibility issues.
+                  Forces the experimental Rust frontend, which can improve throughput and latency, especially under high concurrency.
+                  {" "}vLLM refuses to start if the configuration needs a feature only the Python frontend has.
                 </>
+              ) : effectiveFrontend === "python" ? (
+                "Forces the Python frontend."
+              ) : isFrontendSupported(recipe, "rust", currentVariant) ? (
+                "vLLM uses the Rust frontend when it supports this configuration and the Python frontend otherwise. Needs vLLM 0.36 or later; earlier releases use the Python frontend."
               ) : (
-                "The Rust frontend is unavailable for this configuration, so commands use the Python frontend."
+                "The Rust frontend is unavailable for this configuration, so vLLM uses the Python frontend."
               )}
             </p>
           </ConfigRow>
