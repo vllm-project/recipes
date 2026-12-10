@@ -2,7 +2,7 @@ import { Suspense } from "react";
 import Link from "next/link";
 import { notFound, redirect } from "next/navigation";
 import { checkpointVariantKey, getAllRecipes, getAllRoutablePairs, findVariantRedirect, getRecipeByHfId } from "@/lib/recipes";
-import { omniOutputs, recipeHref, toBuilderRecipe } from "@/lib/recipe-utils";
+import { omniOutputs, recipeHref, resolveRelatedRecipes, toBuilderRecipe } from "@/lib/recipe-utils";
 import { siteUrl } from "@/lib/site-url";
 import { changeUrl, recipeChanges } from "@/lib/changelog";
 import { loadStrategies } from "@/lib/strategies";
@@ -221,10 +221,10 @@ export default async function RecipePage({ params, searchParams }) {
   const enabledPlatforms = resolveRecipePlatforms(recipe.meta?.platforms);
 
   const allRecipes = getAllRecipes();
-  // related_recipes can be either "org/repo" HF id or the old slug format
-  const related = (recipe.meta.related_recipes || [])
-    .map((s) => allRecipes.find((r) => r.hf_id === s || r.meta.slug === s))
-    .filter(Boolean);
+  // related_recipes can be either "org/repo" HF id or the old slug format;
+  // the id match is case-insensitive (the HF org is lowercase, the directory
+  // name that derives hf_id is not).
+  const related = resolveRelatedRecipes(recipe, allRecipes);
   const changes = recipeChanges(recipe.hf_id);
   const coverage = recipeCoverage(recipe, taxonomy);
   const derivation = recipeDerivation(recipe);
