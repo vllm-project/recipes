@@ -117,7 +117,7 @@ test("MiniMax renders both Decode files using their own paths and shares only th
     const [worker] = rendering[config.id].node_commands.find((node) => node.host === config.host).processes;
     assert.equal(config.path, "/mount/" + config.host + "/mooncake.json");
     assert.equal(worker.env.MOONCAKE_CONFIG_PATH, config.path);
-    assert.ok(config.command.includes("cat > " + config.path + " <<EOF"));
+    assert.ok(config.command.includes("cat > " + config.path + " <<'JSON'"));
     assert.match(config.command, /"master_server_address": "192\.0\.2\.100:50088"/);
     assert.ok(config.command.includes('"preferred_segment": ' + (config.id === "decode")));
   }

@@ -96,6 +96,16 @@ export function matchingPoolPresets(recipe, hwId, strategyName, variantKey, back
       && (!backend || backend === p.select.kv_offload));
 }
 
+// The active strategy pill can be clicked again while a pool is selected.
+// An explicit preset on the same strategy still changes the deployment.
+export function strategySelectionUpdate(recipe, activeStrategy, activePool, strategy, preset) {
+  if (activePool && strategy === activeStrategy && !preset) return null;
+  const backend = recipe.presets?.[preset]?.select?.kv_offload;
+  const update = { strategy, preset, point: "" };
+  if (activePool || isAscendPoolOption(backend)) update.kv_offload = backend || "";
+  return update;
+}
+
 // Preserve an explicitly chosen matching preset. An ambiguous backend on its
 // own needs a preset pick; YAML insertion order must not decide the deployment.
 export function poolPresetForSelection(recipe, hwId, strategyName, variantKey, backend, presetPick) {

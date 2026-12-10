@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { copySelectionMarkdown, selectionMarkdown, selectionUrls } from "../src/lib/recipe-markdown.js";
+import { copySelectionMarkdown, recipeAgentPrompt, selectionMarkdown, selectionUrls } from "../src/lib/recipe-markdown.js";
 import { resolveSelection } from "../src/lib/recipe-render.js";
 import { toBuilderRecipe } from "../src/lib/recipe-utils.js";
 import { loadStrategies } from "../src/lib/strategies.js";
@@ -28,7 +28,13 @@ for (const preset of ["pd", "mooncake"]) test(`Copy page includes the guide and 
   const poolInputs = preset === "pd"
     ? { "hosts.pd0.address": "192.0.2.17", "hosts.pd0.MEMCACHE_CONFIG_DIR": path }
     : { MOONCAKE_CONFIG_PATH: path };
-  const published = selectionMarkdown(recipe, resolve(recipe), options);
+  const resolved = resolve(recipe);
+  const published = selectionMarkdown(recipe, resolved, options);
+  const { rendering } = resolved;
+  const prompt = recipeAgentPrompt({ hfId: recipe.hf_id, markdownUrl: urls.md, pooled: !!(rendering.pd_launch || rendering.single_engine_pool) });
+  assert.ok(prompt.split("\n").includes(urls.md));
+  assert.match(prompt, /"Serve" in order, using the host or container specified for each step/);
+  assert.doesNotMatch(prompt, /proxy/i);
   assert.equal(await copySelectionMarkdown(builderRecipe, resolve(builderRecipe), options), published);
   const local = await copySelectionMarkdown(builderRecipe, resolve(builderRecipe, poolInputs), options);
   assert.equal(local, selectionMarkdown(recipe, resolve(recipe, poolInputs), options));

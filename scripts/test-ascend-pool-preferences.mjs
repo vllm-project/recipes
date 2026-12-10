@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { kvOffloadPreference, restorePoolPreference } from "../src/lib/preferences.js";
 import { poolRecipe } from "./fixtures/ascend-pool.mjs";
-import { changesPoolSelection } from "../src/lib/url-state.js";
+import { strategySelectionUpdate } from "../src/lib/recipe-presets.js";
+import { applyRecipeQueryUpdates, changesPoolSelection } from "../src/lib/url-state.js";
 
 const memcache = "ascend_store_memcache";
 const hardware = "ascend_950dt";
@@ -55,4 +56,43 @@ test("older backend-only preferences require a unique match and clearing removes
   assert.deepEqual(switchTo("simple"), { strategy: "pd_cluster", kvOffload: "simple" });
   assert.deepEqual(switchTo(""), { strategy: "pd_cluster" });
   assert.equal(restore(switchTo("")), null);
+});
+
+test("reselecting the active PD or single-engine strategy preserves the pool and point", () => {
+  const recipe = poolRecipe();
+  for (const strategy of ["pd_cluster", "single_node_tp"]) {
+    assert.equal(strategySelectionUpdate(recipe, strategy, true, strategy, ""), null);
+  }
+  assert.deepEqual(strategySelectionUpdate(recipe, "pd_cluster", true, "single_node_tp", ""), {
+    strategy: "single_node_tp", preset: "", point: "", kv_offload: "",
+  });
+  assert.deepEqual(strategySelectionUpdate(recipe, "pd_cluster", true, "pd_cluster", "pd"), {
+    strategy: "pd_cluster", preset: "pd", point: "", kv_offload: memcache,
+  });
+});
+
+test("leaving a pool-only PD strategy clears it from the share URL and the saved recipe", () => {
+  const recipe = poolRecipe();
+  const selected = kvOffloadPreference(recipe, memcache, "pd");
+  const query = new URLSearchParams({ hardware, preset: "pd", strategy: "pd_cluster", kv_offload: memcache });
+  const updates = { preset: "baseline", strategy: "", kv_offload: "" };
+  assert.equal(applyRecipeQueryUpdates(query, updates, "pd_cluster", "single_node_tp"),
+    new URLSearchParams({ hardware, preset: "baseline" }).toString());
+  // Later unrelated writes on the same baseline must not reinsert the previous strategy.
+  applyRecipeQueryUpdates(query, { frontend: "python" }, "pd_cluster", "single_node_tp");
+  assert.equal(query.has("strategy"), false);
+  // Undefined fields are removed by saveRecipeState on persistence.
+  const saved = JSON.parse(JSON.stringify({ ...selected, ...kvOffloadPreference(recipe, "", null, true) }));
+  assert.deepEqual(saved, {});
+  assert.equal(restorePoolPreference(recipe, hardware, variant, new URLSearchParams(), saved), null);
+
+  const supported = new URLSearchParams({ strategy: "pd_cluster", preset: "pd", kv_offload: memcache });
+  applyRecipeQueryUpdates(supported, { preset: "baseline", kv_offload: "" }, "pd_cluster", "single_node_tp");
+  assert.equal(supported.get("strategy"), "pd_cluster");
+  assert.deepEqual(JSON.parse(JSON.stringify({ ...selected, ...kvOffloadPreference(recipe, "", null, false) })),
+    { strategy: "pd_cluster" });
+  // A named preset still pins the strategy even when it equals the recommendation.
+  const linked = new URLSearchParams();
+  applyRecipeQueryUpdates(linked, { preset: "pd", strategy: "pd_cluster" }, "single_node_tp", "pd_cluster");
+  assert.equal(linked.get("strategy"), "pd_cluster");
 });

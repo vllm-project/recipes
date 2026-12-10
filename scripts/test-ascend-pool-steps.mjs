@@ -1,4 +1,8 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { test } from "node:test";
 import { attachPoolContainers, renderAscendPoolLaunch, validateAscendPoolLaunch } from "../src/lib/ascend-pool-launch.js";
 import { dockerMetaForDevices } from "../src/lib/command-synthesis.js";
@@ -47,7 +51,7 @@ test("container step adds the pool mounts to the hardware flags", () => {
   const [host] = pdLaunch.steps.container.hosts;
   assert.deepEqual(host.npu_ids, [0, 1]);
   assert.deepEqual(host.volumes, ["/etc/hccn.conf:/etc/hccn.conf:ro", "/data/nvme/mooncake_offload:/nvme/mooncake_offload"]);
-  assert.equal(host.host_prep, 'mkdir -p "/data/nvme/mooncake_offload"');
+  assert.equal(host.host_prep, 'export MOONCAKE_SSD_DIR=/data/nvme/mooncake_offload\nmkdir -p "$MOONCAKE_SSD_DIR"');
   assert.ok(pdLaunch.inputs.some((input) => input.key === "hosts.pd0.MOONCAKE_SSD_DIR"));
   const command = attachPoolContainers(pdLaunch, meta, dockerMetaForDevices).steps.container.hosts[0].command;
   assert.match(command, /^# Pooling adds the HCCN config and the local SSD directory\.\n/);
@@ -58,11 +62,27 @@ test("container step adds the pool mounts to the hardware flags", () => {
   assert.match(command, /set -eu\n: "\$\{MEMCACHE_CONFIG_DIR:\?Set this value in the Endpoints panel or export it on the host before pasting\}"\n/);
   assert.doesNotMatch(command, /MOONCAKE_SSD_DIR:\?/);
   assert.match(command, /docker run -it --name "\$NAME" \\\n/);
-  assert.match(command, /-it "\$IMAGE" bash$/);
+  assert.match(command, /"\$IMAGE" bash$/);
+  assert.equal(command.match(/(?:^|\s)-it(?=\s|$)/g).length, 1);
   // Without a site value the variable stays for the pasting shell to supply.
   const unbound = attachPoolContainers(render(mooncakePreset()).pdLaunch, meta, dockerMetaForDevices).steps.container.hosts[0].command;
   assert.match(unbound, /-v "\$\{MOONCAKE_SSD_DIR\}":\/nvme\/mooncake_offload \\\n/);
   assert.equal(attachPoolContainers(undefined, meta, dockerMetaForDevices), undefined);
+});
+
+test("pool container IPC and shared memory overrides take precedence over hardware defaults", () => {
+  for (const [container, hardware, expected] of [
+    [{ shm_size: "128g" }, { ipc: "host" }, "--shm-size=128g"],
+    [{ ipc: "host" }, { shmSize: "64g" }, "--ipc=host"],
+    [{}, { ipc: "host" }, "--ipc=host"],
+    [{}, { shmSize: "64g" }, "--shm-size=64g"],
+  ]) {
+    const preset = memcachePdPreset();
+    preset.pd_launch.container = container;
+    const { pdLaunch } = render(preset);
+    const [host] = attachPoolContainers(pdLaunch, { ...meta, ...hardware }, dockerMetaForDevices).steps.container.hosts;
+    assert.deepEqual(host.command.match(/--(?:ipc|shm-size)=\S+/g), [expected]);
+  }
 });
 
 test("Qwen 950DT merges hardware, URMA and pool bindings by container destination", () => {
@@ -89,6 +109,64 @@ test("Qwen 950DT merges hardware, URMA and pool bindings by container destinatio
   assert.throws(command, /conflicting mounts.*pool preset .* and model cache/);
 });
 
+function shellInTempDir(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pool site values-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const windows = process.platform === "win32";
+  const bash = windows ? path.join(process.env.ProgramFiles, "Git/bin/bash.exe") : "bash";
+  function run(command, env = {}) {
+    const result = spawnSync(bash, [], {
+      input: (windows ? 'python3() { python "$@"; }\n' : "") + command,
+      cwd: dir, env: { ...process.env, ...env }, encoding: "utf8", timeout: 10000,
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout;
+  }
+  return { run, read: (name) => fs.readFileSync(path.join(dir, name), "utf8") };
+}
+
+test("container preparation and pool services use the same literal site path as the Docker volume", (t) => {
+  const { run, read } = shellInTempDir(t);
+  const preset = mooncakePreset();
+  const site = "/data/cost$5/a b's \"cache\"";
+  const inputs = { "hosts.pd0.MOONCAKE_SSD_DIR": site };
+  preset.pd_launch.container.host_prep = 'printf %s "$MOONCAKE_SSD_DIR" > observed';
+  preset.pd_launch.pool_service[0].command = 'printf "%s|%s" "$MOONCAKE_SSD_DIR" "$LATE"';
+  const { pdLaunch } = render(preset, inputs);
+  const command = attachPoolContainers(pdLaunch, meta, dockerMetaForDevices).steps.container.hosts[0].command;
+  const argv = run('docker() { printf "%s\\0" "$@"; }\n' + command, { MEMCACHE_CONFIG_DIR: "/cfg" }).split("\0");
+  assert.equal(read("observed"), site);
+  assert.ok(argv.includes(site + ":/nvme/mooncake_offload"));
+  assert.equal(run(pdLaunch.steps.service[0].command, { LATE: "from shell" }), site + "|from shell");
+
+  const reused = memcachePdPreset();
+  reused.pd_launch.container = { reuse_host_prep: 'printf %s "$MOONCAKE_SSD_DIR"' };
+  reused.pd_launch.pool_service = [{ id: "meta", host: "pd0", command: "true" }];
+  assert.equal(run(render(reused, inputs).pdLaunch.steps.container.hosts[0].host_prep), site);
+});
+
+test("pool JSON and text preserve both site bindings and runtime values through a real shell", (t) => {
+  const { run, read } = shellInTempDir(t);
+  const preset = mooncakePreset();
+  preset.pd_launch.pool_config = [
+    { id: "json", path: "$MOONCAKE_CONFIG_PATH", content: {
+      nested: [{ value: "100% $SITE_VALUE / $LATE_VALUE" }, true, 3], quote: "\"escaped\"",
+    } },
+    { id: "text", path: "$OUTPUT_TEXT_PATH", text: "site=$SITE_VALUE\nEOF\nruntime=$LATE_VALUE" },
+  ];
+  const site = "cost$5 %s 'a' \"b\" \\ `name` \nEOF\nend";
+  const late = "$UNEXPANDED %d \"quote\" \\ line\n2";
+  for (const bindLate of [false, true]) {
+    const inputs = { "hosts.pd0.SITE_VALUE": site, MOONCAKE_CONFIG_PATH: "./pool.json", OUTPUT_TEXT_PATH: "./pool.conf" };
+    if (bindLate) inputs["hosts.pd0.LATE_VALUE"] = late;
+    const configs = render(preset, inputs).pdLaunch.steps.config;
+    for (const { command } of configs) run(command, { LATE_VALUE: bindLate ? "ignored" : late });
+    assert.deepEqual(JSON.parse(read("pool.json")), { nested: [{ value: "100% " + site + " / " + late }, true, 3], quote: "\"escaped\"" });
+    assert.equal(read("pool.conf"), "site=" + site + "\nEOF\nruntime=" + late + "\n");
+  }
+});
+
 test("pool config is written once and stops on an unset address", () => {
   const { pdLaunch, prefill } = render(mooncakePreset());
   const [config] = pdLaunch.steps.config;
@@ -97,8 +175,7 @@ test("pool config is written once and stops on an unset address", () => {
   assert.match(config.command, /: "\$\{HOST_PD0:\?Set this value in the Endpoints panel or export it before pasting\}"\n/);
   // Workers on the same hosts inherit the default path in their own shell.
   assert.match(prefill.command, /export MOONCAKE_CONFIG_PATH="\$\{MOONCAKE_CONFIG_PATH:-\/etc\/mooncake\/mooncake\.json\}"\n/);
-  assert.match(config.command, /cat > "\$\{MOONCAKE_CONFIG_PATH\}" <<EOF\n\{\n  "master_server_address": "\$\{HOST_PD0\}:50088",\n/);
-  assert.match(config.command, /\nEOF$/);
+  assert.ok(config.command.includes('"${HOST_PD0}" > "${MOONCAKE_CONFIG_PATH}"'));
   const bound = render(mooncakePreset(), { HOST_PD0: "10.0.0.1" }).pdLaunch.steps.config[0].command;
   assert.doesNotMatch(bound, /:\?/);
   assert.match(bound, /"master_server_address": "10\.0\.0\.1:50088"/);

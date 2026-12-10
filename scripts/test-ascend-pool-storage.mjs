@@ -52,8 +52,7 @@ function render(dir, preset, inputs) {
     proxy: { script: "proxy.py" }, selectedConnector: "mooncake_ascend",
     build(role) {
       const lane = preset.roles[role];
-      return { argv: ["vllm", "serve", "test-model", ...lane.args],
-        env: { MMC_LOCAL_CONFIG_PATH: lane.env.MMC_LOCAL_CONFIG_PATH } };
+      return { argv: ["vllm", "serve", "test-model", ...lane.args], env: lane.env };
     },
   });
 }
@@ -68,6 +67,77 @@ function withPoolSteps() {
   preset.pd_launch.pool_service = [{ id: "meta", host: "pd0", command: "start-meta-service" }];
   return preset;
 }
+
+test("P/D optional self-references inherit the host environment without requiring a value", (t) => {
+  const { dir, run } = environment(t);
+  const preset = presetFor("ssd", true);
+  fs.writeFileSync(path.join(dir, "mmc-local.conf"), force + "=false\n");
+  preset.roles.prefill.env.OPTIONAL_VALUE = "$OPTIONAL_VALUE";
+  preset.roles.decode.env.OPTIONAL_VALUE = "${OPTIONAL_VALUE}";
+  for (const role of ["prefill", "decode"]) {
+    const check = (inputs) => render(dir, preset, inputs)[role].processes[0].preflight_command +
+      '\nprintf %s "${OPTIONAL_VALUE-unset}"';
+    const unbound = check({});
+    const literal = "site's $5";
+    assert.match(unbound, /^export OPTIONAL_VALUE$/m);
+    assert.equal(run("unset OPTIONAL_VALUE\n" + unbound).stdout, "unset");
+    assert.equal(run(unbound, { OPTIONAL_VALUE: "inherited" }).stdout, "inherited");
+    assert.equal(run(check({ "hosts.pd0.OPTIONAL_VALUE": literal }), { OPTIONAL_VALUE: "inherited" }).stdout, literal);
+  }
+  preset.roles.prefill.env.MMC_LOCAL_CONFIG_PATH = "$MMC_LOCAL_CONFIG_PATH";
+  assert.notEqual(run("unset MMC_LOCAL_CONFIG_PATH\n" + render(dir, preset).prefill.command).status, 0);
+});
+
+test("Memcache config defaults follow each host in fresh and reused pool commands", async (t) => {
+  const { dir, run } = environment(t);
+  const preset = presetFor("ssd");
+  const layout = preset.pd_launch;
+  layout.hosts = ["p", "d"];
+  layout.proxy.host = "p";
+  const listener = net.createServer((socket) => socket.end());
+  await new Promise((resolve) => listener.listen(0, "127.0.0.1", resolve));
+  t.after(() => listener.close());
+  const endpoint = "tcp://127.0.0.1:" + listener.address().port;
+  const text = ["ock.mmc.meta_service_url=" + endpoint, "ock.mmc.local_service.config_store_url=" + endpoint, force + "=false"].join("\n");
+  layout.pool_config = [];
+  for (const [role, host] of [["prefill", "p"], ["decode", "d"]]) {
+    preset.roles[role].processes[0].host = host;
+    preset.roles[role].env.MMC_LOCAL_CONFIG_PATH = "$MMC_LOCAL_CONFIG_PATH";
+    layout.pool_config.push({ id: host, roles: [role], path: "$MMC_LOCAL_CONFIG_PATH",
+      default: dir + "/" + host + ".conf", memcache_template: false, text });
+  }
+  layout.pool_config.push({ id: "provider", roles: ["decode"], path: "$PROVIDER_PATH",
+    default: dir + "/provider.conf", memcache_template: false, text });
+  layout.pool_service = [
+    { id: "meta", host: "p", command: 'printf %s "$MMC_LOCAL_CONFIG_PATH"' },
+    { id: "provider-d", host: "d", memcache_config: "provider", memcache_storage: "ssd", command: 'printf %s "$MMC_LOCAL_CONFIG_PATH"' },
+  ];
+  const addresses = { HOST_P: "192.0.2.1", HOST_D: "192.0.2.2" };
+  const fresh = render(dir, preset, { ...addresses, pool_mode: "new" });
+  const freshShell = (script) => run("unset MMC_LOCAL_CONFIG_PATH PROVIDER_PATH\n" + script);
+  for (const step of fresh.pdLaunch.steps.config) {
+    const result = freshShell(step.command);
+    assert.equal(result.status, 0, result.stderr);
+    assert.ok(fs.existsSync(dir + "/" + step.id + ".conf"));
+  }
+  assert.equal(freshShell(fresh.pdLaunch.steps.service[0].command).stdout, dir + "/p.conf");
+  assert.equal(freshShell(fresh.pdLaunch.steps.service[1].command).stdout, dir + "/provider.conf");
+  const reused = render(dir, preset, addresses);
+  for (const step of [...reused.pdLaunch.steps.config, ...reused.pdLaunch.steps.service,
+      ...reused.pdLaunch.preflight, ...fresh.pdLaunch.preflight, fresh.prefill, fresh.decode, reused.prefill, reused.decode]) {
+    const result = freshShell(step.command);
+    assert.equal(result.status, 0, result.stderr);
+  }
+  const approved = fs.readFileSync(dir + "/d.conf", "utf8");
+  const unsafe = approved.replace(force + " = false", force + " = true");
+  fs.writeFileSync(dir + "/d.conf", unsafe);
+  assert.notEqual(freshShell(reused.decode.command).status, 0);
+  assert.equal(fs.readFileSync(dir + "/d.conf", "utf8"), unsafe);
+  assert.equal(freshShell(reused.prefill.command).status, 0);
+  assert.equal(run(reused.decode.command, { MMC_LOCAL_CONFIG_PATH: dir + "/p.conf" }).status, 0);
+  const bound = render(dir, preset, { ...addresses, "hosts.d.MMC_LOCAL_CONFIG_PATH": dir + "/p.conf" });
+  assert.equal(run(bound.decode.command, { MMC_LOCAL_CONFIG_PATH: dir + "/d.conf" }).status, 0);
+});
 
 test("new Memcache configs preserve the image template and never replace a personal file", (t) => {
   const { dir, run } = environment(t);
@@ -98,7 +168,7 @@ test("existing Memcache checks the approved worker files and probes their actual
   const { pdLaunch, decode } = render(dir, preset);
   assert.equal(pdLaunch.pool_mode, "existing");
   assert.doesNotMatch(JSON.stringify(pdLaunch), /start-meta-service|mkdir -p/);
-  assert.match(pdLaunch.steps.container.hosts[0].host_prep, /^test -d/);
+  assert.match(pdLaunch.steps.container.hosts[0].host_prep, /^test -d/m);
   const listener = net.createServer((socket) => socket.end());
   await new Promise((resolve, reject) => listener.once("error", reject).listen(0, "127.0.0.1", resolve));
   t.after(() => listener.close());
