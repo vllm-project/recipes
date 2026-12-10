@@ -739,6 +739,25 @@ test("companion_overrides reconfigure a running companion; points layer env and 
   assert.ok(at > 0 && c.slice(0, at).every((l) => l.startsWith("#")) && !c[at + 1].startsWith("#"));
 });
 
+test("a strategy companion's override keeps its placeholders, launch order and install line", () => {
+  const dpaRecipe = {
+    ...structuredClone(umbpLane), kv_offload_support: undefined, compatible_strategies: ["single_node_dpa_tp"],
+    presets: { r: { label: "r", hardware: "h200", strategy: "single_node_dpa_tp",
+      companion_overrides: { "strategy:single_node_dpa_tp": { description: "Lane router.", env: { RUST_LOG: "info" },
+        command: "vllm-router --intra-node-data-parallel-size {dp_size} --worker-urls http://localhost:{port}" } } } },
+  };
+  const base = resolveCommand({ ...dpaRecipe, presets: undefined }, "default", "single_node_dpa_tp", "h200", [], strategies, taxonomy).companions[0];
+  const r = resolveCommand(dpaRecipe, "default", "single_node_dpa_tp", "h200", [], strategies, taxonomy,
+    [], 1, null, {}, null, null, undefined, null, "http", null, "r");
+  const [c] = r.companions;
+  assert.equal(r.presetWarnings, undefined);
+  assert.equal(c.after, true);
+  const dp = base.command.match(/--intra-node-data-parallel-size (\d+)/)[1];
+  const port = base.command.match(/localhost:(\d+)/)[1];
+  assert.equal(c.command, `export RUST_LOG=info\nvllm-router --intra-node-data-parallel-size ${dp} --worker-urls http://localhost:${port}`);
+  assert.match(c.description, /^Lane router\. Requires: /);
+});
+
 test("an override of a companion that isn't running warns in the builder and fails a strict rendering", () => {
   const off = umbpRender("lazy", null);
   assert.equal(off.companions, undefined);

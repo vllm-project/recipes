@@ -531,7 +531,8 @@ export function validatePresets(recipe, taxonomy, strategyIds, kvStoreIds = [], 
         errors.push(`${at}.companion_overrides: only a single_node_* preset has companion processes`);
       }
       for (const id of Object.keys(d.companion_overrides)) {
-        const [kind, name] = id.includes(":") ? id.split(/:(.*)/s) : ["feature", id];
+        const colon = id.indexOf(":");
+        const [kind, name] = colon < 0 ? ["feature", id] : [id.slice(0, colon), id.slice(colon + 1)];
         const opt = kind === "kv_offload" ? taxonomy?.kv_offload?.[name] : null;
         const known = opt ? opt.companion || Object.values(opt.hardware_overrides || {}).some((o) => o?.companion)
           : kind === "strategy" ? name === p.strategy
