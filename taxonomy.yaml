@@ -644,16 +644,23 @@ strategies:
 # Frontends — options for the command builder's "Frontend" row (pill order =
 # key order). Each is `{ label, env? }`: synthesis merges the selected
 # frontend's `env` into every rendered command (head, workers, PD roles, Docker
-# `-e`). `python` is the baseline: it is what a recipe gets when it sets no
-# `model.default_frontend`, and what synthesis falls back to when a recipe opts
-# a frontend out with `model.<id>_frontend: unsupported` (e.g. `rust_frontend`).
+# `-e`). `auto` is the baseline: it sets nothing, so `vllm serve` picks Rust
+# when it can serve the configuration and Python otherwise (vLLM 0.36+; older
+# releases run Python). It is what a recipe gets when it sets no
+# `model.default_frontend`, and what synthesis falls back to when a variant
+# rules a frontend out with `supported_frontends`. `rust` and `python` force a
+# side. These entries are the only place recipes get `VLLM_USE_RUST_FRONTEND`.
 frontends:
+  auto:
+    label: "Auto"
   rust:
     label: "Rust"
     env:
       VLLM_USE_RUST_FRONTEND: "1"
   python:
     label: "Python"
+    env:
+      VLLM_USE_RUST_FRONTEND: "0"
 
 # KV Offload — options for the command builder's "KV Offload" row that compose
 # with (rather than replace) the serving strategy. `simple` appends its args to

@@ -3,7 +3,7 @@
 // marked authoritative; the guide comes last as background, since its
 // hand-written examples may target another configuration.
 
-import { maxVersion, hardwareInstall, hwPipOverride, isFeatureSupportedOnHardware, isPipInstallAvailable, pdPoolModes, resolveInstall } from "./command-synthesis.js";
+import { FALLBACK_FRONTEND, maxVersion, hardwareInstall, hwPipOverride, isFeatureSupportedOnHardware, isPipInstallAvailable, pdPoolModes, resolveInstall } from "./command-synthesis.js";
 import { whenMatches } from "./recipe-context.js";
 import { SELECTION_PARAMS, defaultFeaturesFor, synthesizeInstall } from "./recipe-render.js";
 import { envToExports } from "./env-format.js";
@@ -42,7 +42,7 @@ function configLine(recipe, resolved, strategies) {
   if (selection.kv_offload) parts.push(`KV offload \`${selection.kv_offload}\``);
   if (selection.pd_router && selection.pd_router !== "vllm") parts.push(`PD router \`${selection.pd_router}\``);
   if (selection.preset) parts.push(`preset \`${selection.preset}\`${selection.point ? ` at point \`${selection.point}\`` : ""}`);
-  if (selection.frontend && selection.frontend !== "python") parts.push(`frontend \`${selection.frontend}\``);
+  if (selection.frontend && selection.frontend !== FALLBACK_FRONTEND) parts.push(`frontend \`${selection.frontend}\``);
   return parts.join(" · ");
 }
 

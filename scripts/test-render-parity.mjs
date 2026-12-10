@@ -494,7 +494,7 @@ test("promoted JSON describes the checkpoint at its own URL", () => {
     if (variant.supported_frontends) {
       assert.equal(checkpoint.model.default_frontend, resolveFrontend(parent, undefined, taxonomy, variant), json);
       for (const id of Object.keys(taxonomy.frontends)) {
-        assert.equal(isFrontendSupported(checkpoint, id), isFrontendSupported(parent, id, variant), json);
+        assert.equal(isFrontendSupported(checkpoint, id, variant), isFrontendSupported(parent, id, variant), json);
       }
     }
     if (variant.supported_features) {
@@ -645,7 +645,7 @@ test("variant configuration is preserved in JSON and Markdown selections", () =>
     const r = resolved.rendering;
     assert.deepEqual(resolved.selection.features, features);
     assert.deepEqual(resolved.options.features, ["tool_calling", "reasoning"]);
-    assert.equal(resolved.selection.frontend, "python");
+    assert.equal(resolved.selection.frontend, "auto");
     assert.equal(r.argv.includes("--enable-auto-tool-choice"), features.includes("tool_calling"));
     assert.equal(r.argv.includes("--reasoning-parser"), features.includes("reasoning"));
     assert.equal(r.argv.includes("--trust-remote-code"), false);
@@ -700,7 +700,7 @@ test("variant fallbacks are reported in JSON and Markdown", () => {
     new URLSearchParams({ hardware: "local", variant: "local", ...params }), strategies, localTaxonomy);
   const result = resolve({ frontend: "rust", features: "reasoning,unsupported" });
   assert.deepEqual(result.selection.adjusted.map(({ param, requested, used }) => ({ param, requested, used })), [
-    { param: "frontend", requested: "rust", used: "python" },
+    { param: "frontend", requested: "rust", used: "auto" },
     { param: "features", requested: "reasoning,unsupported", used: "reasoning" },
   ]);
   const md = selectionMarkdown(localRecipe, result, {
@@ -712,6 +712,27 @@ test("variant fallbacks are reported in JSON and Markdown", () => {
   for (const features of ["", "none", "reasoning"]) {
     assert.deepEqual(resolve({ frontend: "python", features }).selection.adjusted, []);
   }
+});
+
+test("Auto renders no frontend variable; Rust and Python force a side", () => {
+  const recipe = { ...localRecipe, variants: { local: { ...localRecipe.variants.local, supported_frontends: undefined } } };
+  const render = (params) => resolveSelection(recipe,
+    new URLSearchParams({ hardware: "local", variant: "local", features: "tool_calling", ...params }), strategies, localTaxonomy);
+  for (const [params, frontend, env] of [
+    [{}, "auto", undefined],
+    [{ frontend: "rust" }, "rust", "1"],
+    [{ frontend: "python" }, "python", "0"],
+  ]) {
+    const { selection, rendering } = render(params);
+    assert.equal(selection.frontend, frontend);
+    assert.equal(rendering.env.VLLM_USE_RUST_FRONTEND, env);
+    // Python still needs the flag, and Auto may pick Python.
+    assert.ok(rendering.argv.includes("--enable-auto-tool-choice"));
+  }
+  const rustDefault = { ...recipe, model: { ...recipe.model, default_frontend: "rust" } };
+  const { selection } = resolveSelection(rustDefault,
+    new URLSearchParams({ hardware: "local", variant: "local" }), strategies, localTaxonomy);
+  assert.equal(selection.frontend, "rust");
 });
 
 test("Apple hardware disables Docker even without a recipe opt-out", () => {
