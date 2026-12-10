@@ -191,14 +191,17 @@ hardware_overrides:
 # For `pd_cluster`, each role (prefill / decode) accepts:
 #   nodes        — how many dedicated nodes the pool uses (default 1)
 #   parallelism  — "tp" | "tep" (tensor + expert parallel) | "dep" (data + expert parallel)
-#                  default "tp"; `nodes` and `parallelism` also take a
-#                  hardware-keyed map (e.g. { default: tp, gb300: dep })
-#   tp           — TP width per DEP rank (default 1), or native TP/TEP engine width
-#                  for a role preset or a role with structured PCP
-#   pp           — pipeline stages (default 1; DEP requires pp=1);
-#                  automatic TP/TEP width is pool_devices / (pp × pcp)
+#                  default "tp", or "dep" when dp > 1
+#   dp           — number of DP replicas in the service instance (dp > 1 requires DEP)
+#   tp           — tensor parallel width per replica. With explicit dp, automatic TP is
+#                  pool_devices / (dp × pp × pcp). With dp omitted, DEP defaults to TP1
+#                  and automatic TP/TEP width is pool_devices / (pp × pcp). TP/TEP roles
+#                  can set their engine width through a role preset or structured PCP.
+#   pp           — pipeline stages per replica (default 1). DEP requires pp=1 when dp is omitted.
 #   pcp          — Prefill context parallel width (default 1) for native NIXL or Ascend Mooncake PD
-#                  `nodes`, `tp`, `pp` and `pcp` also accept hardware-keyed maps
+#   data_parallel_lb — "internal" or "external" for explicit DP or inferred Ascend DEP
+#   Each field above also accepts a hardware-keyed map
+#   (e.g. { default: tp, gb300: dep } for parallelism).
 #   vllm_args    — extra flags appended to this role's `vllm serve`
 #   env          — extra env vars for this role
 #   parallel_flag — (rare) override the auto-selected flag for parallelism=tp
@@ -605,9 +608,11 @@ For `pd_cluster`, write the widths in `roles.prefill` and `roles.decode`.
 Set `parallelism: dep` for `dp > 1`. Explicit DP on either role supports
 vLLM Router or, with an Ascend hardware preset that selects it, Ascend Router.
 A shared link requesting an incompatible router returns the supported choice
-in `selection.adjusted`. If a requested node count cannot fit a structured
-role, the builder and shared links retry that role's authored node count.
-Shared links report any restored count and rank in `selection.adjusted`.
+in `selection.adjusted`. The node stepper skips counts that cannot run the
+selected layout. If a typed count or a shared link cannot fit a structured
+role, the builder restores that role's configured count and updates the URL.
+Direct Markdown requests list these adjustments, and JSON requests include
+them in `selection.adjusted`.
 On one 16-device A3 host, the following
 layout assigns eight devices to each role. Each internal-DP role serves
 one HTTP endpoint, and the connector receives each role's global DP width.
@@ -781,13 +786,17 @@ connector. Keep child HTTP ports clear of the supervisor health port (9256 by
 default), and use the Ascend proxy script from the matching runtime. This example
 is not an NPU validation claim.
 
-With inferred DP, an Ascend DEP role may use `data_parallel_lb: internal` on
-one host. All local DP ranks share one HTTP
-endpoint, so the command omits rank and load-balancing flags. DP sizes and KV
-metadata still describe the full pool. With explicit `dp`, a multi-host
-internal-DP role uses one HTTP entry for the instance.
-The mode resolves from point → preset → role config → catalog default
-(`external`). Other routers ignore it.
+With explicit `dp`, both Ascend Router and vLLM Router honor the role's
+`data_parallel_lb`. The mode resolves from point → preset → role config →
+router default. Ascend Router defaults to `external` and vLLM Router defaults
+to `internal`. Internal DP exposes one HTTP endpoint for the instance, even
+across multiple hosts. External DP exposes one endpoint per DP rank.
+
+With inferred DP, only Ascend Router honors this setting for DEP roles.
+It defaults to `external`. A role on one dedicated host may use `internal`
+to share one HTTP endpoint across local DP ranks, as below. A Prefill DEP
+role with inferred DP and PCP > 1 requires `external` on Ascend Router.
+The connector's DP metadata describes the full pool in either mode.
 
 ```yaml
 points:

@@ -307,6 +307,11 @@ function checkStandaloneNodeArgs(args, nodeArgs, layout, nodes) {
     || (flags.has("--data-parallel-backend") && flags.get("--data-parallel-backend") !== "mp")) {
     throw new RangeError("Instance topology: this layout requires multiprocessing; use the mp executor and data-parallel backend.");
   }
+  return out;
+}
+
+function checkStandaloneDcp(args, layout) {
+  const flags = parallelArgValues(args);
   const dcp = Number(flags.get("--decode-context-parallel-size") ?? 1);
   if (!supportsDcpSize(layout, dcp)) {
     throw new RangeError(`Instance topology: DCP ${dcp} is incompatible with TP ${layout.tp} and PCP ${layout.pcp}.`);
@@ -314,7 +319,6 @@ function checkStandaloneNodeArgs(args, nodeArgs, layout, nodes) {
   if (layout.pcp > 1 && dcp > 1 && flags.has("--dcp-comm-backend") && flags.get("--dcp-comm-backend") !== "ag_rs") {
     throw new RangeError("Instance topology: PCP with upstream DCP requires the ag_rs communication backend.");
   }
-  return out;
 }
 
 /**
@@ -2513,11 +2517,14 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
   }
   dcpOut.get = getDcp;
   function buildArgs(roleOverride, nodeRole, nodeRank = 1) {
-    const args = buildArgsRaw(roleOverride, nodeRole, nodeRank);
+    let args = buildArgsRaw(roleOverride, nodeRole, nodeRank);
     const dcp = getDcp();
-    if (!dcp) return args;
-    const size = dcp.selected ?? dcp.roleDefaults[roleOverride];
-    return applyDcpSize(args, size, recipe.decode_context_parallel.comm_backend);
+    if (dcp) {
+      const size = dcp.selected ?? dcp.roleDefaults[roleOverride];
+      args = applyDcpSize(args, size, recipe.decode_context_parallel.comm_backend);
+    }
+    if (instanceTopology) checkStandaloneDcp(args, instanceTopology);
+    return args;
   }
 
   // Helper to merge args. `nodeRole` selects the multi-node shape ("head" =

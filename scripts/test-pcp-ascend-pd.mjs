@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { IncompatibleDecodeTp, resolveCommand } from "../src/lib/command-synthesis.js";
+import { stepPdNodes } from "../src/lib/pd-decode-selection.js";
 import { renderCommand, resolveSelection } from "../src/lib/recipe-render.js";
 import { selectionMarkdown } from "../src/lib/recipe-markdown.js";
 import { loadStrategies } from "../src/lib/strategies.js";
@@ -418,4 +419,26 @@ test("interactive PD resizing restores only incompatible counts and keeps valid 
   preset.roles.prefill.nodes = 2;
   query.set("prefill_nodes", "3");
   assert.equal(pick().rendering, null); // A broken authored layout cannot rescue an invalid selection.
+});
+
+test("the PD node stepper skips unplaceable counts in both directions", () => {
+  const hardware = "ascend_950dt";
+  const r = fixture(hardware);
+  const preset = r.presets.ascend_pd;
+  delete preset.json_args;
+  preset.roles.decode = { nodes: 4, parallelism: "dep", dp: 4, tp: 4 };
+  const step = (nodes, direction, minNodes = 1) => {
+    const pools = { prefill: preset.roles.prefill, decode: { ...preset.roles.decode, nodes, rank: 1 } };
+    return stepPdNodes(pools, "decode", direction, minNodes, (candidate) => {
+      assert.equal(candidate.prefill, pools.prefill);
+      assert.equal(candidate.decode.rank, 0);
+      return resolveCommand(r, "default", "pd_cluster", hardware, [], strategies, taxonomy,
+        [], 2, candidate, {}, null, null, "python", "ascend", "http", null, "ascend_pd", null, "mooncake_ascend");
+    });
+  };
+  assert.equal(step(4, 1), 8);
+  assert.equal(step(8, -1), 4);
+  assert.equal(step(4, -1, 4), 4);
+  assert.equal(step(2, -1), 2);
+  assert.equal(step(16, 1), 16);
 });

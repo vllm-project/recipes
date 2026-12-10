@@ -164,7 +164,7 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
   const pdRole = obj({
     nodes: intOrHwMap,
     parallelism: { anyOf: [pdMode, keyed(hwKey, pdMode)] },
-    // Ascend DEP only: one HTTP entry on one node, or one entry per local rank.
+    // Explicit DP on vLLM or Ascend Router, or inferred DEP on Ascend Router.
     data_parallel_lb: { anyOf: [pdDpLb, keyed(hwKey, pdDpLb)] },
     dp: intOrHwMap,
     tp: intOrHwMap,

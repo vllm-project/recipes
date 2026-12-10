@@ -124,11 +124,37 @@ test("standalone four-axis layouts reject contradictory late overrides and incom
   assert.throws(() => runAxes(["--pipeline_parallel_size=1"]), /Instance topology: --pipeline-parallel-size/);
   assert.throws(() => runAxes(["-dpe"]), /Instance topology: --data-parallel-external-lb/);
   assert.throws(() => runAxes(["-dcp=3"]), /DCP 3 is incompatible/);
+  assert.throws(() => standalone("single_node_tp", 1, {
+    dp: 2, tp: 2, pcp: 2, args: ["-dcp=2", "--dcp_comm_backend=a2a"],
+  }), /requires the ag_rs communication backend/);
   assert.throws(() => runAxes(["--distributed-executor-backend=uni"]), /requires multiprocessing/);
   const r = runAxes(["-dcp=2", "-tp=2"]);
   assert.equal(r.argv.filter((arg) => arg === "--tensor-parallel-size").length, 1);
   assert.equal(flag(r.argv, "--decode-context-parallel-size"), "2");
   assert.equal(r.instanceTopology.dp, 2);
+});
+
+test("standalone DP validates the selected DCP on the head and workers", () => {
+  const strategy = "multi_node_tp";
+  const hardware = "h200";
+  const r = {
+    ...recipe,
+    model: { ...recipe.model, base_args: ["-dcp=8", "--dcp_comm_backend=a2a"] },
+    decode_context_parallel: { sizes: [2, 4, 8] },
+    presets: { layout: { label: "DP", hardware, strategy, dp: 4, tp: 2, select: { nodes: 2, dcp: 2 } } },
+  };
+  const render = (strict, opts) => renderCommand(r, "default", strategy, hardware, 2, [], strategies, taxonomy,
+    null, null, "layout", undefined, strict, opts);
+  const selected = render(true);
+  for (const argv of [selected.head_argv, ...selected.worker_argvs]) {
+    assert.equal(flag(argv, "--decode-context-parallel-size"), "2");
+    assert.equal(flag(argv, "--dcp-comm-backend"), "a2a");
+  }
+  const off = render(false, { linked: new Set(["dcp"]), dcp: 1 });
+  for (const argv of [off.head_argv, ...off.worker_argvs]) {
+    assert.ok(!argv.includes("--decode-context-parallel-size"));
+    assert.ok(!argv.includes("--dcp-comm-backend"));
+  }
 });
 
 test("standalone presets retain the host's ordered devices and check concrete visibility constraints", () => {

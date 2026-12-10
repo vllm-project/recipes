@@ -13,7 +13,7 @@ import { hubPipInstall, maxVersion, resolveInstall, nvidiaNightlyPipInstall, isF
 import { envToExports } from "@/lib/env-format";
 import { resolveOmniTasks, resolveOmniTaskForHardware } from "@/lib/omni-tasks";
 import { effectivePreset, matchingPresets, presetPoints, presetSelect, resolvePresetKey, withPreset } from "@/lib/recipe-presets";
-import { selectPdDecode } from "@/lib/pd-decode-selection";
+import { selectPdDecode, stepPdNodes } from "@/lib/pd-decode-selection";
 import ShellCode from "@/components/recipes/ShellCode";
 import { publishSelection, onPresetRequest } from "@/lib/selection-store";
 import { holdInPlace } from "@/lib/hold-in-place";
@@ -1239,9 +1239,17 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
   const requestedPrefillRank = sharedNode ? 0 : pdPrefillRank;
   const requestedDecodeRank = sharedNode ? 0 : pdDecodeRank;
 
+  const renderPools = useCallback((pools) => {
+    const advArgs = advanced.flatMap((id) => advancedById[id]?.args || []);
+    return resolveCommand(recipe, variant, activeStrategy, hwId, features, strategies, taxonomy, advArgs,
+      nodeCount, pools, featureModes, activeKvOffload || null, { count: kvInstances ?? undefined, current: kvInstanceIdx },
+      frontend, workerRouter, pdTransport, dcpSize, presetPick, pointPick, workerConnector);
+  }, [recipe, variant, activeStrategy, hwId, features, strategies, taxonomy, advanced, advancedById, nodeCount,
+    featureModes, activeKvOffload, kvInstances, kvInstanceIdx, frontend, workerRouter, pdTransport, dcpSize,
+    presetPick, pointPick, workerConnector]);
+
   const selection = useMemo(
     () => {
-      const advArgs = advanced.flatMap((id) => advancedById[id]?.args || []);
       const pdNodes = activeStrategy === "pd_cluster"
         ? {
           prefill: { nodes: requestedPrefillNodes, rank: requestedPrefillRank, parallelism: effPdPrefillPar },
@@ -1253,8 +1261,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
           modes: pdAvailableModes.decode, defaultMode: pdDefaultPar.decode, listModes: true,
           nodesFor: (mode) => sharedNode ? 1 : Math.max(pdDecodeNodes, nodesNeededFor(mode, decodePerNode)),
         } : null;
-        return selectPdDecode(pdNodes, options, (pools) =>
-          resolveCommand(recipe, variant, activeStrategy, hwId, features, strategies, taxonomy, advArgs, nodeCount, pools, featureModes, activeKvOffload || null, { count: kvInstances ?? undefined, current: kvInstanceIdx }, frontend, workerRouter, pdTransport, dcpSize, presetPick, pointPick, workerConnector), () => true);
+        return selectPdDecode(pdNodes, options, renderPools, () => true);
       } catch (error) {
         // A preset can select more nodes than the current row. Keep its
         // selection available so the normal effect can apply that count.
@@ -1274,7 +1281,10 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
         } };
       }
     },
-    [recipe, variant, activeStrategy, hwId, features, featureModes, advanced, advancedById, strategies, taxonomy, nodeCount, requestedPrefillNodes, requestedDecodeNodes, requestedPrefillRank, requestedDecodeRank, effPdPrefillPar, requestedDecodeMode, activeKvOffload, kvInstances, kvInstanceIdx, frontend, workerRouter, pdTransport, dcpSize, presetPick, pointPick, workerConnector, pcpDeployment?.router, pdAvailableModes, pdDefaultPar.decode, pdDecodeNodes, nodesNeededFor, decodePerNode, hasDeviceSelection, sharedNode, servingPresetKey, servingPreset, pdSelect, rawPreset]
+    [renderPools, recipe, variant, activeStrategy, hwId, strategies, nodeCount, requestedPrefillNodes, requestedDecodeNodes,
+      requestedPrefillRank, requestedDecodeRank, effPdPrefillPar, requestedDecodeMode, workerRouter, pcpDeployment?.router,
+      pdAvailableModes, pdDefaultPar.decode, pdDecodeNodes, nodesNeededFor, decodePerNode, sharedNode,
+      servingPresetKey, servingPreset, rawPreset]
   );
   const { result } = selection;
   const effPdDecodePar = selection.pools?.decode.parallelism ?? requestedDecodeMode;
@@ -1421,6 +1431,36 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
     },
     [searchParams, recommended]
   );
+
+  // Keep a stale link's explanation visible after its corrected count and
+  // rank are written back. Direct .md/.json requests report their own adjustment.
+  const [nodeRestore, setNodeRestore] = useState(null);
+  useEffect(() => {
+    const updates = {};
+    const reasons = {};
+    const query = new URLSearchParams(pendingQs.current ?? searchParams.toString());
+    for (const role of Object.keys(selection.restored ?? {})) {
+      const { nodes, rank } = selection.pools[role];
+      const prefill = role === "prefill";
+      (prefill ? setPdPrefillNodes : setPdDecodeNodes)(nodes);
+      (prefill ? setPdPrefillRank : setPdDecodeRank)(rank);
+      // A preset switch can also restore the previous pool count. Pin only
+      // values the reader actually supplied so future presets keep their defaults.
+      for (const [param, value] of [[`${role}_nodes`, nodes], [`${role}_rank`, rank]]) {
+        if (query.has(param) && query.get(param) !== String(value)) {
+          updates[param] = value ? String(value) : "";
+          reasons[role] = selection.restored[role];
+        }
+      }
+    }
+    if (Object.keys(updates).length) {
+      setNodeRestore({ query: shareQuery, reasons });
+      syncUrl(updates);
+    } else if (nodeRestore && nodeRestore.query !== shareQuery) {
+      setNodeRestore(null);
+    }
+  }, [selection, searchParams, shareQuery, syncUrl, nodeRestore]);
+  const restoreReasons = nodeRestore?.query === shareQuery ? nodeRestore.reasons : selection.restored;
 
   // ── Handlers ──
   const selectFrontend = (value) => {
@@ -1662,23 +1702,22 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
     saveRecipeState(recipe.hf_id, { nodes: n, strategy: undefined });
   };
 
-  const setPdNodes = (role, n) => {
-    const clamped = Math.max(1, Math.min(16, parseInt(n, 10) || 1));
-    if (role === "prefill") {
-      setPdPrefillNodes(clamped);
-      setPdPrefillRank(0);
-      syncUrl({
-        prefill_nodes: clamped === pdDefaults.prefill ? "" : String(clamped),
-        prefill_rank: "",
-      });
-    } else {
-      setPdDecodeNodes(clamped);
-      setPdDecodeRank(0);
-      syncUrl({
-        decode_nodes: clamped === pdDefaults.decode ? "" : String(clamped),
-        decode_rank: "",
-      });
+  const setPdNodes = (role, n, stepping) => {
+    const prefill = role === "prefill";
+    let nodes = Math.max(1, Math.min(MAX_NODES, parseInt(n, 10) || 1));
+    if (stepping && result[role]?.instanceTopology) {
+      const pool = selection.pools[role];
+      const direction = Math.sign(nodes - pool.nodes);
+      const floor = nodesNeededFor(pool.parallelism, prefill ? prefillPerNode : decodePerNode);
+      nodes = stepPdNodes(selection.pools, role, direction, floor, renderPools);
+      if (nodes === pool.nodes) return;
     }
+    (prefill ? setPdPrefillNodes : setPdDecodeNodes)(nodes);
+    (prefill ? setPdPrefillRank : setPdDecodeRank)(0);
+    syncUrl({
+      [`${role}_nodes`]: nodes === pdDefaults[role] ? "" : String(nodes),
+      [`${role}_rank`]: "",
+    });
   };
 
   const setPdRank = (role, r) => {
@@ -3422,7 +3461,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
                   sharedNode={sharedNode}
                   devices={result.prefill?.devices ?? prefillDevices}
                   gpuPerNode={prefillPerNode}
-                  onChange={(n) => setPdNodes("prefill", n)}
+                  onChange={(n, stepping) => setPdNodes("prefill", n, stepping)}
                   modes={prefillModes}
                   parallelism={effPdPrefillPar}
                   onParChange={(m) => setPdPar("prefill", m)}
@@ -3433,13 +3472,13 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
                   sharedNode={sharedNode}
                   devices={result.decode?.devices ?? decodeDevices}
                   gpuPerNode={decodePerNode}
-                  onChange={(n) => setPdNodes("decode", n)}
+                  onChange={(n, stepping) => setPdNodes("decode", n, stepping)}
                   modes={selection.modes ?? pdAvailableModes.decode}
                   showSingleMode={selection.modes?.length === 1 && pdAvailableModes.decode.length > 1}
                   parallelism={effPdDecodePar}
                   onParChange={(m) => setPdPar("decode", m)}
                 />
-                {Object.entries(selection.restored ?? {}).map(([role, reason]) => (
+                {selection.pools && Object.entries(restoreReasons ?? {}).map(([role, reason]) => (
                   <p key={role} className="text-xs text-muted-foreground">
                     {reason} Using the configured {selection.pools[role].nodes} nodes.
                   </p>
@@ -3825,10 +3864,19 @@ function PdNodeInput({ label, value, sharedNode, devices, gpuPerNode, onChange, 
           <input
             type="number"
             min={1}
-            max={16}
+            max={MAX_NODES}
             aria-label={`${label} node count`}
             value={value}
-            onChange={(e) => onChange(e.target.value)}
+            onChange={(e) => {
+              // The native spinner changes the number by one. Text edits carry an inputType.
+              const spin = !e.nativeEvent.inputType && Math.abs(e.target.valueAsNumber - value) === 1;
+              onChange(e.target.value, spin);
+            }}
+            onKeyDown={(e) => {
+              if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
+              e.preventDefault();
+              onChange(value + (e.key === "ArrowUp" ? 1 : -1), true);
+            }}
             className="w-14 px-2 py-1 text-sm font-mono tabular-nums rounded-md border border-border bg-background focus:outline-none focus:ring-1 focus:ring-vllm-blue/40"
           />
           <span className="text-xs text-muted-foreground tabular-nums">
