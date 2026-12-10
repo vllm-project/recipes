@@ -2807,16 +2807,17 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
             <PillGroup>
               {Object.entries(recipe.variants || {}).map(([key, v]) => {
                 // selectVariant already moves to compatible hardware. Disable
-                // only variants that have no runnable hardware anywhere;
-                // otherwise a disjoint hardware allowlist would make both the
-                // variant and its hardware mutually unselectable.
+                // variants with no runnable hardware, or without the explicit
+                // opt-in required by the selected hardware.
                 const currentHardwareOk = variantRunsOnHardware(hwProfile, v, hwId);
                 const hasRunnableHardware = Object.entries(taxonomy.hardware_profiles || {}).some(
                   ([candidateId, candidateProfile]) =>
                     isHardwareSupported(recipe, candidateId)
                     && variantRunsOnHardware(candidateProfile, v, candidateId)
                 );
-                const disabled = !hasRunnableHardware;
+                const missingOptIn = !!hwProfile.requires_variant_opt_in
+                  && !isVariantHardwareSupported(v, hwId, hwProfile);
+                const disabled = !hasRunnableHardware || missingOptIn;
                 const fallbackHwId = currentHardwareOk
                   ? hwId
                   : pickDefaultHardware(taxonomy.hardware_profiles, v, recipe);
@@ -2828,9 +2829,11 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
                     disabled={disabled}
                     onClick={() => !disabled && selectVariant(key)}
                     title={
-                      disabled
-                        ? `No currently supported hardware can run ${(v.label || v.precision)?.toUpperCase()}`
-                        : !currentHardwareOk
+                      missingOptIn
+                        ? `${(v.label || v.precision)?.toUpperCase()} is not supported on ${hwProfile.display_name || hwId}`
+                        : disabled
+                          ? `No currently supported hardware can run ${(v.label || v.precision)?.toUpperCase()}`
+                          : !currentHardwareOk
                           ? [
                               v.description,
                               `Selecting this variant also switches Hardware to ${fallbackHw?.display_name || fallbackHwId}.`,
@@ -4197,7 +4200,7 @@ function InstallBlock({ recipe, variant, dockerMeta, installMode, setInstallMode
   const hwPip = hwPipOverride(hwInstall);
   const dockerHidden = !dockerMeta.dockerEnabled || dockerHiddenOverride;
   const [open, setOpen] = useState(false);
-  const { isAmd, isTpu, isXpu, isIntel, isNpu, isPpu, image: dockerImage, brandKey, cudaMap, cu129Image } = dockerMeta;
+  const { isAmd, isTpu, isXpu, isIntel, isNpu, isPpu, isHcu, image: dockerImage, brandKey, cudaMap, cu129Image } = dockerMeta;
   // Intel CPU is a first-class backend in computeDockerMeta. Keep XPU
   // distinct even though it is also Intel hardware.
   const isCpu = isIntel && !isXpu;
@@ -4261,7 +4264,9 @@ uv pip install -U vllm --torch-backend auto`;
   // drives the tag suffix for NVIDIA; AMD / TPU / XPU pull a single image.
   const defaultDockerCmd = `docker pull ${dockerImage}`;
   const dockerCmd = dockerCfg?.command || defaultDockerCmd;
-  const defaultDockerNote = isTpu
+  const defaultDockerNote = isHcu
+    ? "Hygon HCU/DTK image. The generated command mounts /dev/kfd, /dev/dri and the host hyhal libraries; use the explicitly qualified image, not a generic CUDA or ROCm build."
+    : isTpu
     ? "TPU builds are published by vllm-project/tpu-inference. See the Trillium and Ironwood tpu-recipes for pinned image tags and exact deployment flags."
     : isXpu
       ? "Intel XPU image. The entrypoint initializes oneAPI automatically."
@@ -4302,7 +4307,7 @@ uv pip install -U vllm --torch-backend auto`;
   // `hwInstall.pip: false` is the per-GPU form of the same statement. Only this
   // hardware's own pip command brings the tab back.
   const effectivePipHidden = !hwPip && (pipHidden || isTpu || isXpu || hwInstall?.pip === false);
-  const dockerLabel = isPpu ? "Docker (SAIL)" : isTpu ? "Docker (TPU)" : isXpu ? "Docker (XPU)" : isNpu ? "Docker (Ascend)" : isAmd ? "Docker (ROCm)" : isCpu ? "Docker (CPU)" : "Docker";
+  const dockerLabel = isHcu ? "Docker (HCU/DTK)" : isPpu ? "Docker (SAIL)" : isTpu ? "Docker (TPU)" : isXpu ? "Docker (XPU)" : isNpu ? "Docker (Ascend)" : isAmd ? "Docker (ROCm)" : isCpu ? "Docker (CPU)" : "Docker";
   const tabs = [
     !effectivePipHidden && {
       id: "pip",
@@ -4334,7 +4339,7 @@ uv pip install -U vllm --torch-backend auto`;
         <Package size={12} className="text-[var(--command-fg)]/50 shrink-0" />
         <span className="text-[11px] font-semibold text-[var(--command-fg)]/70 uppercase tracking-widest">Install</span>
         <span className="text-[11px] text-[var(--command-fg)]/40 font-mono">
-          {!hwPipActive && <>{customBuildActive ? `vLLM ${buildVersion}` : `vLLM ${minV}+${isOmni ? " · vLLM-Omni nightly" : ""}`} · </>}{brandKey === "apple" ? "Metal" : isPpu ? "SAIL" : isTpu ? "TPU" : isXpu ? "XPU" : isNpu ? "Ascend" : isAmd ? "ROCm" : isCpu ? "CPU" : "CUDA"}
+          {!hwPipActive && <>{customBuildActive ? `vLLM ${buildVersion}` : `vLLM ${minV}+${isOmni ? " · vLLM-Omni nightly" : ""}`} · </>}{brandKey === "apple" ? "Metal" : isHcu ? "HCU/DTK" : isPpu ? "SAIL" : isTpu ? "TPU" : isXpu ? "XPU" : isNpu ? "Ascend" : isAmd ? "ROCm" : isCpu ? "CPU" : "CUDA"}
         </span>
         {nightlyRequired && !hwPipActive && !customBuildActive && (
           <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-400 border border-amber-500/30 uppercase tracking-wider">

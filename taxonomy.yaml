@@ -591,6 +591,21 @@ hardware_profiles:
     multi_node: false
     restricted: true
 
+  bw1100:
+    brand: Hygon
+    generation: hcu
+    compute_arch: gfx938
+    display_name: "BW1100"
+    description: "Hygon BW1100 · 1× HCU · 96 GB VRAM · DTK runtime"
+    gpu_count: 1
+    vram_gb: 96
+    multi_node: false
+    scalable: false
+    restricted: true
+    requires_variant_opt_in: true
+    requires_kv_offload_opt_in: true
+    install: { pip: false }
+
   810e:
     brand: Zhenwu
     generation: ppu

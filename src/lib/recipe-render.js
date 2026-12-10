@@ -116,7 +116,7 @@ export function synthesizeInstall(recipe, variant = {}, dockerMeta) {
   }
 
   if (dockerCfg !== false && dockerMeta?.dockerEnabled !== false) {
-    const defaultDockerCmd = `docker pull ${resolveDockerImage(recipe, baseCuda)}`;
+    const defaultDockerCmd = `docker pull ${dockerMeta?.image || resolveDockerImage(recipe, baseCuda)}`;
     const command = (dockerCfg && dockerCfg.command) || defaultDockerCmd;
     const note = dockerCfg && dockerCfg.note;
     out.docker = note ? { command, note } : { command };

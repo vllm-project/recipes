@@ -139,6 +139,10 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
           docker_ipc: { const: "host" },
           docker_shm_size: { type: "string", pattern: "^[0-9]+(?:\\.[0-9]+)?[bkmgBKMG]?$" },
           docker_serve_command: { type: "string" },
+          docker_entrypoint: { type: "string", pattern: "^\\S+$", description: "Single executable passed as docker run --entrypoint; docker_serve_command supplies its CMD prefix." },
+          docker_run: obj({
+            detach: { type: "boolean" },
+          }),
           install: obj({
             pip: { anyOf: [{ type: "boolean" }, obj({ command: { type: "string" }, note: { type: "string" } }, { required: ["command"] })] },
             docker: { anyOf: [{ type: "boolean" }, obj({ note: { type: "string" }, vllm_version: { type: "string", pattern: "^[0-9]+\\.[0-9]+\\.[0-9]+$" } })] },
