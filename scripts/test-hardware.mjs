@@ -16,6 +16,7 @@ import {
   isFeatureSupportedOnHardware,
   isModeSupported,
   isPipInstallAvailable,
+  acceleratorUnit,
   isPrecisionCompatible,
   multiNodeFloor,
   hardwareOverrideEntries,
@@ -453,3 +454,16 @@ test("the schema rejects override keys synthesis would ignore", () => {
   }
 });
 
+test("per-device memory labels use each vendor's accelerator name", () => {
+  assert.equal(acceleratorUnit(profiles.h100), "GPU");
+  assert.equal(acceleratorUnit(profiles.mi300x), "GPU");
+  assert.equal(acceleratorUnit(profiles.arc_pro_b60), "GPU");
+  assert.equal(acceleratorUnit(profiles.ascend_910b), "NPU");
+  assert.equal(acceleratorUnit(profiles.ascend_910c), "NPU");
+  assert.equal(acceleratorUnit(profiles.trillium), "TPU");
+  assert.equal(acceleratorUnit(profiles.ironwood), "TPU");
+  assert.equal(acceleratorUnit(profiles["810e"]), "PPU");
+  assert.equal(acceleratorUnit(profiles.xeon6), "CPU");
+  assert.equal(acceleratorUnit({ generation: "hpu" }), "HPU");
+  assert.equal(acceleratorUnit({}), "GPU");
+});
