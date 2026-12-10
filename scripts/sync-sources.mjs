@@ -19,19 +19,12 @@ import { execFileSync } from "child_process";
 import {
   CACHE_DIR, cacheDirFor, isRemote, loadLock, loadOverrides, loadSources, parseArgs, writeLock,
 } from "./lib/content-sources.mjs";
+import { gh } from "./lib/github.mjs";
 
 const args = parseArgs(process.argv.slice(2));
 const { defaultChannel, channels } = loadSources();
 const overrides = loadOverrides(args.override);
 const targets = args.all ? Object.keys(channels) : [args.channel || process.env.RECIPES_CHANNEL || defaultChannel];
-
-async function gh(apiPath) {
-  const headers = { Accept: "application/vnd.github+json", "User-Agent": "vllm-recipes-sync" };
-  if (process.env.GITHUB_TOKEN) headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
-  const res = await fetch(`https://api.github.com${apiPath}`, { headers });
-  if (!res.ok) throw new Error(`GitHub API ${apiPath}: ${res.status} ${await res.text()}`);
-  return res.json();
-}
 
 function normalizedPath(p) {
   const n = path.posix.normalize(p || ".").replace(/\/$/, "");
