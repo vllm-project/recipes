@@ -18,8 +18,10 @@ import {
   isPipInstallAvailable,
   isPrecisionCompatible,
   multiNodeFloor,
+  hardwareOverrideEntries,
   pickDefaultHardware,
   resolveCommand,
+  resolveOmniCommand,
   variantRunsOnHardware,
 } from "../src/lib/command-synthesis.js";
 import { resolveSelection } from "../src/lib/recipe-render.js";
@@ -340,3 +342,114 @@ test("multi-node DP reads local aliases and never derives NaN from an invalid lo
     });
   }
 });
+
+// ── hardware_overrides: one keyspace at every level ──
+
+const hoRecipe = (extra = {}) => ({
+  meta: { tasks: ["text"] },
+  model: { model_id: "org/m", base_args: [] },
+  variants: { default: { precision: "bf16", vram_minimum_gb: 10 } },
+  compatible_strategies: ["single_node_tp"],
+  ...extra,
+});
+const hoOut = (r, hw) => resolveCommand(r, "default", "single_node_tp", hw, [], strategies, taxonomy, [], 1);
+
+test("hardware_overrides family keys: arch > generation > brand > default; exact separate", () => {
+  const map = { default: 1, nvidia: 2, hopper: 3, "arch:sm90": 4, h200: 5 };
+  assert.deepEqual(hardwareOverrideEntries(map, profiles.h200, "h200"), { general: 4, exact: 5 });
+  assert.equal(hardwareOverrideEntries({ default: 1, nvidia: 2, hopper: 3 }, profiles.h200, "h200").general, 3);
+  assert.equal(hardwareOverrideEntries({ default: 1, nvidia: 2 }, profiles.h200, "h200").general, 2);
+  assert.equal(hardwareOverrideEntries({ default: 1, amd: 2 }, profiles.h200, "h200").general, 1);
+  assert.equal(hardwareOverrideEntries({ intel: 1 }, profiles.h200, "h200").general, undefined);
+});
+
+test("a recipe-level exact GPU key applies on that GPU only, after the family key", () => {
+  const r = hoRecipe({
+    hardware_overrides: {
+      ada: { extra_args: ["--max-model-len", "32768"], extra_env: { FAMILY: "1" } },
+      rtx_4090: { extra_args: ["--max-model-len", "8192"], extra_env: { EXACT: "1" } },
+    },
+  });
+  const r4090 = hoOut(r, "rtx_4090");
+  assert.deepEqual(r4090.argv.slice(-2), ["--max-model-len", "8192"]);
+  assert.deepEqual(r4090.env, { FAMILY: "1", EXACT: "1" });
+  const l40s = hoOut(r, "l40s");
+  assert.deepEqual(l40s.argv.slice(-2), ["--max-model-len", "32768"]);
+  assert.deepEqual(l40s.env, { FAMILY: "1" });
+  assert.doesNotMatch(hoOut(r, "h200").command, /max-model-len/);
+});
+
+test("a strategy family key still replaces the recipe family key, not a recipe exact key", () => {
+  const r = hoRecipe({
+    hardware_overrides: { hopper: { extra_args: ["--recipe-family"] }, h200: { extra_args: ["--recipe-exact"] } },
+    strategy_overrides: { single_node_tp: { hardware_overrides: { hopper: { extra_args: ["--strategy-family"] } } } },
+  });
+  const argv = hoOut(r, "h200").argv;
+  assert.ok(argv.includes("--strategy-family"));
+  assert.ok(argv.includes("--recipe-exact"));
+  assert.ok(!argv.includes("--recipe-family"));
+});
+
+test("a variant's exact GPU value beats a family entry on the same flag or variable", () => {
+  const r = hoRecipe({
+    hardware_overrides: { blackwell: { extra_env: { SHARED: "family" } } },
+    variants: {
+      default: {
+        precision: "bf16",
+        vram_minimum_gb: 10,
+        hardware_overrides: {
+          blackwell: { extra_args: ["--moe-backend", "deep_gemm_mega_moe"] },
+          dgx_spark_gb10: { extra_args: ["--moe-backend", "b12x", "--max-num-seqs", "8"], extra_env: { SHARED: "exact" } },
+        },
+      },
+    },
+  });
+  const spark = hoOut(r, "dgx_spark_gb10");
+  assert.equal(spark.argv[spark.argv.indexOf("--moe-backend") + 1], "b12x");
+  assert.equal(spark.argv.filter((t) => t === "--moe-backend").length, 1);
+  assert.equal(spark.env.SHARED, "exact");
+  const b200 = hoOut(r, "b200");
+  assert.equal(b200.argv[b200.argv.indexOf("--moe-backend") + 1], "deep_gemm_mega_moe");
+  assert.equal(b200.env.SHARED, "family");
+});
+
+test("brand and default keys reach the command where no generation key matches", () => {
+  const r = hoRecipe({ hardware_overrides: { default: { extra_args: ["--any"] }, amd: { extra_args: ["--amd"] } } });
+  assert.ok(hoOut(r, "h200").argv.includes("--any"));
+  assert.ok(hoOut(r, "mi355x").argv.includes("--amd"));
+  assert.ok(!hoOut(r, "mi355x").argv.includes("--any"));
+});
+
+test("omni recipes read a recipe-level exact GPU key", () => {
+  const r = {
+    meta: { tasks: ["omni"] },
+    model: { model_id: "org/image", base_args: [] },
+    omni: { tasks: ["t2i"] },
+    variants: { default: { precision: "bf16", vram_minimum_gb: 10 } },
+    hardware_overrides: { mi355x: { extra_args: ["--no-enable-cuda-graph-decode"] } },
+  };
+  assert.match(resolveOmniCommand(r, "default", null, profiles.mi355x, "mi355x").command, /--no-enable-cuda-graph-decode/);
+  assert.doesNotMatch(resolveOmniCommand(r, "default", null, profiles.mi300x, "mi300x").command, /--no-enable-cuda-graph-decode/);
+});
+
+test("the schema rejects override keys synthesis would ignore", () => {
+  const { properties } = buildRecipeSchema({ taxonomy, strategies });
+  const variants = new Ajv({ strict: false }).compile(properties.variants);
+  const v = (hardware_overrides) => ({ default: { precision: "bf16", vram_minimum_gb: 10, hardware_overrides } });
+  // vram_minimum_gb and docker_shm_size are read only from the GPU's own entry.
+  assert.equal(variants(v({ h200: { vram_minimum_gb: 40, docker_shm_size: "32g" } })), true);
+  assert.equal(variants(v({ hopper: { vram_minimum_gb: 40 } })), false);
+  assert.equal(variants(v({ nvidia: { docker_shm_size: "32g" } })), false);
+  assert.equal(variants(v({ hopper: { extra_args: ["--x"], docker_image: "img" } })), true);
+  // PD role overrides are read only for the selected GPU's id.
+  const strategyOverrides = new Ajv({ strict: false }).compile(properties.strategy_overrides);
+  const role = (hardware_overrides) => ({ pd_cluster: { prefill: { hardware_overrides } } });
+  assert.equal(strategyOverrides(role({ h200: { extra_args: ["--x"] } })), true);
+  assert.equal(strategyOverrides(role({ hopper: { extra_args: ["--x"] } })), false);
+  // Every level of recipe and strategy overrides takes the full keyspace.
+  const recipeHo = new Ajv({ strict: false }).compile(properties.hardware_overrides);
+  for (const key of ["rtx_4090", "ada", "nvidia", "arch:sm89", "default"]) {
+    assert.equal(recipeHo({ [key]: { extra_args: ["--x"] } }), true, key);
+  }
+});
+
