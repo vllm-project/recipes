@@ -1,4 +1,4 @@
-import { applyPresetArgOps, effectivePreset, toggleOwnedFlags, matchingPresets, presetImage, presetPoints, resolvePresetKey, withPreset } from "./recipe-presets.js";
+import { applyPresetArgOps, effectivePreset, overrideCompanion, toggleOwnedFlags, matchingPresets, presetImage, presetPoints, resolvePresetKey, withPreset } from "./recipe-presets.js";
 import { isEnvPassthrough } from "./env-format.js";
 
 /**
@@ -2027,6 +2027,16 @@ export function resolveCommand(...params) {
       result.router.port = eff.router_port;
     }
     result.dcp = dcpOut.get?.() ?? null;
+    // A companion override whose companion isn't running here (the reader
+    // switched its KV Offload option off, or the preset's `select` never turns
+    // it on) is skipped like a json_args edit to an absent connector: the
+    // builder renders on, strict preset renderings fail the build.
+    const running = new Set((result.companions || []).map((c) => c.feature));
+    const idle = Object.keys(eff?.companion_overrides || {}).filter((id) => !running.has(id));
+    if (idle.length) {
+      result.presetWarnings = [...(result.presetWarnings || []),
+        ...idle.map((id) => `companion_overrides: ${id} has no companion running in this configuration`)];
+    }
     const options = matchingPresets(recipe, hwProfileId, strategyName, variantKey);
     const points = raw ? presetPoints(raw) : [];
     result.preset = options.length
@@ -3475,43 +3485,51 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
   //   - enabled features declaring `companion: { label, description?, command }`
   //   - the active composing KV-offload option (e.g. LMCache's MP server)
   //   - the strategy itself (single_node_dpa_tp's vllm-router)
+  // The active preset's `companion_overrides[<id>]` reconfigures one of them
+  // (command, description, env); an id it names that isn't running here is
+  // reported by resolveCommand.
+  const companionOverrides = preset?.companion_overrides || {};
+  // An exported variable the command assigns itself would be silently ignored.
+  const companionFrom = (id, def) => {
+    const { shadowed, ...c } = overrideCompanion(def, companionOverrides[id]);
+    for (const key of shadowed || []) {
+      presetWarnings.add(`companion_overrides: ${id} env ${key} is assigned by the companion's own command, so the export can't change it; replace the command`);
+    }
+    return c;
+  };
   const companions = (enabledFeatures || []).flatMap((f) => {
     const feat = recipe.features?.[f];
     if (!feat?.companion?.command) return [];
     if (!isFeatureAllowedForStrategy(feat, strategyName)) return [];
     if (!isFeatureSupportedOnHardware(feat, hwProfile, hwProfileId)) return [];
-    return [{
-      feature: f,
-      label: feat.companion.label || f,
-      description: feat.companion.description || "",
-      command: String(feat.companion.command).trimEnd(),
-    }];
+    return [{ feature: f, label: feat.companion.label || f, ...companionFrom(f, feat.companion) }];
   });
   if (kvOpt?.companion?.command) {
+    const id = `kv_offload:${kvOffload}`;
     const requires = kvOffloadInstallSteps(kvOpt).map((s) => s.command).join(" && ");
+    const c = companionFrom(id, kvOpt.companion);
     companions.push({
-      feature: `kv_offload:${kvOffload}`,
+      feature: id,
       label: kvOpt.companion.label || kvOffload,
-      description: [
-        kvOpt.companion.description || "",
-        requires ? `Requires: ${requires}` : "",
-      ].filter(Boolean).join(" "),
-      command: String(kvOpt.companion.command).trimEnd(),
+      description: [c.description, requires ? `Requires: ${requires}` : ""].filter(Boolean).join(" "),
+      command: c.command,
     });
   }
   // `{dp_size}` and `{port}` resolve against what the engine actually runs
   // with: a preset may narrow DEP below the node (`--data-parallel-size 2`),
   // and a strategy may serve behind the router on another port.
   if (strategy.companion?.command && deployType === "single_node") {
+    const id = `strategy:${strategyName}`;
+    const c = companionFrom(id, strategy.companion);
     companions.push({
-      feature: `strategy:${strategyName}`,
+      feature: id,
       label: strategy.companion.label || strategyName,
       after: strategy.companion.start === "after",
       description: [
-        strategy.companion.description || "",
+        c.description,
         strategy.companion.install ? `Requires: ${strategy.companion.install}` : "",
       ].filter(Boolean).join(" ").trim(),
-      command: String(strategy.companion.command)
+      command: c.command
         .replace(/\{dp_size\}/g, String(lastIntFlag(singleArgs, "--data-parallel-size", gpuCount)))
         .replace(/\{port\}/g, String(servedPort(singleArgs)))
         .trimEnd(),

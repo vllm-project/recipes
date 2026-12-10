@@ -937,12 +937,12 @@ kv_offload:
         # goes next to it. In a container, give the server the engine's GPU access
         # (--device=/dev/kfd --device=/dev/dri) and --ipc=host, and do not narrow
         # HIP_VISIBLE_DEVICES: it must see every GPU its clients use.
-        # Size UMBP_DRAM_CAPACITY (bytes) to the host DRAM you can dedicate; the
-        # pool is faulted in before the socket opens, which takes minutes for
-        # hundreds of GB on 4 KiB pages.
+        # Size UMBP_DRAM_CAPACITY (bytes) to the host DRAM you can dedicate (export
+        # it to replace the 512 GiB default); the pool is faulted in before the
+        # socket opens, which takes minutes for hundreds of GB on 4 KiB pages.
         MORI_DIR=$(python3 -c 'import mori, os; print(os.path.dirname(mori.__file__))')
         LD_LIBRARY_PATH="$MORI_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
           UMBP_STANDALONE_ADDRESS=unix:///dev/shm/umbp/standalone.grpc.sock \
-          UMBP_DRAM_CAPACITY=$((512 * 1024**3)) \
+          UMBP_DRAM_CAPACITY=${UMBP_DRAM_CAPACITY:-$((512 * 1024**3))} \
           UMBP_DRAM_USE_HUGEPAGES=0 \
           "$MORI_DIR/umbp_standalone_server" unix:///dev/shm/umbp/standalone.grpc.sock

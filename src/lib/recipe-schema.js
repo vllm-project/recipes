@@ -341,6 +341,16 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
           obj({ vllm: { type: "string" }, dynamo: { type: "string" }, pip: strings, model_revision: { type: "string" } }),
         ] };
         const routerPort = { type: "integer", minimum: 1, maximum: 65535 };
+        // Reconfigure a companion process, keyed by its id: a feature key,
+        // `kv_offload:<option>` or `strategy:<strategy>` (`companions[].feature`).
+        const companionOverrides = keyed({ pattern: "^((kv_offload|strategy):)?[a-z0-9][a-z0-9_]*$" }, {
+          ...obj({
+            command: { type: "string", minLength: 1 },
+            description: { type: "string" },
+            env: { type: "object", propertyNames: { pattern: "^[A-Za-z_][A-Za-z0-9_]*$" }, additionalProperties: { anyOf: [envValue, { type: "null" }] } },
+          }),
+          minProperties: 1,
+        }, "single_node_* presets: replace a companion's command / description, or add env exports (null drops an inherited one)");
         const point = obj({
           shared_node: { type: "boolean" },
           router_port: routerPort,
@@ -354,6 +364,7 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
           roles,
           select,
           image,
+          companion_overrides: companionOverrides,
         }, { required: ["label"] });
         return keyed({ pattern: "^[a-z0-9][a-z0-9_]*$" }, obj({
           label: { type: "string" },
@@ -372,6 +383,7 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
           roles,
           select,
           image,
+          companion_overrides: companionOverrides,
           points: keyed({ pattern: "^[a-z0-9][a-z0-9_]*$" }, point),
           source: obj({ label: { type: "string" }, href: { type: "string" }, key: { type: "string" }, revision: { type: "string" } }, { required: ["href"] }),
           runbook: { type: "string" },

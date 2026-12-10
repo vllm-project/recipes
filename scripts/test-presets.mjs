@@ -680,3 +680,139 @@ test("an overlay adds only presets for its own hardware, and split moves them ba
   assert.ok(applyOverlay(owner, topology({ h200: 4 }, { h200: 1 }), opts).errors.length);
   assert.ok(applyOverlay(topology(1, 1), addition, opts).errors.length, "overlays must not promote owner scalars to maps");
 });
+
+// A UMBP lane on MI355X whose server runs with an SSD tier: the preset
+// reconfigures the KV Offload option's companion instead of describing it in
+// the runbook.
+const umbpLane = {
+  hf_id: "test/umbp",
+  meta: { title: "t", slug: "t", provider: "p", description: "d", date_added: "2026-01-01", date_updated: "2026-01-01", tasks: ["text"] },
+  model: { model_id: "test/umbp", base_args: ["--max-model-len", "65536"] },
+  variants: { default: { precision: "fp8", vram_minimum_gb: 100 } },
+  compatible_strategies: ["single_node_tp", "multi_node_tp"],
+  kv_offload_support: { umbp: "verified" },
+  presets: {
+    ssd: {
+      label: "SSD", hardware: "mi355x", strategy: "single_node_tp",
+      select: { kv_offload: "umbp" },
+      companion_overrides: {
+        "kv_offload:umbp": {
+          description: "SSD-tiered UMBP server.",
+          env: { UMBP_DRAM_CAPACITY: "64000000000", SSD_BYTES: "2000000000000", TRACK_KEYS: "2000000" },
+          command: "# Run in the preset's image.\nstart_umbp_ssd_server \"$SSD_BYTES\"",
+        },
+      },
+      points: {
+        lazy: { label: "lazy" },
+        eager: { label: "eager", companion_overrides: { "kv_offload:umbp": { env: { SSD_BYTES: "6000000000000", TRACK_KEYS: null } } } },
+      },
+    },
+  },
+};
+const umbpRender = (point, kv = "umbp", preset = "ssd") => resolveCommand(umbpLane, "default", "single_node_tp", "mi355x", [], strategies, taxonomy,
+  [], 1, null, {}, kv, null, undefined, null, "http", null, preset, point);
+
+test("companion_overrides reconfigure a running companion; points layer env and null drops a key", () => {
+  const umbp = (r) => r.companions.find((c) => c.feature === "kv_offload:umbp");
+  const lazy = umbp(umbpRender("lazy"));
+  assert.equal(lazy.label, taxonomy.kv_offload.umbp.companion.label, "same companion, same tab");
+  assert.match(lazy.description, /^SSD-tiered UMBP server\./);
+  assert.equal(lazy.command, [
+    "# Run in the preset's image.",
+    "export UMBP_DRAM_CAPACITY=64000000000",
+    "export SSD_BYTES=2000000000000",
+    "export TRACK_KEYS=2000000",
+    "start_umbp_ssd_server \"$SSD_BYTES\"",
+  ].join("\n"), "exports follow the leading comments");
+  const eager = umbp(umbpRender("eager"));
+  assert.match(eager.command, /export SSD_BYTES=6000000000000/);
+  assert.doesNotMatch(eager.command, /TRACK_KEYS/);
+  assert.match(eager.command, /start_umbp_ssd_server/, "an env-only point keeps the preset's command");
+  // Baseline renders the option's own companion.
+  assert.equal(umbp(umbpRender(undefined, "umbp", BASELINE)).command, String(taxonomy.kv_offload.umbp.companion.command).trimEnd());
+  // Env alone keeps the companion's command, after its own notes.
+  const envOnly = { ...umbpLane, presets: { ssd: { ...umbpLane.presets.ssd, points: undefined,
+    companion_overrides: { "kv_offload:umbp": { env: { UMBP_DRAM_CAPACITY: "64000000000" } } } } } };
+  const c = resolveCommand(envOnly, "default", "single_node_tp", "mi355x", [], strategies, taxonomy,
+    [], 1, null, {}, "umbp", null, undefined, null, "http", null, "ssd").companions[0].command.split("\n");
+  const at = c.indexOf("export UMBP_DRAM_CAPACITY=64000000000");
+  assert.ok(at > 0 && c.slice(0, at).every((l) => l.startsWith("#")) && !c[at + 1].startsWith("#"));
+  // …and the default command reads the exported capacity instead of assigning its own.
+  assert.ok(c.some((l) => l.includes("UMBP_DRAM_CAPACITY=${UMBP_DRAM_CAPACITY:-")));
+});
+
+test("an env-only override of a variable the command assigns itself is reported, not silently ignored", () => {
+  const envOnly = (env, command) => ({ ...umbpLane, presets: { ssd: { label: "s", hardware: "mi355x", strategy: "single_node_tp", select: { kv_offload: "umbp" },
+    companion_overrides: { "kv_offload:umbp": { env, ...(command ? { command } : {}) } } } } });
+  const warnings = (r) => resolveCommand(r, "default", "single_node_tp", "mi355x", [], strategies, taxonomy,
+    [], 1, null, {}, "umbp", null, undefined, null, "http", null, "ssd").presetWarnings || [];
+  // The default command pins hugepages off with a command-local assignment.
+  assert.deepEqual(warnings(envOnly({ UMBP_DRAM_USE_HUGEPAGES: "1" })),
+    ["companion_overrides: kv_offload:umbp env UMBP_DRAM_USE_HUGEPAGES is assigned by the companion's own command, so the export can't change it; replace the command"]);
+  assert.throws(() => renderCommand(envOnly({ UMBP_DRAM_USE_HUGEPAGES: "1" }), "default", "single_node_tp", "mi355x", 1, [], strategies, taxonomy, null, null, "ssd", undefined, true),
+    /UMBP_DRAM_USE_HUGEPAGES is assigned by the companion's own command/);
+  // Assignments that refer back to the variable keep the exported value.
+  assert.deepEqual(warnings(envOnly({ UMBP_DRAM_CAPACITY: "64000000000", LD_LIBRARY_PATH: "/opt/x" })), []);
+  // A replacement command is checked too, `export KEY=` included; a null env value exports nothing.
+  assert.equal(warnings(envOnly({ A: "1", B: "2" }, "export A=0\nB=${B:-0} run")).length, 1);
+  assert.deepEqual(warnings(envOnly({ A: null }, "export A=0\nrun")), []);
+});
+
+test("a strategy companion's override keeps its placeholders, launch order and install line", () => {
+  const dpaRecipe = {
+    ...structuredClone(umbpLane), kv_offload_support: undefined, compatible_strategies: ["single_node_dpa_tp"],
+    presets: { r: { label: "r", hardware: "h200", strategy: "single_node_dpa_tp",
+      companion_overrides: { "strategy:single_node_dpa_tp": { description: "Lane router.", env: { RUST_LOG: "info" },
+        command: "vllm-router --intra-node-data-parallel-size {dp_size} --worker-urls http://localhost:{port}" } } } },
+  };
+  const base = resolveCommand({ ...dpaRecipe, presets: undefined }, "default", "single_node_dpa_tp", "h200", [], strategies, taxonomy).companions[0];
+  const r = resolveCommand(dpaRecipe, "default", "single_node_dpa_tp", "h200", [], strategies, taxonomy,
+    [], 1, null, {}, null, null, undefined, null, "http", null, "r");
+  const [c] = r.companions;
+  assert.equal(r.presetWarnings, undefined);
+  assert.equal(c.after, true);
+  const dp = base.command.match(/--intra-node-data-parallel-size (\d+)/)[1];
+  const port = base.command.match(/localhost:(\d+)/)[1];
+  assert.equal(c.command, `export RUST_LOG=info\nvllm-router --intra-node-data-parallel-size ${dp} --worker-urls http://localhost:${port}`);
+  assert.match(c.description, /^Lane router\. Requires: /);
+});
+
+test("an override of a companion that isn't running warns in the builder and fails a strict rendering", () => {
+  const off = umbpRender("lazy", null);
+  assert.equal(off.companions, undefined);
+  assert.deepEqual(off.presetWarnings, ["companion_overrides: kv_offload:umbp has no companion running in this configuration"]);
+  assert.equal(umbpRender("lazy").presetWarnings, undefined);
+  // Strict renderings apply the preset's select, so the companion runs…
+  const ok = renderCommand(umbpLane, "default", "single_node_tp", "mi355x", 1, [], strategies, taxonomy, null, null, "ssd", "eager", true);
+  assert.match(ok.companions[0].command, /6000000000000/);
+  // …and fail when the select doesn't turn the option on.
+  const noSelect = structuredClone(umbpLane);
+  delete noSelect.presets.ssd.select;
+  assert.throws(() => renderCommand(noSelect, "default", "single_node_tp", "mi355x", 1, [], strategies, taxonomy, null, null, "ssd", "lazy", true),
+    /kv_offload:umbp has no companion running/);
+});
+
+test("companion_overrides validation: single-node strategy, known ids, schema", () => {
+  const errs = (p) => validatePresets({ ...umbpLane, features: { lmc: { args: [] } }, presets: { a: { label: "a", hardware: "mi355x", ...p } } },
+    taxonomy, umbpLane.compatible_strategies);
+  const o = (id) => ({ companion_overrides: { [id]: { command: "x" } } });
+  assert.deepEqual(errs({ strategy: "single_node_tp", ...o("kv_offload:umbp") }), []);
+  assert.deepEqual(errs({ strategy: "single_node_tp", points: { p: { label: "p", ...o("kv_offload:umbp") } } }), []);
+  assert.ok(errs({ strategy: "multi_node_tp", ...o("kv_offload:umbp") }).some((e) => /only a single_node_\* preset/.test(e)));
+  assert.ok(errs(o("kv_offload:umbp")).some((e) => /only a single_node_\* preset/.test(e)), "a strategy-less preset reaches multi-node too");
+  assert.ok(errs({ strategy: "single_node_tp", ...o("kv_offload:nope") }).some((e) => /kv_offload:nope: no such companion/.test(e)));
+  assert.ok(errs({ strategy: "single_node_tp", ...o("kv_offload:simple") }).some((e) => /kv_offload:simple: no such companion/.test(e)), "an option without a companion");
+  assert.ok(errs({ strategy: "single_node_tp", ...o("lmc") }).some((e) => /lmc: no such companion/.test(e)), "a feature without a companion");
+  assert.ok(errs({ strategy: "single_node_tp", ...o("strategy:single_node_dep") }).some((e) => /no such companion/.test(e)));
+  assert.ok(errs({ strategy: "single_node_tp", points: { p: { label: "p", ...o("kv_offload:nope") } } }).some((e) => /points\.p\.companion_overrides/.test(e)));
+  const validate = new Ajv({ allErrors: true, strict: false }).compile(buildRecipeSchema({ taxonomy, strategies }));
+  // The fixture isn't a complete recipe: only errors under /presets count.
+  const ok = (override) => {
+    validate({ ...structuredClone(umbpLane), presets: { a: { label: "a", hardware: "mi355x", strategy: "single_node_tp", companion_overrides: override } } });
+    return !(validate.errors || []).some((e) => e.instancePath.startsWith("/presets"));
+  };
+  assert.ok(ok({ "kv_offload:umbp": { env: { A: "1", B: null } } }));
+  assert.ok(!ok({ "kv_offload:umbp": {} }), "an empty override");
+  assert.ok(!ok({ "kv_offload:umbp": { cmd: "x" } }), "a misspelled key");
+  assert.ok(!ok({ "KV:umbp": { command: "x" } }), "a malformed id");
+});
