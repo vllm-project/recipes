@@ -1,5 +1,7 @@
 import { layerwisePush, poolConnector, reservePoolConnector } from "./ascend-pool-connectors.js";
+import { ASCEND_HOST_MOUNTS, ascendDockerFlags } from "./ascend-docker.js";
 import { isEnvPassthrough } from "./env-format.js";
+import { createMemcacheConfig, checkMemcacheEndpoints } from "./ascend-memcache-config.js";
 import { supportsDcpSize } from "./context-parallel.js";
 // An instance starts one command in a prepared container. Multiple commands
 // can participate in one model-parallel group or serve separate DP ranks.
@@ -164,11 +166,11 @@ function topologyOf(preset, architecture) {
 // Steps that run before any worker: one container per host, the pool's
 // configuration files and the pool service. A preset declares them; the
 // renderer turns each into a copyable command.
-function validatePoolSteps(layout, hosts) {
+function validatePoolSteps(layout, hosts, backend) {
   const { container, pool_config = [], pool_service = [] } = layout;
   if (container != null) {
     if (typeof container !== "object" || Array.isArray(container)) fail("container must be an object");
-    for (const key of ["host_prep", "note", "name"]) {
+    for (const key of ["host_prep", "reuse_host_prep", "note", "name"]) {
       if (container[key] != null && !isText(container[key])) fail("container." + key + " must be a nonempty string");
     }
     for (const key of ["volumes", "devices", "passthrough_env"]) {
@@ -192,6 +194,11 @@ function validatePoolSteps(layout, hosts) {
     }
   }
   for (const entry of pool_config) {
+    if (entry.memcache_template !== undefined) {
+      if (backend !== "memcache" || !["mmc-local.conf", "mmc-meta.conf"].includes(entry.memcache_template) || !isText(entry.text))
+        fail("pool_config." + entry.id + " needs an image Memcache template and text overrides");
+      memcacheOverrides(entry);
+    }
     if (!isText(entry.path) || ![...requiredVariables(entry.path)].length) fail("pool_config." + entry.id + " needs a path that names its environment variable");
     if ((entry.content != null) === (entry.text != null)) fail("pool_config." + entry.id + " needs exactly one of content or text");
   }
@@ -206,18 +213,75 @@ function commentLines(note) {
   return text ? text.split("\n").map((line) => "# " + line) : [];
 }
 
+function memcacheOverrides(entry) {
+  const overrides = new Map();
+  for (const line of entry.text.split("\n")) {
+    if (!line.trim() || /^[ \t]*[#;]/.test(line)) continue;
+    const match = /^([\w.-]+)\s*=\s*(.*?)\s*$/.exec(line.trim());
+    if (!match || overrides.has(match[1])) fail("pool_config." + entry.id + " needs unique INI key=value overrides");
+    if (match[1].toLowerCase() === "ubsio.standalone.force_new_disk" && match[2] !== "false")
+      fail("pool_config." + entry.id + " must leave SSD initialization to the model tutorial");
+    overrides.set(match[1], match[2]);
+  }
+  return overrides;
+}
+
+function memcacheTemplateCommand(entry, vars, path) {
+  const overrides = memcacheOverrides(entry);
+  const args = [...overrides].map(([key, value]) => template(key + "=" + value, vars, true));
+  return [
+    ...(overrides.has("ubsio.standalone.force_new_disk") ? ["# Complete first-time SSD initialization in the model tutorial before starting workers."] : []),
+    "python3 - " + [path, entry.memcache_template, ...args].join(" \\\n  ") + " <<'PY'", createMemcacheConfig, "PY"];
+}
+
+function poolConfigCommand(entry, body, vars, path, pathVariable, memcacheMode) {
+  const bound = (name) => Object.hasOwn(vars, name);
+  const required = unique([...requiredVariables(entry.path), ...requiredVariables(body)]);
+  return [
+    ...commentLines(entry.note), "set -eu",
+    ...(pathVariable && entry.default ? ["export " + pathVariable + '="${' + pathVariable + ":-" + entry.default + '}"'] : []),
+    ...(pathVariable && !entry.default && !bound(pathVariable)
+      ? [': "${' + pathVariable + ':?Export this path or set it in the Endpoints panel before pasting}"'] : []),
+    ...required.filter((name) => !bound(name) && name !== pathVariable)
+      .map((name) => ': "${' + name + ':?Set this value in the Endpoints panel or export it before pasting}"'),
+    ...(memcacheMode === "new" ? memcacheTemplateCommand(entry, vars, path) : [
+      'mkdir -p "$(dirname ' + path + ')"',
+      "cat > " + path + " <<EOF", template(body, vars), "EOF",
+    ]),
+  ].join("\n");
+}
+
+// Docker requires a unique container destination across all bind mounts.
+function poolContainerVolumes(host, cacheMount) {
+  const mounts = new Map();
+  function add(volume, origin) {
+    // Keep shell variable references together, including ${VAR:-} defaults.
+    const parts = volume.match(/(?:\$\{[^}]*\}|[^:])+/g);
+    const [source, destination = source, mode = "rw"] = parts;
+    const key = destination.replace(/\/+$/, "") || "/";
+    const options = mode.split(",").sort().join(",");
+    const prior = mounts.get(key);
+    if (prior && (prior.source !== source || prior.options !== options))
+      fail(`container on ${host.host}: conflicting mounts for ${destination}: ${prior.origin} (${prior.volume}) and ${origin} (${volume})`);
+    if (!prior) mounts.set(key, { source, options, origin, volume });
+  }
+  for (const volume of ASCEND_HOST_MOUNTS) add(volume, "hardware");
+  for (const volume of host.volumes || []) add(volume, "pool preset");
+  add(cacheMount || "~/.cache/huggingface:/root/.cache/huggingface", "model cache");
+  return Array.from(mounts.values(), ({ volume }) => "-v " + volume);
+}
+
 // `docker run` for one pool host. The image and NPU flags come from the page's
 // Docker metadata; the preset adds only what pooling needs on top of them.
 export function poolContainerCommand(host, meta) {
   if (!meta?.image || !meta.isNpu) return null;
   const flags = [
-    ...(meta.gpuFlags ? [meta.gpuFlags] : []),
+    ascendDockerFlags(meta.npuDeviceCount, meta.npuDeviceIds, []),
     "--privileged --net=host",
     host.ipc === "host" || meta.ipc === "host" ? "--ipc=host" : "--shm-size=" + (host.shm_size || meta.shmSize || "16g"),
     ...(host.devices || []).map((device) => "--device " + device),
-    ...(host.volumes || []).map((volume) => "-v " + volume),
+    ...poolContainerVolumes(host, meta.cacheMount),
     ...(host.passthrough_env || []).map((name) => "-e " + name),
-    "-v " + (meta.cacheMount || "~/.cache/huggingface:/root/.cache/huggingface"),
   ];
   return [
     ...commentLines(host.note),
@@ -263,7 +327,7 @@ export function validateAscendPoolLaunch(preset, hardware, architecture) {
     fail("hosts must be unique physical host IDs");
   if (!hosts.includes(proxy?.host) || !tcpPort(preset.router_port)) fail("proxy host or router_port is invalid");
   if (proxy.bind != null && !validBind(proxy.bind, hosts)) fail("proxy.bind requires a valid IP, hostname, or declared host reference");
-  validatePoolSteps(layout, hosts);
+  validatePoolSteps(layout, hosts, backends[selection.kv_offload]);
   if (layout.model_path != null && (typeof layout.model_path !== "string"
       || !/^(?:\/|\${[A-Za-z_][A-Za-z0-9_]*}(?:\/|$))/.test(layout.model_path)))
     fail("model_path must be absolute or start with a container variable");
@@ -712,6 +776,9 @@ export function renderSingleEnginePool(preset, argv, env, poolInputs = {}) {
 export function renderAscendPoolLaunch({ preset, pdNodes, poolInputs = {}, build, proxy, selectedConnector, architecture }) {
   const layout = preset.pd_launch, backend = backends[preset.select.kv_offload];
   const configPath = backend === "memcache" ? "MMC_LOCAL_CONFIG_PATH" : "MOONCAKE_CONFIG_PATH";
+  const hasMemcacheSteps = backend === "memcache" && !!(layout.pool_config?.length || layout.pool_service?.length);
+  const canCreatePool = !!layout.pool_config?.length && layout.pool_config.every((entry) => entry.memcache_template);
+  const poolMode = hasMemcacheSteps ? (poolInputs.pool_mode === "new" && canCreatePool ? "new" : "existing") : undefined;
   const unset = layout.unset_env || [];
   const storeUnset = backend === "mooncake" ? unique(["MOONCAKE_MASTER", "MOONCAKE_GLOBAL_SEGMENT_SIZE", ...unset]) : unset;
   const bindings = {}, addresses = {}, inputs = [];
@@ -784,55 +851,76 @@ export function renderAscendPoolLaunch({ preset, pdNodes, poolInputs = {}, build
   const steps = {}, configDefaults = new Map();
   if (layout.container) {
     const spec = layout.container;
+    const hostPrep = poolMode === "existing" ? spec.reuse_host_prep : spec.host_prep;
     steps.container = { note: spec.note || "", shm_size: spec.shm_size, ipc: spec.ipc, name: spec.name,
       hosts: layout.hosts.map((host) => {
         const vars = hostBindings.get(host);
-        collectSiteFields(host, [spec.host_prep, ...(spec.volumes || []), ...(spec.devices || [])]);
+        collectSiteFields(host, [hostPrep, ...(spec.volumes || []), ...(spec.devices || [])]);
         return { host, shm_size: spec.shm_size, ipc: spec.ipc, name: spec.name,
           npu_ids: unique(workers.filter((worker) => worker.host === host).flatMap((worker) => worker.devices)).sort((a, b) => a - b),
           // Authored as a shell line; a bound site value replaces its variable verbatim.
-        host_prep: template((spec.host_prep || "").trim(), vars),
+          host_prep: template((hostPrep || "").trim(), vars),
           volumes: (spec.volumes || []).map((volume) => template(volume, vars, true)),
           devices: (spec.devices || []).map((device) => template(device, vars, true)),
           passthrough_env: spec.passthrough_env || [],
           // Variables the host shell must supply before `docker run`.
-          required: unique([...[spec.host_prep, ...(spec.volumes || []), ...(spec.devices || [])]
+          required: unique([...[hostPrep, ...(spec.volumes || []), ...(spec.devices || [])]
             .flatMap((value) => [...requiredVariables(value)]), ...(spec.passthrough_env || [])])
             .filter((name) => !Object.hasOwn(vars, name)) };
       }) };
   }
-  steps.config = (layout.pool_config || []).map((entry) => {
-    const targets = entry.roles ? unique(entry.roles.flatMap((role) => preset.roles[role].instances.map((instance) => instance.host))) : layout.hosts;
-    const vars = hostBindings.get(targets[0]);
-    const body = template(entry.text != null ? entry.text.trimEnd() : JSON.stringify(entry.content, null, 2), vars);
-    const path = template(entry.path, vars, true);
-    collectSiteFields(targets[0], [entry.path, body]);
-    // A path variable with a default is exported. Any other unset variable
-    // stops the step instead of writing an empty address into the file.
+  steps.config = [];
+  const hostFiles = new Map(layout.hosts.map((host) => [host, new Map()]));
+  for (const entry of poolMode === "existing" ? [] : layout.pool_config || []) {
+    const targets = entry.roles
+      ? unique(entry.roles.flatMap((role) => preset.roles[role].instances.map((instance) => instance.host)))
+      : layout.hosts;
+    const body = entry.text != null ? entry.text.trimEnd() : JSON.stringify(entry.content, null, 2);
     const variable = /^\$\{?([A-Za-z_]\w*)\}?$/.exec(entry.path.trim())?.[1];
-    const bound = (name) => Object.hasOwn(vars, name);
-    // Workers on these hosts get the same default for the path variable.
-    if (variable && entry.default) for (const target of targets) {
-      if (!configDefaults.has(target)) configDefaults.set(target, {});
-      configDefaults.get(target)[variable] = entry.default;
+    for (const host of targets) {
+      collectSiteFields(host, [entry.path, body]);
+      const vars = hostBindings.get(host);
+      if (variable && entry.default) {
+        if (!configDefaults.has(host)) configDefaults.set(host, {});
+        configDefaults.get(host)[variable] = entry.default;
+      }
+      const path = template(entry.path, vars);
+      const files = hostFiles.get(host);
+      const target = template(entry.path, vars, true);
+      const contents = template(body, vars);
+      const previous = files.get(target);
+      if (previous) {
+        if (previous.contents !== contents || previous.source !== entry.memcache_template || previous.fallback !== entry.default)
+          fail("conflicting pool_config files on " + host + " at " + path);
+        continue;
+      }
+      files.set(target, { contents, source: entry.memcache_template, fallback: entry.default });
+      steps.config.push({ id: entry.id, label: entry.label || entry.id, host, hosts: [host], path, note: entry.note || "",
+        command: poolConfigCommand(entry, body, vars, target, variable, poolMode) });
     }
-    return { id: entry.id, label: entry.label || entry.id, hosts: targets, path: template(entry.path, vars), note: entry.note || "",
-      command: [
-        ...commentLines(entry.note), "set -eu",
-        ...(variable && entry.default ? ["export " + variable + '="${' + variable + ":-" + entry.default + '}"'] : []),
-        ...(variable && !entry.default && !bound(variable) ? [': "${' + variable + ':?Export this path or set it in the Endpoints panel before pasting}"'] : []),
-        ...unique([...requiredVariables(entry.path), ...requiredVariables(body)]).filter((name) => !bound(name) && name !== variable)
-          .map((name) => ': "${' + name + ':?Set this value in the Endpoints panel or export it before pasting}"'),
-        'mkdir -p "$(dirname ' + path + ')"',
-        "cat > " + path + " <<EOF", body, "EOF",
-      ].join("\n") };
-  });
-  steps.service = (layout.pool_service || []).map((entry) => {
+  }
+  steps.service = (poolMode === "existing" ? [] : layout.pool_service || []).map((entry) => {
     const vars = hostBindings.get(entry.host);
     collectSiteFields(entry.host, [entry.command]);
     return { id: entry.id, label: entry.label || entry.id, host: entry.host, description: entry.description || "", note: entry.note || "",
       command: [...commentLines(entry.note), template(entry.command, vars)].join("\n") };
   });
+  if (poolMode === "existing") {
+    for (const [host, entries] of paths) {
+      const files = unique(entries);
+      if (!files.length) continue;
+      const vars = hostBindings.get(host);
+      for (const [index, file] of files.entries()) {
+        const path = template(file, vars);
+        steps.config.push({ id: "local-" + index, label: path.split("/").pop(), host, hosts: [host], path,
+          command: "set -eu\n" + makeCheck([file], vars, layout.memcache_storage) });
+      }
+      steps.service.push({ id: "check-" + host, host, label: "Check existing pool endpoints",
+        description: "Read the MetaService and ConfigStore addresses from each approved LocalService config.",
+        command: ["set -eu", "python3 - " + files.map((file) => template(file, vars, true)).join(" ") + " <<'PY'",
+          checkMemcacheEndpoints, "PY"].join("\n") });
+    }
+  }
   const result = {};
   for (const role of roles) {
     const cfg = preset.roles[role];
@@ -883,7 +971,10 @@ export function renderAscendPoolLaunch({ preset, pdNodes, poolInputs = {}, build
   const proxyArgv = ["python", script, "--host", bind, "--port", String(preset.router_port), ...endpointArgs, ...(layout.proxy.args || [])];
   return { deployType: "pd_cluster", nodeCount: layout.hosts.length, pdRouter: "ascend", orchestrator: "ascend-proxy",
     frontendRequired: "python", kvConnector: { selected: selectedConnector, install: [], unavailableReason: null },
-    pdLaunch: { ...layout, backend: preset.select.kv_offload, preflight, inputs, steps },
+    pdLaunch: { ...layout, ...(poolMode && { pool_mode: poolMode, can_create_pool: canCreatePool }),
+      ...(poolMode === "existing" && { pool_config: undefined, pool_service: undefined,
+        container: layout.container && { ...layout.container, host_prep: layout.container.reuse_host_prep } }),
+      backend: preset.select.kv_offload, preflight, inputs, steps },
     router: { host: layout.proxy.host, bind: template(bind, bindings), label: proxy.display_name, port: preset.router_port,
       argv: proxyArgv.map((x) => template(x, bindings)), command: proxyArgv.map((x) => template(x, bindings, true)).join(" ") }, ...result };
 }

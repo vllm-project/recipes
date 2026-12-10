@@ -11,3 +11,9 @@ export function replaceQuery(qs) {
   const url = `${window.location.pathname}${qs ? `?${qs}` : ""}${window.location.hash}`;
   window.history.replaceState(window.history.state, "", url);
 }
+
+// Preparing a new pool is an explicit choice for one deployment.
+export function changesPoolSelection(query, updates, selection) {
+  return ["preset", "hardware", "variant", "strategy", "kv_offload"].some((key) =>
+    Object.hasOwn(updates, key) && (updates[key] || null) !== (query.get(key) ?? selection[key] ?? null));
+}

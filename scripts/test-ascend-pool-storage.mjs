@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -30,9 +31,9 @@ function environment(t) {
   fs.writeFileSync(path.join(dir, "vllm"), "#!/bin/sh\necho worker-started\n", { mode: 0o755 });
   if (process.platform === "win32") fs.writeFileSync(path.join(dir, "python3"), '#!/bin/sh\nexec python "$@"\n');
   const bash = process.platform === "win32" ? path.join(process.env.ProgramFiles, "Git/bin/bash.exe") : "bash";
-  const run = (command) => {
+  const run = (command, env = {}) => {
     const result = spawnSync(bash, ["-c", command], { encoding: "utf8", timeout: 10000,
-      env: { ...process.env, PATH: dir + path.delimiter + process.env.PATH } });
+      env: { ...process.env, PATH: dir + path.delimiter + process.env.PATH, ...env } });
     assert.ifError(result.error);
     return result;
   };
@@ -45,9 +46,9 @@ function presetFor(mode, sharedConfig = false) {
   return preset;
 }
 
-function render(dir, preset) {
+function render(dir, preset, inputs) {
   validateAscendPoolLaunch(preset, { brand: "Huawei", gpu_count: 16 });
-  return renderAscendPoolLaunch({ preset, poolInputs: { MEMCACHE_CONFIG_DIR: dir, HOST_PD0: "127.0.0.1" },
+  return renderAscendPoolLaunch({ preset, poolInputs: { MEMCACHE_CONFIG_DIR: dir, HOST_PD0: "127.0.0.1", ...inputs },
     proxy: { script: "proxy.py" }, selectedConnector: "mooncake_ascend",
     build(role) {
       const lane = preset.roles[role];
@@ -56,6 +57,83 @@ function render(dir, preset) {
     },
   });
 }
+
+function withPoolSteps() {
+  const preset = presetFor("ssd");
+  preset.pd_launch.container = { host_prep: 'mkdir -p "$MEMCACHE_CONFIG_DIR"', reuse_host_prep: 'test -d "$MEMCACHE_CONFIG_DIR"' };
+  preset.pd_launch.pool_config = ["p", "d"].map((id) => ({
+    id, path: "$MEMCACHE_CONFIG_DIR/mmc-local-" + id + ".conf", memcache_template: "mmc-local.conf",
+    text: `ock.mmc.meta_service_url = tcp://${id}:5000\n${force} = false\nubsio.disk.path = $SSD_DEVICE_PATH`,
+  }));
+  preset.pd_launch.pool_service = [{ id: "meta", host: "pd0", command: "start-meta-service" }];
+  return preset;
+}
+
+test("new Memcache configs preserve the image template and never replace a personal file", (t) => {
+  const { dir, run } = environment(t);
+  const templates = path.join(dir, "image");
+  fs.mkdirSync(templates);
+  const contents = `# packaged default\nanother.setting = keep\n${force} = true\n`;
+  fs.writeFileSync(path.join(templates, "mmc-local.conf"), contents);
+  const { pdLaunch } = render(dir, withPoolSteps(), { pool_mode: "new", SSD_DEVICE_PATH: "/dev/sample" });
+  const command = pdLaunch.steps.config[0].command;
+  const env = { MEMCACHE_TEMPLATE_DIR: templates, MSYS2_ARG_CONV_EXCL: "*" };
+  const first = run(command, env);
+  assert.equal(first.status, 0, first.stderr);
+  const target = path.join(dir, "mmc-local-p.conf");
+  const output = fs.readFileSync(target, "utf8");
+  assert.match(output, /^# packaged default\nanother\.setting = keep\n/m);
+  assert.ok(output.includes(force + " = false"));
+  assert.ok(output.includes("ubsio.disk.path = /dev/sample"));
+  assert.equal(fs.readFileSync(path.join(templates, "mmc-local.conf"), "utf8"), contents);
+  fs.writeFileSync(target, "existing approved file");
+  assert.notEqual(run(command, env).status, 0);
+  assert.equal(fs.readFileSync(target, "utf8"), "existing approved file");
+  assert.match(pdLaunch.steps.service[0].command, /start-meta-service/);
+});
+
+test("existing Memcache checks the approved worker files and probes their actual endpoints", async (t) => {
+  const { dir, run } = environment(t);
+  const preset = withPoolSteps();
+  const { pdLaunch, decode } = render(dir, preset);
+  assert.equal(pdLaunch.pool_mode, "existing");
+  assert.doesNotMatch(JSON.stringify(pdLaunch), /start-meta-service|mkdir -p/);
+  assert.match(pdLaunch.steps.container.hosts[0].host_prep, /^test -d/);
+  const listener = net.createServer((socket) => socket.end());
+  await new Promise((resolve, reject) => listener.once("error", reject).listen(0, "127.0.0.1", resolve));
+  t.after(() => listener.close());
+  const endpoint = "tcp://127.0.0.1:" + listener.address().port;
+  const endpoints = "ock.mmc.meta_service_url = " + endpoint + "\nock.mmc.local_service.config_store_url = " + endpoint + "\n";
+  const safe = endpoints + force + " = false\n";
+  const p = path.join(dir, "mmc-local-p.conf");
+  const d = path.join(dir, "mmc-local-d.conf");
+  fs.writeFileSync(p, safe);
+  const [checkP, checkD] = pdLaunch.steps.config;
+  assert.equal(run(checkP.command).status, 0);
+  for (const setting of [force + " = true", "", force + " = unknown", force + " = false"]) {
+    const approved = endpoints + setting + "\n";
+    fs.writeFileSync(d, approved);
+    const shouldPass = setting.endsWith("false");
+    assert.equal(run(checkD.command).status === 0, shouldPass);
+    assert.equal(run(decode.instances[0].preflight_command).status === 0, shouldPass);
+    assert.equal(fs.readFileSync(d, "utf8"), approved);
+    assert.equal(fs.readFileSync(p, "utf8"), safe);
+  }
+  const probe = run(pdLaunch.steps.service[0].command);
+  assert.equal(probe.status, 0, probe.stderr);
+  assert.ok(probe.stdout.includes(endpoint));
+  fs.writeFileSync(d, force + " = false\n");
+  assert.notEqual(run(pdLaunch.steps.service[0].command).status, 0);
+});
+
+test("a Memcache preset without image templates always selects the read-only existing pool steps", () => {
+  const preset = withPoolSteps();
+  delete preset.pd_launch.pool_config[0].memcache_template;
+  const { pdLaunch } = render("/etc/site", preset, { pool_mode: "new" });
+  assert.equal(pdLaunch.pool_mode, "existing");
+  assert.equal(pdLaunch.can_create_pool, false);
+  assert.doesNotMatch(JSON.stringify(pdLaunch.steps), /start-meta-service|cat >|os\.link\(/);
+});
 
 test("only Memcache presets can select an explicit storage mode", () => {
   for (const mode of ["auto", "", null, true]) {

@@ -898,7 +898,7 @@ export function resolveSelection(recipe, query, strategies, taxonomy, { poolInpu
       dcp: dcp >= 1 ? dcp : null,
       pdConnector: pcpDeployment?.connector ?? pdConnector,
       decodeOptions,
-      poolInputs,
+      poolInputs: get("pool_mode") ? { ...poolInputs, pool_mode: get("pool_mode") } : poolInputs,
       linked,
       out: applied,
     },
@@ -951,6 +951,7 @@ export function resolveSelection(recipe, query, strategies, taxonomy, { poolInpu
   } else if (get("pd_connector") === "mooncake_ascend") {
     note("pd_connector", "mooncake_ascend", applied.pdConnector, "requires an active Ascend PD preset and compatible router");
   }
+  note("pool_mode", get("pool_mode"), rendering?.pd_launch?.pool_mode, "requires a compatible Memcache pool preset");
   note("features", get("features"), (applied.features ?? features).join(",") || "none", "not fully supported by this recipe or variant");
   return {
     omni: false,
@@ -959,6 +960,7 @@ export function resolveSelection(recipe, query, strategies, taxonomy, { poolInpu
       hardware: hwId, variant: variantKey, strategy, nodes: applied.nodeCount ?? nodeCount,
       features: applied.features ?? features, modes: applied.modes ?? modes, advanced,
       frontend: applied.frontend ?? frontend, kv_offload: applied.kvOffload || null, pd: pdNodes,
+      ...(rendering?.pd_launch?.pool_mode && { pool_mode: rendering.pd_launch.pool_mode }),
       pd_router: strategy === "pd_cluster" ? applied.pdRouter ?? pdRouter : undefined,
       preset: rendering?.preset ?? null, point: rendering?.preset_point ?? null,
       adjusted,

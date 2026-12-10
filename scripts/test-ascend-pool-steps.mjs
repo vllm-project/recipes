@@ -65,6 +65,30 @@ test("container step adds the pool mounts to the hardware flags", () => {
   assert.equal(attachPoolContainers(undefined, meta, dockerMetaForDevices), undefined);
 });
 
+test("Qwen 950DT merges hardware, URMA and pool bindings by container destination", () => {
+  const preset = memcachePdPreset();
+  const driver = "/usr/local/Ascend/driver";
+  const configDir = "${MEMCACHE_CONFIG_DIR}:${MEMCACHE_CONFIG_DIR}";
+  preset.pd_launch.container = {
+    volumes: [driver + ":" + driver, "/usr/bin/urma_admin:/usr/bin/urma_admin", configDir],
+    devices: ["/dev/ummu", "/dev/uburma", "${SSD_DEVICE_PATH}:${SSD_DEVICE_PATH}"],
+  };
+  function command() {
+    const { pdLaunch } = render(preset, { MEMCACHE_CONFIG_DIR: "/cfg", SSD_DEVICE_PATH: "/dev/nvme1n1" });
+    return attachPoolContainers(pdLaunch, meta, dockerMetaForDevices).steps.container.hosts[0].command;
+  }
+  const docker = command();
+  assert.equal(docker.split("-v " + driver + ":" + driver).length - 1, 1);
+  for (const flag of ["-v /cfg:/cfg", "-v /usr/bin/urma_admin:/usr/bin/urma_admin", "--device /dev/ummu",
+    "--device /dev/uburma", "--device /dev/nvme1n1:/dev/nvme1n1"]) assert.ok(docker.includes(flag));
+  for (const conflict of ["/other:" + driver, driver + ":" + driver + ":ro"]) {
+    preset.pd_launch.container.volumes[0] = conflict;
+    assert.throws(command, /conflicting mounts for .*driver: hardware .* and pool preset/);
+  }
+  preset.pd_launch.container.volumes = ["/my-cache:/root/.cache/huggingface"];
+  assert.throws(command, /conflicting mounts.*pool preset .* and model cache/);
+});
+
 test("pool config is written once and stops on an unset address", () => {
   const { pdLaunch, prefill } = render(mooncakePreset());
   const [config] = pdLaunch.steps.config;
@@ -87,11 +111,11 @@ test("a Memcache preset maps its SSD device and writes INI files", () => {
   const preset = memcachePdPreset();
   preset.pd_launch.container = { devices: ["${SSD_DEVICE_PATH}:${SSD_DEVICE_PATH}"],
     volumes: ["${MEMCACHE_CONFIG_DIR}:${MEMCACHE_CONFIG_DIR}"], passthrough_env: ["MEMCACHE_CONFIG_DIR"] };
-  preset.pd_launch.pool_config = [{ id: "meta", label: "mmc-meta.conf", path: "${MEMCACHE_CONFIG_DIR}/mmc-meta.conf",
+  preset.pd_launch.pool_config = [{ id: "meta", label: "mmc-meta.conf", path: "${MEMCACHE_CONFIG_DIR}/mmc-meta.conf", memcache_template: "mmc-meta.conf",
     text: "ock.mmc.meta_service_url = tcp://${HOST_PD0}:5000\n" }];
   preset.pd_launch.pool_service = [{ id: "metaservice", label: "MetaService", host: "pd0",
     command: 'export MMC_META_CONFIG_PATH="${MEMCACHE_CONFIG_DIR}/mmc-meta.conf"\npython -c "from memcache_hybrid import MetaService; MetaService.main()"' }];
-  const { pdLaunch } = render(preset);
+  const { pdLaunch } = render(preset, { pool_mode: "new" });
   const command = attachPoolContainers(pdLaunch, meta, dockerMetaForDevices).steps.container.hosts[0].command;
   assert.match(command, /--device "\$\{SSD_DEVICE_PATH\}":"\$\{SSD_DEVICE_PATH\}" \\\n/);
   assert.match(command, /-v "\$\{MEMCACHE_CONFIG_DIR\}":"\$\{MEMCACHE_CONFIG_DIR\}" \\\n/);
@@ -100,7 +124,7 @@ test("a Memcache preset maps its SSD device and writes INI files", () => {
   const [config] = pdLaunch.steps.config;
   assert.equal(config.path, "${MEMCACHE_CONFIG_DIR}/mmc-meta.conf");
   assert.match(config.command, /: "\$\{MEMCACHE_CONFIG_DIR:\?Set this value in the Endpoints panel or export it before pasting\}"\n/);
-  assert.match(config.command, /ock\.mmc\.meta_service_url = tcp:\/\/\$\{HOST_PD0\}:5000\nEOF$/);
+  assert.match(config.command, /mmc-meta\.conf \\\n  ock\.mmc\.meta_service_url=tcp:\/\/"\$\{HOST_PD0\}":5000/);
   assert.match(pdLaunch.steps.service[0].command, /python -c "from memcache_hybrid import MetaService; MetaService\.main\(\)"$/);
 });
 
@@ -120,4 +144,15 @@ test("invalid pool steps name their field", () => {
     mutate(preset);
     assert.throws(() => render(preset), message);
   }
+});
+
+test("co-located P/D share identical files and reject conflicting contents at the same path", () => {
+  const preset = mooncakePreset();
+  const [config] = preset.pd_launch.pool_config;
+  config.roles = ["prefill"];
+  const decode = { ...config, id: "decode-config", roles: ["decode"] };
+  preset.pd_launch.pool_config.push(decode);
+  assert.equal(render(preset).pdLaunch.steps.config.length, 1);
+  decode.content = { preferred_segment: true };
+  assert.throws(() => render(preset), /conflicting pool_config files on pd0/);
 });

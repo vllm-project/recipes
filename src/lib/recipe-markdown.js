@@ -63,15 +63,18 @@ function serveSection(r) {
     if (r.pd_launch) {
       const { container, config = [], service = [] } = r.pd_launch.steps || {};
       const containers = (container?.hosts || []).filter((host) => host.command);
+      if (r.pd_launch.pool_mode) out.push(r.pd_launch.pool_mode === "new"
+        ? "Prepare a new Memcache pool using the configuration templates in the selected image."
+        : "Connect to the existing Memcache pool using its approved LocalService files and running endpoints.", "");
       out.push(containers.length
         ? "Start one container on each host. The remaining steps run inside those containers, in a separate shell for each process."
         : "Use a separate shell for each process in the prepared containers.");
       for (const host of containers) out.push("", `### Container on ${host.host} (on the host)`, "", fence(host.command));
-      for (const step of config) out.push("", `### Pool config: ${step.label}`, "",
-        `Run inside the container on ${step.hosts.join(", ")}.`, "", fence(step.command));
+      for (const step of config) out.push("", `### Pool config: ${step.label} on ${step.host}`, "",
+        "Run inside this host's container.", "", fence(step.command));
       for (const step of service) out.push("", `### ${step.label} on ${step.host}`, "",
         ...(step.description ? [step.description, ""] : []), fence(step.command));
-      for (const { processes, hint } of poolLaunchGroups(r.pd_launch, r.prefill, r.decode, r.router)) {
+      for (const { processes, hint, waits } of poolLaunchGroups(r.pd_launch, r.prefill, r.decode, r.router)) {
         for (const p of processes) {
           const label = p.role === "proxy" ? (r.router.label || "Router")
             : (p.role === "prefill" ? "Prefill" : "Decode") + (p.id === p.host ? "" : " · " + p.id);
@@ -80,6 +83,7 @@ function serveSection(r) {
           if (p.devices) out.push(poolInstanceDescription(p), "");
           out.push(fence(p.command));
         }
+        for (const wait of waits) out.push("", wait);
       }
       return out;
     }
@@ -281,6 +285,7 @@ function pdOptions(recipe, resolved, strategies) {
   if (!resolved.options.strategies.includes("pd_cluster")) return [];
   if (resolved.rendering?.pd_launch) return [
     "- This pool preset fixes the physical hosts, devices, role sizes, Ascend proxy, and transfer connector.",
+    ...(resolved.rendering.pd_launch.can_create_pool ? ["- `pool_mode=existing` checks an existing Memcache pool. `pool_mode=new` prepares fresh configurations from the image templates."] : []),
     "- `prefill_rank` and `decode_rank` select the displayed role node. `node_commands[]` includes all hosts and their instances.",
   ];
   const pd = strategies.pd_cluster;
