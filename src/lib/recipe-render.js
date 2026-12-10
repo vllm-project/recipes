@@ -9,6 +9,7 @@ import { ADVANCED_OPTIONS } from "./advanced-options.js";
 import { SELECTION_PARAMS } from "./selection-params.js";
 import { selectPdDecode } from "./pd-decode-selection.js";
 import { poolClients, renderRecipeClients } from "./recipe-clients.js";
+import { attachPoolContainers } from "./ascend-pool-launch.js";
 
 export { SELECTION_PARAMS };
 import { resolveOmniTasks, resolveOmniTaskForHardware } from "./omni-tasks.js";
@@ -381,7 +382,8 @@ export function renderCommand(recipe, variantKey, strategy, hwId, nodeCount, fea
   if (result.deployType === "pd_cluster") {
     if (result.pdLaunch) {
       return { ...base, pd_router: result.pdRouter, pd_connector: result.kvConnector.selected,
-        kv_offload: result.pdLaunch.backend, pd_launch: result.pdLaunch,
+        kv_offload: result.pdLaunch.backend,
+        pd_launch: attachPoolContainers(result.pdLaunch, dockerMeta, dockerMetaForDevices),
         prefill: result.prefill, decode: result.decode, router: result.router };
     }
     const docker = result.kvConnector?.docker;

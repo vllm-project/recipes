@@ -61,7 +61,16 @@ function serveSection(r) {
   }
   if (r.deploy_type === "pd_cluster") {
     if (r.pd_launch) {
-      out.push("Use a separate shell for each process in the prepared containers.");
+      const { container, config = [], service = [] } = r.pd_launch.steps || {};
+      const containers = (container?.hosts || []).filter((host) => host.command);
+      out.push(containers.length
+        ? "Start one container on each host. The remaining steps run inside those containers, in a separate shell for each process."
+        : "Use a separate shell for each process in the prepared containers.");
+      for (const host of containers) out.push("", `### Container on ${host.host} (on the host)`, "", fence(host.command));
+      for (const step of config) out.push("", `### Pool config: ${step.label}`, "",
+        `Run inside the container on ${step.hosts.join(", ")}.`, "", fence(step.command));
+      for (const step of service) out.push("", `### ${step.label} on ${step.host}`, "",
+        ...(step.description ? [step.description, ""] : []), fence(step.command));
       for (const { processes, hint } of poolLaunchGroups(r.pd_launch, r.prefill, r.decode, r.router)) {
         for (const p of processes) {
           const label = p.role === "proxy" ? (r.router.label || "Router")
@@ -368,7 +377,9 @@ export function selectionMarkdown(recipe, resolved, { strategies, taxonomy, urls
     "",
     "## Install",
     "",
-    ...(pool ? ["Run the serve command in the prepared container" + (rendering.docker_image ? " using `" + rendering.docker_image + "`" : "") + ".",
+    ...(pool ? [rendering.pd_launch?.steps?.container?.hosts?.some((host) => host.command)
+      ? "Start the container on each host as shown under Serve, then continue with the pool configuration and service."
+      : "Run the serve command in the prepared container" + (rendering.docker_image ? " using `" + rendering.docker_image + "`" : "") + ".",
       ...(poolSetupUrl ? ["", "[Pool setup guide](<" + poolSetupUrl + ">)"] : []), ""] :
       installSection(recipe, resolved, taxonomy)),
     "## Serve",

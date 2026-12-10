@@ -16,6 +16,7 @@ import { requestedPoolPreset, resolveSelection } from "@/lib/recipe-render";
 import { copySelectionMarkdown, selectionUrls } from "@/lib/recipe-markdown";
 import { poolClients, resolveClientModelId, resolveClientTarget } from "@/lib/recipe-clients";
 import { poolInstanceDescription, poolLaunchGroups } from "@/lib/pool-stage-view";
+import { attachPoolContainers } from "@/lib/ascend-pool-launch";
 import { selectPdDecode } from "@/lib/pd-decode-selection";
 import ShellCode from "@/components/recipes/ShellCode";
 import { publishSelection, onPresetRequest } from "@/lib/selection-store";
@@ -4672,6 +4673,21 @@ function MultiNodeBlock({ result, verifyCmd, benchCmd, statusHeader, installMode
   );
 }
 
+// Chooser for a pool step that repeats per host, file or service.
+function PoolStepPick({ label, value, options, onChange, hint }) {
+  if (options.length < 2) return null;
+  return (
+    <label className="flex items-center gap-2 px-4 pt-2 text-[11px] text-[var(--command-fg)]/70">
+      {label}
+      <select value={value} onChange={(event) => onChange(event.target.value)}
+        className="rounded border border-[var(--command-fg)]/20 bg-[var(--command-bg)] px-2 py-1 font-mono">
+        {options.map((option) => <option key={option.key} value={option.key}>{option.name}</option>)}
+      </select>
+      {hint}
+    </label>
+  );
+}
+
 function PdClusterBlock({ result, verifyCmd, benchCmd, statusHeader, onRankChange, installMode, dockerMeta, configSummary, endpointsControls, commandNote, onCopy }) {
   // Tabs: Prefill · Decode · Router.
   // Each pool (prefill/decode) now carries its own `nodes`, `parallelism`,
@@ -4680,6 +4696,18 @@ function PdClusterBlock({ result, verifyCmd, benchCmd, statusHeader, onRankChang
   const layout = result.pdLaunch;
   const groups = layout && poolLaunchGroups(layout, result.prefill, result.decode, result.router);
   const firstRole = groups?.[0].processes[0].role || "prefill";
+  // A pool preset can precede its workers with containers, pool configuration
+  // files and a pool service. They become the first numbered steps.
+  const containerHosts = useMemo(() => (attachPoolContainers(layout, dockerMeta, dockerMetaForDevices)?.steps?.container?.hosts || [])
+    .filter((host) => host.command), [layout, dockerMeta]);
+  const poolConfig = layout?.steps?.config || [];
+  const poolService = (layout?.steps?.service || []).filter((step) => step.command);
+  const [containerHostId, setContainerHostId] = useState("");
+  const [configId, setConfigId] = useState("");
+  const [serviceId, setServiceId] = useState("");
+  const containerHost = containerHosts.find((host) => host.host === containerHostId) || containerHosts[0];
+  const config = poolConfig.find((step) => step.id === configId) || poolConfig[0];
+  const service = poolService.find((step) => step.id === serviceId) || poolService[0];
   const [tab, setTab] = useState(firstRole);
   const [processId, setProcessId] = useState("");
   const isDynamo = result.orchestrator === "dynamo";
@@ -4708,6 +4736,18 @@ function PdClusterBlock({ result, verifyCmd, benchCmd, statusHeader, onRankChang
   // (config → master → (store) → pools → router), so they get step numbers.
   // Plain PD keeps unnumbered tabs — prefill/decode have no strict order.
   const tabs = [
+    ...(containerHost ? [{
+      id: "pool_container", label: "Container", command: containerHost.command, env: {},
+      description: `Run on host ${containerHost.host} before the other steps. The remaining steps run inside this container.`,
+    }] : []),
+    ...(config ? [{
+      id: "pool_config", label: "Pool Config", command: config.command, env: {},
+      description: `Run inside the container on ${config.hosts.join(", ")}. The worker steps read this file.`,
+    }] : []),
+    ...(service ? [{
+      id: "pool_service", label: "Pool Service", command: service.command, env: {},
+      description: `Run on ${service.host} after Pool Config, before the workers.${service.description ? " " + service.description : ""}`,
+    }] : []),
     ...(mc ? [{
       id: "mc_config", label: "Mooncake Config",
       command: buildMooncakeConfigsCommand(mc.config, mc.configNote, mc.store), env: {},
@@ -4721,15 +4761,16 @@ function PdClusterBlock({ result, verifyCmd, benchCmd, statusHeader, onRankChang
     { id: "decode", label: "Decode", command: wrap(result.decode), env: result.decode.env, meta: result.decode },
     { id: "router", label: result.router.label || "Router", command: routerDocker || result.router.command, env: result.router.env || {}, install: routerDocker ? null : result.router.install, isRouter: true },
     ...(result.registration ? [{ id: "registration", ...result.registration, env: {}, isRouter: true }] : []),
-  ].map((t, i) => (mc || isDynamo || isSmg ? { ...t, step: i + 1 } : t));
+  ].map((t, i) => (mc || isDynamo || isSmg || layout ? { ...t, step: i + 1 } : t));
   // When Mooncake is toggled on/off, jump to the leftmost tab so the launch
   // sequence reads left to right (same behavior as SingleCommandBlock's
   // companion tabs).
   const hasMc = !!mc;
+  const hasPoolSteps = !!(containerHost || config || service);
   useEffect(() => {
-    setTab(hasMc ? "mc_config" : isDynamo && result.infra ? "dyn_infra" : firstRole);
+    setTab(hasMc ? "mc_config" : isDynamo && result.infra ? "dyn_infra" : hasPoolSteps ? tabs[0].id : firstRole);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hasMc, isDynamo, isSmg, firstRole]);
+  }, [hasMc, isDynamo, isSmg, firstRole, hasPoolSteps]);
   const active = tabs.find((t) => t.id === tab) || tabs[0];
   const instances = layout && active.meta?.instances;
   const instance = instances?.find((p) => p.id === processId) || instances?.[0];
@@ -4777,7 +4818,7 @@ function PdClusterBlock({ result, verifyCmd, benchCmd, statusHeader, onRankChang
           # {active.description}
         </div>
       )}
-      {layout && (
+      {layout && (instance || active.isRouter) && (
         <div className="px-4 pt-3 text-[11px] text-[var(--command-fg)]/55 font-mono leading-snug">
           # {instance ? `${instance.host} · ${instance.id} · ${poolInstanceDescription(instance)}` : `Proxy · ${result.router.host}:${result.router.port}`}
           {startHint && <> · {startHint}</>}
@@ -4836,6 +4877,21 @@ function PdClusterBlock({ result, verifyCmd, benchCmd, statusHeader, onRankChang
             </>
           )}
         </div>
+      )}
+      {active.id === "pool_container" && (
+        <PoolStepPick label="Host" value={containerHost?.host} onChange={setContainerHostId}
+          options={containerHosts.map((host) => ({ key: host.host, name: host.host }))}
+          hint={`Start one container on each of the ${containerHosts.length} hosts.`} />
+      )}
+      {active.id === "pool_config" && (
+        <PoolStepPick label="File" value={config?.id} onChange={setConfigId}
+          options={poolConfig.map((step) => ({ key: step.id, name: step.label }))}
+          hint="Write each file on every host listed above." />
+      )}
+      {active.id === "pool_service" && (
+        <PoolStepPick label="Service" value={service?.id} onChange={setServiceId}
+          options={poolService.map((step) => ({ key: step.id, name: step.label }))}
+          hint="Start each service on the host listed above." />
       )}
       {instances?.length > 1 && (
         <label className="flex items-center gap-2 px-4 pt-2 text-[11px] text-[var(--command-fg)]/70">

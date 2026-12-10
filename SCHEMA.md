@@ -929,10 +929,33 @@ existing defaults.
   `wait: {instance: d1, log_contains: "Started DP Coordinator process"}`
   for a coordinator prerequisite.
 
-The model page uses the existing Prefill, Decode and router tabs. Select the
-host and, when several workers of the same role share a host, the process.
-Copy includes the environment, the read-only configuration check and the
-displayed serve command. Markdown lists each process and the proxy once.
+A preset can also declare the three steps that precede its workers. The page
+then numbers its tabs from left to right: Container, Pool Config, Pool
+Service, each worker group, and the proxy. Without them, only the worker and
+proxy steps are shown.
+
+- `pd_launch.container` starts one container on every host before anything
+  else. The command uses the preset image and the hardware's NPU flags; the
+  preset adds what pooling needs on top. `volumes` are extra `-v` mounts,
+  `devices` are extra `--device` mappings such as a dedicated SSD, and
+  `passthrough_env` passes `-e NAME` with the value from the host shell.
+  `shm_size` or `ipc: host` replaces the hardware default, and `host_prep`
+  runs on the host first, for example to create the SSD directory. `note`
+  renders as comment lines.
+- `pd_launch.pool_config` lists files to write inside the containers. Each
+  entry has an `id`, a `path` that names the environment variable the workers
+  read (`$MOONCAKE_CONFIG_PATH` or `${MEMCACHE_CONFIG_DIR}/mmc-meta.conf`),
+  and either `content` (JSON) or `text` (verbatim). `roles` limits the file to
+  the hosts of those roles. `default` supplies a `:-` default when the path is
+  a single variable; workers on the same hosts then export that default too.
+  Any other variable that is still unset stops the step instead of writing an
+  empty address into the file.
+- `pd_launch.pool_service` lists the pool's own processes. Each entry runs
+  `command` on one declared `host`.
+
+Select the host, file, service or process when a step has several. Copy
+includes the environment, the read-only configuration check and the displayed
+command. Markdown and the JSON `pd_launch.steps` list the same commands.
 
 The JSON rendering includes `pd_launch` and per-role
 `node_commands[].instances[]`. Use a node's `command/argv` to start all its

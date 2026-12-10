@@ -343,12 +343,34 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
             obj({ instance: id, log_contains: { type: "string", minLength: 1 } }, { required: ["instance", "log_contains"] }),
           ] },
         });
+        // Pool step ids may contain hyphens; host ids may not.
+        const stepId = { type: "string", pattern: "^[a-z][a-z0-9_-]*$" };
         const pdLaunch = obj({
           hosts: ids,
           setup_url: { type: "string", pattern: "^https://[^\\s<>]+$", description: "Pool prerequisites in the model's deployment guide" },
           memcache_storage: { enum: ["ssd", "dram"] },
           model_path: { type: "string", minLength: 1, description: "Prepared model location inside the serving container" },
           unset_env: { type: "array", uniqueItems: true, items: { type: "string", pattern: "^[A-Za-z_][A-Za-z0-9_]*$" } },
+          container: obj({
+            host_prep: { type: "string", description: "Run on the host before docker run" },
+            note: { type: "string" },
+            name: { type: "string", minLength: 1 },
+            shm_size: { type: "string", pattern: "^[0-9]+[kKmMgG]?[bB]?$" },
+            ipc: { const: "host" },
+            volumes: { ...strings, description: "Extra -v mounts beyond the hardware defaults" },
+            devices: { ...strings, description: "Extra --device mappings, such as a dedicated SSD" },
+            passthrough_env: { type: "array", uniqueItems: true, items: { type: "string", pattern: "^[A-Za-z_][A-Za-z0-9_]*$" } },
+          }, { description: "One container per host before any other step" }),
+          pool_config: { type: "array", minItems: 1, items: obj({
+            id: stepId, label: { type: "string" },
+            roles: { type: "array", minItems: 1, uniqueItems: true, items: { enum: ["prefill", "decode"] } },
+            path: { type: "string", minLength: 1 }, default: { type: "string", minLength: 1 }, note: { type: "string" },
+            content: { type: ["object", "array"] }, text: { type: "string" },
+          }, { required: ["id", "path"] }) },
+          pool_service: { type: "array", minItems: 1, items: obj({
+            id: stepId, label: { type: "string" }, host: id, description: { type: "string" }, note: { type: "string" },
+            command: { type: "string", minLength: 1 },
+          }, { required: ["id", "host", "command"] }) },
           proxy: obj({ host: id, bind: { type: "string", minLength: 1 }, mode: { enum: ["standard", "layerwise"] }, args: strings }, { required: ["host"] }),
           stages: { type: "array", minItems: 1, items: { ...stage, minProperties: 1 } },
         }, { required: ["hosts", "proxy"] });
