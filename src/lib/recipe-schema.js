@@ -325,7 +325,7 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
         const id = { type: "string", pattern: "^[a-z][a-z0-9_]*$" };
         const ids = { type: "array", minItems: 1, uniqueItems: true, items: id };
         const port = { type: "integer", minimum: 1, maximum: 65535 };
-        const instance = obj({
+        const poolProcess = obj({
           id, host: id,
           group: id, node_rank: { type: "integer", minimum: 0 }, headless: { type: "boolean" },
           args: strings, env: envMap,
@@ -340,7 +340,7 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
           wait: { anyOf: [
             { const: "http_ready" },
             obj({ http_ready: ids }, { required: ["http_ready"] }),
-            obj({ instance: id, log_contains: { type: "string", minLength: 1 } }, { required: ["instance", "log_contains"] }),
+            obj({ process: id, log_contains: { type: "string", minLength: 1 } }, { required: ["process", "log_contains"] }),
           ] },
         });
         // Pool step ids may contain hyphens; host ids may not.
@@ -380,7 +380,7 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
           stages: { type: "array", minItems: 1, items: { ...stage, minProperties: 1 } },
         }, { required: ["hosts", "proxy"] });
         const role = obj({ ...delta, nodes: { type: "integer", minimum: 1 }, parallelism: pdMode,
-          instances: { type: "array", minItems: 1, items: instance }, rank_arg: { enum: ["rank", "start_rank"] },
+          processes: { type: "array", minItems: 1, items: poolProcess }, rank_arg: { enum: ["rank", "start_rank"] },
           data_parallel_lb: pdDpLb,
           devices: { type: "array", minItems: 1, uniqueItems: true, items: { type: "integer", minimum: 0 } },
           tp: { type: "integer", minimum: 1 }, pp: { type: "integer", minimum: 1 }, pcp: { type: "integer", minimum: 1 },

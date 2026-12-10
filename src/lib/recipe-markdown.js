@@ -7,7 +7,7 @@ import { maxVersion, hardwareInstall, hwPipOverride, isFeatureSupportedOnHardwar
 import { whenMatches } from "./recipe-context.js";
 import { SELECTION_PARAMS, defaultFeaturesFor, synthesizeInstall } from "./recipe-render.js";
 import { envToExports } from "./env-format.js";
-import { poolInstanceDescription, poolLaunchGroups } from "./pool-stage-view.js";
+import { poolProcessDescription, poolLaunchGroups } from "./pool-stage-view.js";
 
 const fence = (code, lang = "bash") => {
   const ticks = /```/.test(code) ? "````" : "```";
@@ -80,7 +80,7 @@ function serveSection(r) {
             : (p.role === "prefill" ? "Prefill" : "Decode") + (p.id === p.host ? "" : " · " + p.id);
           out.push("", `### ${label} on ${p.host}`, "");
           if (p === processes[0] && hint) out.push(hint, "");
-          if (p.devices) out.push(poolInstanceDescription(p), "");
+          if (p.devices) out.push(poolProcessDescription(p), "");
           out.push(fence(p.command));
         }
         for (const wait of waits) out.push("", wait);
@@ -286,7 +286,7 @@ function pdOptions(recipe, resolved, strategies) {
   if (resolved.rendering?.pd_launch) return [
     "- This pool preset fixes the physical hosts, devices, role sizes, Ascend proxy, and transfer connector.",
     ...(resolved.rendering.pd_launch.can_create_pool ? ["- `pool_mode=existing` checks an existing Memcache pool. `pool_mode=new` prepares fresh configurations for the selected deployment."] : []),
-    "- `prefill_rank` and `decode_rank` select the displayed role node. `node_commands[]` includes all hosts and their instances.",
+    "- `prefill_rank` and `decode_rank` select the displayed role node. `node_commands[]` includes all hosts and their processes.",
   ];
   const pd = strategies.pd_cluster;
   const routers = ["vllm", ...["dynamo", "smg", "ascend"].filter((key) => pd?.[key])];

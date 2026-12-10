@@ -9,13 +9,13 @@ const validLookup = (value) => Number.isSafeInteger(value) ? value >= 0
   : typeof value === "string" && /^[A-Za-z0-9_.-]+$/.test(value);
 const roleName = (role) => role === "prefill" ? "kv_producer" : "kv_consumer";
 
-function invalid(instance, message) {
-  throw new RangeError(`pd_launch: ${instance.id} --kv-transfer-config: ${message}`);
+function invalid(worker, message) {
+  throw new RangeError(`pd_launch: ${worker.id} --kv-transfer-config: ${message}`);
 }
 
 // Preserve complete, authored MultiConnector trees. The legacy shorthand supplies
 // only the live connector; its missing topology and Store child are synthesized.
-export function poolConnector(backend, role, inst, input, topology, protocols, storeWorkers) {
+export function poolConnector(backend, role, worker, input, topology, protocols, storeWorkers) {
   const expected = roleName(role);
   const complete = input?.kv_connector === "MultiConnector";
   let lives = 0, stores = 0, liveBase;
@@ -29,17 +29,17 @@ export function poolConnector(backend, role, inst, input, topology, protocols, s
 
   function visit(config) {
     if (!isObject(config) || typeof config.kv_connector !== "string" || !config.kv_connector.trim())
-      invalid(inst, "each connector must have a name");
-    if (config.kv_role !== expected) invalid(inst, `${config.kv_connector} requires kv_role=${expected}`);
+      invalid(worker, "each connector must have a name");
+    if (config.kv_role !== expected) invalid(worker, `${config.kv_connector} requires kv_role=${expected}`);
     if (config.kv_connector_extra_config != null && !isObject(config.kv_connector_extra_config))
-      invalid(inst, `${config.kv_connector} extra_config must be an object`);
+      invalid(worker, `${config.kv_connector} extra_config must be an object`);
     const extra = config.kv_connector_extra_config || {};
     if (config.kv_connector === "MultiConnector") {
-      if (!Array.isArray(extra.connectors) || !extra.connectors.length) invalid(inst, "MultiConnector requires children");
+      if (!Array.isArray(extra.connectors) || !extra.connectors.length) invalid(worker, "MultiConnector requires children");
       const priorLives = lives;
       const connectors = extra.connectors.map(visit);
       const sameBase = lives > priorLives && config.kv_port != null && Number(config.kv_port) === Number(liveBase);
-      return { ...config, ...(inst.kv_port != null && sameBase && { kv_port: inst.kv_port }),
+      return { ...config, ...(worker.kv_port != null && sameBase && { kv_port: worker.kv_port }),
         kv_connector_extra_config: { ...extra, connectors } };
     }
     if (liveNames.has(config.kv_connector)) {
@@ -47,19 +47,19 @@ export function poolConnector(backend, role, inst, input, topology, protocols, s
       liveBase = config.kv_port;
       const name = config.kv_connector;
       const protocol = name === "MooncakeConnectorV2" && extra.use_layerwise ? layerwisePush : name;
-      if (protocols?.size && !protocols.has(protocol)) invalid(inst, "live transfer protocol differs from other pool engines");
+      if (protocols?.size && !protocols.has(protocol)) invalid(worker, "live transfer protocol differs from other pool engines");
       protocols?.add(protocol);
       if (topology.prefill.pcp > 1 && name !== "MooncakeConnectorV2" && (topology.prefill.pp > 1 || topology.decode.pp > 1))
-        invalid(inst, name + " does not support PP with PCP");
+        invalid(worker, name + " does not support PP with PCP");
       if (name === "MooncakeHybridConnector" && (topology.prefill.dcp > 1 || topology.decode.dcp > 1))
-        invalid(inst, name + " does not support DCP");
-      const port = inst.kv_port ?? config.kv_port;
-      if (port != null && !validPort(port)) invalid(inst, "invalid live kv_port");
+        invalid(worker, name + " does not support DCP");
+      const port = worker.kv_port ?? config.kv_port;
+      if (port != null && !validPort(port)) invalid(worker, "invalid live kv_port");
       const result = { ...config, ...(port != null && { kv_port: port }) };
       const updated = { ...extra };
       const requiresLayout = name !== "MooncakeConnectorV2";
       if (requiresLayout && (topology.decode.pp !== 1 || topology.prefill.tp < topology.decode.tp))
-        invalid(inst, name + " requires Decode PP1 and Prefill TP >= Decode TP");
+        invalid(worker, name + " requires Decode PP1 and Prefill TP >= Decode TP");
       for (const [lane, meta] of Object.entries(topology)) {
         const dims = { dp_size: meta.dpSize, tp_size: meta.tp };
         if (meta.pp !== 1 || extra[lane]?.pp_size != null) dims.pp_size = meta.pp;
@@ -68,8 +68,8 @@ export function poolConnector(backend, role, inst, input, topology, protocols, s
         for (const [key, val] of Object.entries(dims)) {
           const authored = extra[lane]?.[key];
           if (complete && requiresLayout && authored == null && (key === "dp_size" || key === "tp_size" || (key === "pp_size" && val !== 1)))
-            invalid(inst, `${name} requires the declared ${lane}.${key}`);
-          if (authored != null && authored !== val && authored !== `{${lane}_${key}}`) invalid(inst, `conflicting ${lane}.${key}`);
+            invalid(worker, `${name} requires the declared ${lane}.${key}`);
+          if (authored != null && authored !== val && authored !== `{${lane}_${key}}`) invalid(worker, `conflicting ${lane}.${key}`);
         }
         if (!complete) updated[lane] = { ...extra[lane], ...dims };
       }
@@ -78,32 +78,32 @@ export function poolConnector(backend, role, inst, input, topology, protocols, s
     }
     if (config.kv_connector === "AscendStoreConnector") {
       stores++;
-      if (extra.backend !== backend) invalid(inst, `Store backend must be ${backend}`);
+      if (extra.backend !== backend) invalid(worker, `Store backend must be ${backend}`);
       if (extra.use_layerwise != null && typeof extra.use_layerwise !== "boolean")
-        invalid(inst, "Store use_layerwise must be boolean");
-      const lookup = inst.lookup_id ?? extra.lookup_rpc_port ?? extra.mooncake_rpc_port;
-      if (lookup != null && !validLookup(lookup)) invalid(inst, "invalid Store lookup_id");
+        invalid(worker, "Store use_layerwise must be boolean");
+      const lookup = worker.lookup_id ?? extra.lookup_rpc_port ?? extra.mooncake_rpc_port;
+      if (lookup != null && !validLookup(lookup)) invalid(worker, "invalid Store lookup_id");
       return { ...config, kv_connector_extra_config: { ...extra,
-        ...(inst.lookup_id != null && { lookup_rpc_port: inst.lookup_id }) } };
+        ...(worker.lookup_id != null && { lookup_rpc_port: worker.lookup_id }) } };
     }
     return config;
   }
   const result = visit(children);
-  if (lives !== 1 || stores > 1) invalid(inst, "requires exactly one live Mooncake transfer connector and at most one AscendStoreConnector");
-  if (!stores && inst.lookup_id != null) invalid(inst, "lookup_id requires an AscendStoreConnector");
-  if (stores) storeWorkers?.add(inst.id);
+  if (lives !== 1 || stores > 1) invalid(worker, "requires exactly one live Mooncake transfer connector and at most one AscendStoreConnector");
+  if (!stores && worker.lookup_id != null) invalid(worker, "lookup_id requires an AscendStoreConnector");
+  if (stores) storeWorkers?.add(worker.id);
   return result;
 }
 
-export function reservePoolConnector(config, inst, meta, env, reservePort, reserveLookup) {
-  reserveTransferPorts(config, inst.id, meta, env, (label, first, count) => {
+export function reservePoolConnector(config, worker, meta, env, reservePort, reserveLookup) {
+  reserveTransferPorts(config, worker.id, meta, env, (label, first, count) => {
     if (!Number.isInteger(first) || first < 1 || !Number.isInteger(count) || count < 1 || first + count - 1 > 65535)
-      invalid(inst, `${label} listener range is outside 1..65535`);
+      invalid(worker, `${label} listener range is outside 1..65535`);
     for (let port = first; port < first + count; port++) reservePort(port, label);
-  }, inst);
+  }, worker);
 
   const stride = meta.tp * meta.pp * meta.pcp;
-  const first = inst.dp_start * stride + (inst.node_rank ?? 0) * inst.devices.length;
+  const first = worker.dp_start * stride + (worker.node_rank ?? 0) * worker.devices.length;
   function reserveStore(node) {
     const extra = node.kv_connector_extra_config || {};
     if (node.kv_connector === "MultiConnector") return extra.connectors.forEach(reserveStore);
@@ -113,9 +113,9 @@ export function reservePoolConnector(config, inst, meta, env, reservePort, reser
     const lookup = extra.lookup_rpc_port ?? extra.mooncake_rpc_port ?? 0;
     const path = String(env.VLLM_RPC_BASE_PATH ?? (env.TMPDIR || env.TEMP || env.TMP || "/tmp"));
     const directory = (path.startsWith("/") ? "/" : "") + path.split("/").filter((part) => part && part !== ".").join("/");
-    for (let rank = inst.dp_start; rank < inst.dp_start + inst.local_dp; rank++) {
-      if (first <= rank * stride && rank * stride < first + inst.devices.length)
-        reserveLookup([directory, String(lookup), rank], inst.id + ".lookup_id");
+    for (let rank = worker.dp_start; rank < worker.dp_start + worker.local_dp; rank++) {
+      if (first <= rank * stride && rank * stride < first + worker.devices.length)
+        reserveLookup([directory, String(lookup), rank], worker.id + ".lookup_id");
     }
   }
   reserveStore(config);

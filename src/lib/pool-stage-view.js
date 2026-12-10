@@ -1,9 +1,9 @@
 import { poolHttpPorts } from "./ascend-pool-launch.js";
 
-export function poolInstanceDescription(instance) {
-  const parts = ["NPU " + instance.devices.join(", "), "DP start " + instance.dp_start, "local DP " + instance.local_dp];
-  if (instance.group) parts.push(instance.group + " node rank " + instance.node_rank);
-  const ports = poolHttpPorts(instance);
+export function poolProcessDescription(worker) {
+  const parts = ["NPU " + worker.devices.join(", "), "DP start " + worker.dp_start, "local DP " + worker.local_dp];
+  if (worker.group) parts.push(worker.group + " node rank " + worker.node_rank);
+  const ports = poolHttpPorts(worker);
   parts.push(ports.length ? "HTTP " + ports.join(", ") : "Headless");
   return parts.join(" · ");
 }
@@ -13,7 +13,7 @@ function roleNames(processes) {
 }
 
 export function poolLaunchGroups(layout, prefill, decode, router) {
-  const workers = [...prefill.node_commands, ...decode.node_commands].flatMap((node) => node.instances);
+  const workers = [...prefill.node_commands, ...decode.node_commands].flatMap((node) => node.processes);
   const proxy = { ...router, id: "proxy", role: "proxy" };
   const stages = layout.stages || [{ start: workers.map((p) => p.id) }, { start: ["proxy"] }];
 
@@ -26,7 +26,7 @@ export function poolLaunchGroups(layout, prefill, decode, router) {
       groups.push({ processes, hint, waits: [] });
     }
     if (wait?.log_contains) {
-      groups.at(-1).waits.push(`Wait for ${wait.instance} to log “${wait.log_contains}”.`);
+      groups.at(-1).waits.push(`Wait for ${wait.process} to log “${wait.log_contains}”.`);
     } else if (wait) {
       const serving = wait === "http_ready" ? processes.filter((p) => !p.headless) : wait.http_ready.map((id) => byId.get(id));
       const target = serving.length === 1 ? `${serving[0].role} (${serving[0].id})` : roleNames(serving);
@@ -36,7 +36,7 @@ export function poolLaunchGroups(layout, prefill, decode, router) {
   return groups;
 }
 
-// Keep the role tabs and host/instance pickers, but only offer processes
+// Keep the role tabs and host/process pickers, but only offer processes
 // started in this stage. Roles started together share a step number.
 export function poolStageTabs(layout, result) {
   const groups = poolLaunchGroups(layout, result.prefill, result.decode, result.router);
@@ -49,7 +49,7 @@ export function poolStageTabs(layout, result) {
       const members = group.processes.filter((p) => p.role === role);
       const nodes = [...new Set(members.map((p) => p.host))].map((host) => ({
         host, node_rank: meta.node_commands.find((node) => node.host === host).node_rank,
-        instances: members.filter((p) => p.host === host),
+        processes: members.filter((p) => p.host === host),
       }));
       const repeated = groups.some((other) => other !== group && other.processes.some((p) => p.role === role));
       const suffix = repeated && nodes.length === 1 ? ` · ${nodes[0].host}` : "";

@@ -22,7 +22,7 @@ function poolCommand(preset, expression, poolInputs = {}) {
   const { rendering } = resolveSelection(recipe, query, strategies, taxonomy, {
     poolInputs: { MEMCACHE_LIB_DIR: memcacheLib, MEMFABRIC_LIB_DIR: fabricLib, ...poolInputs },
   });
-  const worker = rendering.prefill?.node_commands[0].instances[0] ?? rendering;
+  const worker = rendering.prefill?.node_commands[0].processes[0] ?? rendering;
   const assignment = worker.command.split("\n").find((line) => line.startsWith("export LD_LIBRARY_PATH="));
   assert.ok(assignment, "missing library path in the generated command");
   return { assignment, inputs: (rendering.pd_launch ?? rendering.single_engine_pool).inputs, value: worker.env.LD_LIBRARY_PATH };

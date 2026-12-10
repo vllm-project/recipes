@@ -62,13 +62,13 @@ export { isAscendPoolOption } from "./ascend-pool-launch.js";
 export const BASELINE = "baseline";
 const ROLES = ["prefill", "decode"];
 
-// Pool instances own the physical host and mask. A role-level mask or
+// Pool processes own the physical host and mask. A role-level mask or
 // shared_node would introduce a second allocation for the same processes.
 export function validatePoolPreset(preset, hardware, architecture) {
   if (preset.shared_node) throw new RangeError("shared_node cannot allocate devices for a pd_launch preset");
   for (const role of ROLES) {
     if (preset.roles?.[role]?.devices !== undefined) {
-      throw new RangeError(`roles.${role}.devices conflicts with pd_launch; set devices on its instances`);
+      throw new RangeError(`roles.${role}.devices conflicts with pd_launch; set devices on its processes`);
     }
   }
   validateAscendPoolLaunch(preset, hardware, architecture);
@@ -502,7 +502,7 @@ export function validatePresets(recipe, taxonomy, strategyIds, kvStoreIds = [], 
       else seenDefault.set(slot, key);
     }
     const checkDelta = (d, at) => {
-      if ((d.instances || d.rank_arg) && !p.pd_launch) errors.push(`${at}: instances and rank_arg require pd_launch`);
+      if ((d.processes || d.rank_arg) && !p.pd_launch) errors.push(`${at}: processes and rank_arg require pd_launch`);
       if (recipe.model?.install?.docker === false && presetImage(d?.image)?.vllm) {
         errors.push(`${at}.image: cannot pin a vLLM image when model.install.docker is false`);
       }
@@ -573,7 +573,7 @@ export function validatePresets(recipe, taxonomy, strategyIds, kvStoreIds = [], 
       for (const [role, d] of Object.entries(delta.roles || {})) {
         const rolePath = `${at}.roles.${role}`;
         checkDelta(d, rolePath);
-        if (delta !== p && (d.instances || d.rank_arg)) errors.push(`${rolePath}: define the launch instances and rank mode on the preset`);
+        if (delta !== p && (d.processes || d.rank_arg)) errors.push(`${rolePath}: define the launch processes and rank mode on the preset`);
         if (d?.pcp > 1 && role !== "prefill") errors.push(`${rolePath}.pcp: only the prefill pool sets pcp`);
         if (d?.dcp !== undefined && !p.pd_launch) errors.push(`${rolePath}.dcp: requires a pd_launch preset`);
         if (d?.devices === undefined) continue;

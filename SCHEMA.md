@@ -884,18 +884,22 @@ existing defaults.
   A layerwise **Store** alone does not change the proxy. An optional `model_path` points to mounted
   weights. Otherwise each role uses the variant's checkpoint. Use `unset_env`
   to clear inherited environment variables.
-- In each role, set `tp`, optional `pp` and `dcp`, and one `instances` entry
-  per launched process. Prefill can also set `pcp`. With PCP1, DCP must
-  divide TP. With PCP greater than one, DCP can be 1, PCP, or TP × PCP.
+- In each role, set `tp`, optional `pp` and `dcp`, and one `processes` entry
+  per launch command. For example, Prefill processes `p0` through `p7` in a
+  single DP8 service share one DP address and use `dp_start` 0 through 7.
+  A pooled preset supports one service per role. A second independent service
+  needs its own engine ID and rank space outside this process list.
+  Prefill can also set `pcp`. With PCP1, DCP must divide TP. With PCP greater
+  than one, DCP can be 1, PCP, or TP × PCP.
   DCP reuses those ranks and does not increase the number of devices. Each entry
   has a unique `id`, a `host`, visible `devices`, `dp_start` and `local_dp`.
-  To share a physical host, assign P and D instances to the same host ID.
-  With `pd_launch`, specify devices on instances and omit `shared_node`.
+  To share a physical host, assign P and D processes to the same host ID.
+  With `pd_launch`, specify devices on processes and omit `shared_node`.
 - Use the same `group` across members of a multi-host model-parallel replica.
   Assign `node_rank` from zero, with the group's master on rank zero and
   `headless: true` on its followers. Group members share a DP range and have
   equal device counts. Their combined device count is TP × PP × PCP × local DP.
-  Each independent multi-host PP replica uses DP1 and its own master. Use role `rank_arg: rank`
+  A pooled role can span hosts as one model-parallel group with DP1. Use role `rank_arg: rank`
   for individually launched external DP ranks or `rank_arg: start_rank`
   for a process serving a slice of a distributed DP group.
   Use `data_parallel_lb: internal` for a DP head with headless DP peers.
@@ -904,7 +908,7 @@ existing defaults.
   rank starting at `http_port`. For PCP greater than one, declare the worker
   processes individually. Headless members may omit `http_port`.
   Proxy registration and HTTP readiness use the advertised endpoints.
-- Role `args/env/json_args` carry model tuning. Instances can override role
+- Role `args/env/json_args` carry model tuning. Processes can override role
   arguments or environment variables with `args` or `env`. Supply the live
   connector alone in `--kv-transfer-config` to compose it with the selected
   Store, or provide the complete role-specific `MultiConnector` JSON to
@@ -913,7 +917,7 @@ existing defaults.
   `AscendStoreConnector` on each worker that uses the selected pool. For a
   Prefill-only pool, supply a complete Decode tree containing just the live
   connector. At least one worker must use the Store. Additional children such
-  as `PreemptOffloadConnector` retain their order. Optional instance `kv_port`
+  as `PreemptOffloadConnector` retain their order. Optional process `kv_port`
   (transfer base) and `lookup_id` (Store IPC identifier) override the
   corresponding fields. Preserve the tutorial's JSON types. Multiple ranks
   can use the same transfer base when their actual listening ports differ.
@@ -933,10 +937,10 @@ existing defaults.
   entries and disk-backed configurations fail the DRAM check. A worker with
   only the live connector starts without a Store file or storage check.
 - Optionally set `pd_launch.stages` when a model requires a particular
-  startup order. A `start` list names instances or `proxy`.
-  `wait: http_ready` specifies which serving instances need to be ready.
+  startup order. A `start` list names processes or `proxy`.
+  `wait: http_ready` specifies which serving processes need to be ready.
   Use `wait: {http_ready: [d1, d2]}` for named services or
-  `wait: {instance: d1, log_contains: "Started DP Coordinator process"}`
+  `wait: {process: d1, log_contains: "Started DP Coordinator process"}`
   for a coordinator prerequisite. Processes in one `start` list share a
   step number. The corresponding tabs offer only the hosts and processes
   in that stage, with its readiness condition after the launch command.
@@ -985,8 +989,8 @@ includes the environment, the read-only configuration check and the displayed
 command. Markdown and the JSON `pd_launch.steps` list the same commands.
 
 The JSON rendering includes `pd_launch` and per-role
-`node_commands[].instances[]`. Use a node's `command/argv` to start all its
-processes, or an instance's `command/argv` to start one. `serve_argv` exposes
+`node_commands[].processes[]`. Use a node's `command/argv` to start all its
+processes, or a process's `command/argv` to start one. `serve_argv` exposes
 the model arguments for inspection. Run the commands in the indicated existing
 containers. Site bindings entered in the builder stay out of shared URLs.
 

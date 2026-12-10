@@ -40,7 +40,7 @@ function shellQuote(value) {
 
 // A proxy bound to one interface must be contacted on that interface, even locally.
 export function poolClients(recipe, result, poolInputs = {}) {
-  const argv = result.prefill.instances[0].serve_argv;
+  const argv = result.prefill.processes[0].serve_argv;
   const servedName = argv.indexOf("--served-model-name");
   const client = recipe.client || { endpoint: "/v1/chat/completions",
     request_body: { messages: [{ role: "user", content: "Hello" }], max_tokens: 16 },

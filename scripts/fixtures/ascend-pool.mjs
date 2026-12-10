@@ -9,7 +9,7 @@ export function memcachePdPreset(sharedConfig = false) {
       kv_connector: "MooncakeConnectorV2", kv_role: id === "p" ? "kv_producer" : "kv_consumer",
     })],
     env: { MMC_LOCAL_CONFIG_PATH: "$MEMCACHE_CONFIG_DIR/mmc-local" + (sharedConfig ? "" : "-" + id) + ".conf" },
-    instances: [{ id, host: "pd0", dp_start: 0, local_dp: 1, devices: [device],
+    processes: [{ id, host: "pd0", dp_start: 0, local_dp: 1, devices: [device],
       http_port: 8000 + device, kv_port: 26000 + device, lookup_id: String(device) }],
   });
   return {
@@ -18,7 +18,7 @@ export function memcachePdPreset(sharedConfig = false) {
     roles: { prefill: role("p", 0), decode: role("d", 1) },
     router_port: 9000,
     pd_launch: { hosts: ["pd0"], proxy: { host: "pd0" }, setup_url: "https://example.org/pool-setup",
-      stages: [{ start: ["p"], wait: { instance: "p", log_contains: "Started DP Coordinator process" } },
+      stages: [{ start: ["p"], wait: { process: "p", log_contains: "Started DP Coordinator process" } },
         { start: ["d"], wait: "http_ready" }, { start: ["proxy"] }] },
   };
 }

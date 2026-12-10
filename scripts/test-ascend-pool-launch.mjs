@@ -14,7 +14,7 @@ import { loadTaxonomy } from "../src/lib/taxonomy.js";
 import { ascendPdRecipe } from "./fixtures/ascend-pd.mjs";
 
 function layout(memcache = false) {
-  const instance = (id, device, rank, role) => ({
+  const worker = (id, device, rank, role) => ({
     id, host: "server", devices: [device], dp_start: rank, local_dp: 1,
     http_port: 8000 + device, kv_port: 16000 + device, lookup_id: role,
   });
@@ -23,9 +23,9 @@ function layout(memcache = false) {
     select: { pd_router: "ascend", pd_connector: "mooncake_ascend",
       kv_offload: memcache ? "ascend_store_memcache" : "ascend_store_mooncake" },
     roles: {
-      prefill: { parallelism: "tp", tp: 1, instances: [instance("p", 0, 0, "prefill")] },
+      prefill: { parallelism: "tp", tp: 1, processes: [worker("p", 0, 0, "prefill")] },
       decode: { parallelism: "dep", tp: 1, rank_arg: "rank",
-        instances: [instance("d0", 1, 0, "decode"), instance("d1", 2, 1, "decode")] },
+        processes: [worker("d0", 1, 0, "decode"), worker("d1", 2, 1, "decode")] },
     },
     pd_launch: { hosts: ["server"], proxy: { host: "server" },
       stages: [{ start: ["d0","d1"] }, { wait: { http_ready: ["d0", "d1"] } },
@@ -62,7 +62,7 @@ test("fixed scalar and per-role JSON args override enabled feature defaults", ()
     ["tool_calling", "spec_decoding"], loadStrategies(), loadTaxonomy(), [], 1, null, {},
     p.select.kv_offload, null, "python", "ascend", "http", null, "example", null, "mooncake_ascend");
   const result = run();
-  for (const role of ["prefill", "decode"]) for (const inst of result[role].instances) {
+  for (const role of ["prefill", "decode"]) for (const inst of result[role].processes) {
     const argv = inst.serve_argv;
     assert.deepEqual(argv.slice(0, 3), ["vllm", "serve", "/mnt/local weights"]);
     assert.equal(argv[argv.indexOf("--served-model-name") + 1], "qualified-model");
@@ -89,7 +89,7 @@ test("port and rank collisions report the role and field", () => {
   preset.roles.decode.args = ["--data-parallel-rpc-port", String(preset.router_port)];
   assert.throws(() => render(preset), /rpc-port/);
   delete preset.roles.decode.args;
-  preset.roles.decode.instances[1].dp_start = 4;
+  preset.roles.decode.processes[1].dp_start = 4;
   assert.throws(() => render(preset), /decode.*DP rank/);
 });
 
@@ -148,14 +148,14 @@ test("each Memcache worker checks every colocated config before invoking the mod
   const p = path.join(dir, "prefill.ini"), d = path.join(dir, "decode.ini");
   fs.writeFileSync(p, good);
   fs.writeFileSync(d, bad);
-  const instance = result.prefill.instances[0];
-  assert.match(instance.preflight_command, /ubsio\.standalone\.force_new_disk/);
-  assert.match(instance.launch_command, /^exec vllm serve /);
-  assert.doesNotMatch(instance.launch_command, /python3|force_new_disk/);
-  assert.equal(instance.command, instance.preflight_command + "\n" + instance.launch_command);
-  assert.deepEqual(instance.argv, ["bash", "-c", instance.command]);
+  const worker = result.prefill.processes[0];
+  assert.match(worker.preflight_command, /ubsio\.standalone\.force_new_disk/);
+  assert.match(worker.launch_command, /^exec vllm serve /);
+  assert.doesNotMatch(worker.launch_command, /python3|force_new_disk/);
+  assert.equal(worker.command, worker.preflight_command + "\n" + worker.launch_command);
+  assert.deepEqual(worker.argv, ["bash", "-c", worker.command]);
   const run = (argv) => spawnSync(argv[0], argv.slice(1), { env, encoding: "utf8" });
-  for (const argv of [instance.argv, result.prefill.argv, result.decode.instances[0].argv, result.decode.argv]) {
+  for (const argv of [worker.argv, result.prefill.argv, result.decode.processes[0].argv, result.decode.argv]) {
     const attempt = run(argv);
     assert.notEqual(attempt.status, 0);
     assert.match(attempt.stderr, /decode\.ini/);
@@ -164,11 +164,11 @@ test("each Memcache worker checks every colocated config before invoking the mod
   }
   assert.equal(fs.readFileSync(d, "utf8"), bad);
   fs.writeFileSync(d, good);
-  const done = run(instance.argv);
+  const done = run(worker.argv);
   assert.equal(done.status, 0, done.stderr);
-  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, "0"))), instance.serve_argv.slice(1));
-  assert.equal(instance.serve_argv[2], inputs["hosts.server.CHECKPOINT"]);
-  assert.equal(instance.env.MMC_LOCAL_CONFIG_PATH, p);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, "0"))), worker.serve_argv.slice(1));
+  assert.equal(worker.serve_argv[2], inputs["hosts.server.CHECKPOINT"]);
+  assert.equal(worker.env.MMC_LOCAL_CONFIG_PATH, p);
 });
 
 async function waitFor(tested) {
@@ -183,7 +183,7 @@ for (const mode of ["fail", "signal"]) test("multi-worker node handles " + mode 
   const { dir, inputs, env } = setup(t);
   const { decode } = render(layout(), inputs);
   assert.equal(decode.nodes, 1);
-  assert.equal(decode.instances.length, 2);
+  assert.equal(decode.processes.length, 2);
   const [program, ...args] = decode.argv;
   const runner = spawn(program, args, { env: { ...env, TEST_MODE: mode }, stdio: "ignore" });
   t.after(() => { if (runner.exitCode == null) runner.kill("SIGTERM"); });
@@ -197,7 +197,7 @@ for (const mode of ["fail", "signal"]) test("multi-worker node handles " + mode 
   assert.equal(code, mode === "signal" ? 130 : 23);
   if (mode === "signal") for (const device of ["1", "2"]) assert.equal(fs.readFileSync(path.join(dir, "signal-" + device), "utf8"), "2");
   for (const [index, [workerPid, childPid, argv]] of states.entries()) {
-    assert.deepEqual(argv, decode.instances[index].serve_argv.slice(1));
+    assert.deepEqual(argv, decode.processes[index].serve_argv.slice(1));
     for (const pid of [workerPid, childPid]) {
       const status = "/proc/" + pid + "/stat";
       await waitFor(() => !fs.existsSync(status) || /^.*\) Z /.test(fs.readFileSync(status, "utf8")));

@@ -24,8 +24,8 @@ function resolve(preset, poolInputs, point) {
 function qwenA2() {
   const preset = memcachePdPreset(true);
   preset.hardware = "ascend_910b";
-  preset.roles.prefill.instances[0].host = "p";
-  preset.roles.decode.instances[0].host = "d";
+  preset.roles.prefill.processes[0].host = "p";
+  preset.roles.decode.processes[0].host = "d";
   Object.assign(preset.pd_launch, {
     hosts: ["p", "d"], proxy: { host: "p" },
     stages: [{ start: ["p", "d"], wait: "http_ready" }, { start: ["proxy"] }],
@@ -46,13 +46,13 @@ function minimax950DT() {
   const preset = memcachePdPreset();
   preset.select.kv_offload = "ascend_store_mooncake";
   for (const role of Object.values(preset.roles)) role.env = { MOONCAKE_CONFIG_PATH: "${MOONCAKE_CONFIG_PATH}" };
-  preset.roles.prefill.instances[0].host = "p";
+  preset.roles.prefill.processes[0].host = "p";
   const decode = preset.roles.decode;
   decode.parallelism = "dep";
   decode.rank_arg = "rank";
-  const [first] = decode.instances;
+  const [first] = decode.processes;
   Object.assign(first, { host: "d1", id: "d1" });
-  decode.instances.push({ ...first, host: "d2", id: "d2", dp_start: 1 });
+  decode.processes.push({ ...first, host: "d2", id: "d2", dp_start: 1 });
   Object.assign(preset.pd_launch, {
     hosts: ["p", "d1", "d2"], proxy: { host: "p" },
     stages: [{ start: ["d1", "d2"], wait: "http_ready" }, { start: ["p"], wait: "http_ready" }, { start: ["proxy"] }],
@@ -89,7 +89,7 @@ test("Qwen A2 binds each host's local INI to its worker, disk and container", as
     const disk = poolInputs["hosts." + host + ".SSD_DEVICE_PATH"];
     const dir = poolInputs["hosts." + host + ".MEMCACHE_CONFIG_DIR"];
     assert.equal(config.path, dir + "/mmc-local.conf");
-    assert.equal(rendering[role].instances[0].env.MMC_LOCAL_CONFIG_PATH, config.path);
+    assert.equal(rendering[role].processes[0].env.MMC_LOCAL_CONFIG_PATH, config.path);
     assert.ok(config.command.includes(config.path));
     assert.ok(config.command.includes(disk));
     assert.ok(config.command.includes("192.0.2.1"));
@@ -114,7 +114,7 @@ test("MiniMax renders both Decode files using their own paths and shares only th
   const configs = rendering.pd_launch.steps.config;
   assert.deepEqual(configs.map((s) => [s.id, s.host]), [["prefill", "p"], ["decode", "d1"], ["decode", "d2"]]);
   for (const config of configs) {
-    const [worker] = rendering[config.id].node_commands.find((node) => node.host === config.host).instances;
+    const [worker] = rendering[config.id].node_commands.find((node) => node.host === config.host).processes;
     assert.equal(config.path, "/mount/" + config.host + "/mooncake.json");
     assert.equal(worker.env.MOONCAKE_CONFIG_PATH, config.path);
     assert.ok(config.command.includes("cat > " + config.path + " <<EOF"));

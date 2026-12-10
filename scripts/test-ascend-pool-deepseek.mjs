@@ -78,7 +78,7 @@ function render(example, poolInputs) {
         ...(a3 && !prefill ? ["--async-scheduling"] : []),
         "--kv-transfer-config", JSON.stringify(connector(example, prefill)),
       ],
-      instances: Array.from({ length: example[role] }, (_, rank) => ({
+      processes: Array.from({ length: example[role] }, (_, rank) => ({
         id: host + rank, host, local_dp: 1, dp_start: rank, http_port: 7100 + rank,
         devices: Array.from({ length: pcp }, (_, device) => rank * pcp + device),
       })),
@@ -99,15 +99,20 @@ for (const example of examples) {
       const ports = Array.from({ length: count }, (_, rank) => String(7100 + rank));
       const name = prefill ? "prefiller" : "decoder";
       endpointArgs.push("--" + name + "-hosts", ...Array(count).fill(prefill ? "$HOST_P" : "$HOST_D"), "--" + name + "-ports", ...ports);
-      const { instances } = result[role].node_commands[0];
-      assert.equal(instances.length, count);
+      assert.equal(result[role].node_commands.length, 1);
+      const [node] = result[role].node_commands;
+      const { processes } = node;
+      assert.ok(!Object.hasOwn(node, "instances"));
+      assert.equal(processes.length, count);
       assert.equal(result[role].pcp, prefill ? example.pcp : 1);
-      for (const [rank, instance] of instances.entries()) {
-        const args = instance.serve_argv;
+      for (const [rank, worker] of processes.entries()) {
+        const args = worker.serve_argv;
         assert.equal(args.filter((arg) => arg === "--kv-transfer-config").length, 1);
         assert.deepEqual(JSON.parse(args[args.indexOf("--kv-transfer-config") + 1]), connector(example, prefill));
         assert.equal(args[args.indexOf("--port") + 1], ports[rank]);
+        assert.equal(args[args.indexOf("--data-parallel-size") + 1], String(count));
         assert.equal(args[args.indexOf("--data-parallel-rank") + 1], String(rank));
+        assert.equal(args[args.indexOf("--data-parallel-address") + 1], prefill ? "$HOST_P" : "$HOST_D");
         assert.ok(args.includes(prefill ? "--swa-bounded-replay" : "--no-swa-bounded-replay"));
         assert.equal(args.includes("--async-scheduling"), !prefill && example.hardware === "ascend_910c");
         if (example.backend === "mooncake") assert.ok(args.includes("--no-enable-prefix-caching"));
@@ -128,7 +133,7 @@ test("Memcache paths append the inherited library path only when nonempty under 
   assert.ok(!result.pd_launch.inputs.some((input) => input.variable === "LD_LIBRARY_PATH"));
   const bash = process.platform === "win32" ? path.join(process.env.ProgramFiles, "Git/bin/bash.exe") : "bash";
   for (const role of ["prefill", "decode"]) {
-    const command = result[role].node_commands[0].instances[0].command;
+    const command = result[role].node_commands[0].processes[0].command;
     const assignment = command.split("\n").find((line) => line.startsWith("export LD_LIBRARY_PATH="));
     assert.ok(assignment);
     for (const inherited of [undefined, "", "/opt/libraries with spaces:'$HOME'"]) {
@@ -142,7 +147,7 @@ test("Memcache paths append the inherited library path only when nonempty under 
   }
   const previous = "/opt/operator's $HOME and [brackets]";
   const bound = render(example, { MEMCACHE_INSTALL_PATH: install, LD_LIBRARY_PATH: previous });
-  const worker = bound.prefill.node_commands[0].instances[0];
+  const worker = bound.prefill.node_commands[0].processes[0];
   const pathValue = install + "/memcache_hybrid/lib:" + previous + ":/usr/local/lib/";
   assert.equal(worker.env.LD_LIBRARY_PATH, pathValue);
   const line = worker.command.split("\n").find((entry) => entry.startsWith("export LD_LIBRARY_PATH="));
