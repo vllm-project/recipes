@@ -2,10 +2,27 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { kvOffloadPreference, restorePoolPreference } from "../src/lib/preferences.js";
 import { poolRecipe } from "./fixtures/ascend-pool.mjs";
+import { changesPoolSelection } from "../src/lib/url-state.js";
 
 const memcache = "ascend_store_memcache";
 const hardware = "ascend_950dt";
 const variant = "default";
+
+test("a new pool selection is scoped to its preset and hardware, while ordinary controls retain it", () => {
+  const query = new URLSearchParams({ hardware, variant, strategy: "pd_cluster", preset: "pd",
+    kv_offload: memcache, pool_mode: "new" });
+  const selected = Object.fromEntries(query);
+  for (const change of [{ preset: "second" }, { preset: "" }, { hardware: "ascend_910b" },
+    { strategy: "single_node_tp" }, { variant: "another" }, { kv_offload: "" }]) {
+    assert.equal(changesPoolSelection(query, change, selected), true);
+  }
+  for (const change of [{ preset: "pd" }, { hardware, variant }, { prefill_rank: 1 }, { frontend: "python" }]) {
+    assert.equal(changesPoolSelection(query, change, selected), false);
+  }
+  const shortLink = new URLSearchParams({ preset: "pd", pool_mode: "new" });
+  assert.equal(changesPoolSelection(shortLink, { kv_offload: memcache, strategy: "pd_cluster" }, selected), false);
+  assert.equal(changesPoolSelection(shortLink, { hardware: "ascend_910b" }, selected), true);
+});
 
 test("a saved PD preset distinguishes two launches using the same backend", () => {
   const recipe = poolRecipe();

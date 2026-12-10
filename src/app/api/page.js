@@ -52,6 +52,7 @@ The same ones the page URL uses. Values the recipe can't run fall back to its de
 | \`nodes\` | Node count for a multi-node strategy (nodes per instance under Mooncake) |
 | \`features\` | Comma-separated feature keys to turn on (\`tool_calling,reasoning\`, …). Use \`features=none\` to turn them all off. Omit it to use the recipe defaults. |
 | \`preset\`, \`point\` | A tuned preset and its operating point; \`preset=baseline\` drops a default preset |
+| \`pool_mode\` | Ascend Memcache pool steps: \`existing\` checks the running pool (default); \`new\` prepares configurations from the selected image when the preset supplies template overrides |
 | \`kv_offload\` | A KV offload option (\`simple\`, \`lmcache\`, … — \`kv_offload\` in the [taxonomy](${siteUrl}/taxonomy.json)) or a Mooncake topology (\`kv_store_distributed_mooncake\`, \`kv_store_centralized_mooncake\`) |
 | \`prefill_nodes\`, \`decode_nodes\`, \`prefill_mode\`, \`decode_mode\`, \`pd_router\`, \`pd_connector\` | Prefill/decode disaggregation (\`strategy=pd_cluster\`) |
 | \`prefill_rank\`, \`decode_rank\` | Zero-based node index within the corresponding PD pool; selects the singular role command |

@@ -4,7 +4,7 @@ import { useState, useMemo, useCallback, useEffect, useId, useRef } from "react"
 import { createPortal } from "react-dom";
 import { track } from "@vercel/analytics";
 import { useSearchParams } from "next/navigation";
-import { replaceQuery } from "@/lib/url-state";
+import { changesPoolSelection, replaceQuery } from "@/lib/url-state";
 import { Copy, Check, Terminal, Gauge, Sparkles, ChevronDown, Package, Info, Zap, Globe, Wrench, Brain, ExternalLink } from "lucide-react";
 import { checkpointLink } from "@/lib/checkpoint-link";
 import { HuggingFaceIcon, ModelScopeIcon } from "@/components/icons/PlatformLogos";
@@ -15,7 +15,7 @@ import { effectivePreset, isAscendPoolOption, matchingPoolPresets, matchingPrese
 import { requestedPoolPreset, resolveSelection } from "@/lib/recipe-render";
 import { copySelectionMarkdown, selectionUrls } from "@/lib/recipe-markdown";
 import { poolClients, resolveClientModelId, resolveClientTarget } from "@/lib/recipe-clients";
-import { poolInstanceDescription, poolLaunchGroups } from "@/lib/pool-stage-view";
+import { poolInstanceDescription, poolStageTabs } from "@/lib/pool-stage-view";
 import { attachPoolContainers } from "@/lib/ascend-pool-launch";
 import { selectPdDecode } from "@/lib/pd-decode-selection";
 import ShellCode from "@/components/recipes/ShellCode";
@@ -619,7 +619,17 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
     return linkedPool || (isAscendPoolOption(recipe.presets?.[pick]?.select?.kv_offload) ? "baseline" : pick) || null;
   });
   const [siteBindings, setSiteBindings] = useState({});
-  const poolInputs = useMemo(() => siteBindings[presetPick] || {}, [siteBindings, presetPick]);
+  const [poolMode, setPoolMode] = useState(() => linkedPool && searchParams.get("pool_mode") === "new" ? "new" : "existing");
+  useEffect(() => {
+    const restoreMode = () => {
+      const query = new URLSearchParams(window.location.search);
+      const selected = requestedPoolPreset(recipe, hwId, variant, query.get("kv_offload"), query.get("preset"), query.get("strategy"));
+      setPoolMode(selected && selected === presetPick && query.get("pool_mode") === "new" ? "new" : "existing");
+    };
+    window.addEventListener("popstate", restoreMode);
+    return () => window.removeEventListener("popstate", restoreMode);
+  }, [recipe, hwId, variant, presetPick]);
+  const poolInputs = useMemo(() => ({ ...siteBindings[presetPick], pool_mode: poolMode }), [siteBindings, presetPick, poolMode]);
   // Point pick within the active preset (`?point=`); null follows its default point.
   const [pointPick, setPointPick] = useState(() => searchParams.get("point") || null);
   // PD pool defaults read the recipe with the pd_cluster preset in effect
@@ -1387,6 +1397,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
     q.set("frontend", result.frontendRequired || effectiveFrontend);
     if (selectedPreset) q.set("preset", selectedPreset);
     if (selectedPoint) q.set("point", selectedPoint);
+    if (result.pdLaunch?.pool_mode) q.set("pool_mode", result.pdLaunch.pool_mode);
     if (activeKvOffload) {
       q.set("kv_offload", activeKvOffload);
       if (kvInstances != null) q.set("kv_instances", String(kvInstances));
@@ -1468,11 +1479,15 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
     replaceQuery(qs);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-  const activeStrategyRef = useRef(activeStrategy);
-  activeStrategyRef.current = activeStrategy;
+  const selectionRef = useRef(null);
+  selectionRef.current = { hardware: hwId, variant, strategy: activeStrategy, kv_offload: activeKvOffload, preset: selectedPreset };
   const syncUrl = useCallback(
     (updates) => {
       const sp = new URLSearchParams(pendingQs.current ?? searchParams.toString());
+      if (!Object.hasOwn(updates, "pool_mode") && changesPoolSelection(sp, updates, selectionRef.current)) {
+        sp.delete("pool_mode");
+        setPoolMode("existing");
+      }
       for (const [k, v] of Object.entries(updates)) {
         if (v && v !== "default" && v !== recommended) sp.set(k, v);
         else sp.delete(k);
@@ -1482,7 +1497,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
       // a link naming a preset names its strategy too, or reloading it can
       // land on another strategy (and that strategy's default preset).
       if (sp.get("preset") && !sp.get("strategy")) {
-        const s = updates.strategy || activeStrategyRef.current;
+        const s = updates.strategy || selectionRef.current.strategy;
         if (s) sp.set("strategy", s);
       }
       const qs = sp.toString();
@@ -2745,7 +2760,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
               clientPortHint={clientPort}
               placeholders={placeholdersInUse}
               poolLayout={poolLayout}
-              endpoints={poolLayout ? poolInputs : endpoints}
+              endpoints={poolLayout ? siteBindings[presetPick] || {} : endpoints}
               onChange={updateEndpoint}
               onApplyBindings={(values) => {
                 try {
@@ -2774,6 +2789,10 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
               benchCmd={benchCmd}
               statusHeader={statusHeader}
               onRankChange={setPdRank}
+              onPoolModeChange={(mode) => {
+                setPoolMode(mode);
+                syncUrl({ pool_mode: mode, preset: selectedPreset });
+              }}
               installMode={effectiveInstallMode}
               dockerMeta={dockerMeta}
               configSummary={configSummary}
@@ -4688,14 +4707,13 @@ function PoolStepPick({ label, value, options, onChange, hint }) {
   );
 }
 
-function PdClusterBlock({ result, verifyCmd, benchCmd, statusHeader, onRankChange, installMode, dockerMeta, configSummary, endpointsControls, commandNote, onCopy }) {
+function PdClusterBlock({ result, verifyCmd, benchCmd, statusHeader, onRankChange, onPoolModeChange, installMode, dockerMeta, configSummary, endpointsControls, commandNote, onCopy }) {
   // Tabs: Prefill · Decode · Router.
   // Each pool (prefill/decode) now carries its own `nodes`, `parallelism`,
   // `dpSize`, `poolGpus` meta — rendered above the command so the reader
   // knows the pool's topology and which node's distinct command is selected.
   const layout = result.pdLaunch;
-  const groups = layout && poolLaunchGroups(layout, result.prefill, result.decode, result.router);
-  const firstRole = groups?.[0].processes[0].role || "prefill";
+  const stages = layout && poolStageTabs(layout, result);
   // A pool preset can precede its workers with containers, pool configuration
   // files and a pool service. They become the first numbered steps.
   const containerHosts = useMemo(() => (attachPoolContainers(layout, dockerMeta, dockerMetaForDevices)?.steps?.container?.hosts || [])
@@ -4706,9 +4724,10 @@ function PdClusterBlock({ result, verifyCmd, benchCmd, statusHeader, onRankChang
   const [configId, setConfigId] = useState("");
   const [serviceId, setServiceId] = useState("");
   const containerHost = containerHosts.find((host) => host.host === containerHostId) || containerHosts[0];
-  const config = poolConfig.find((step) => step.id === configId) || poolConfig[0];
+  const configKey = (step) => step.host + ":" + step.id;
+  const config = poolConfig.find((step) => configKey(step) === configId) || poolConfig[0];
   const service = poolService.find((step) => step.id === serviceId) || poolService[0];
-  const [tab, setTab] = useState(firstRole);
+  const [tab, setTab] = useState("");
   const [processId, setProcessId] = useState("");
   const isDynamo = result.orchestrator === "dynamo";
   const isSmg = result.orchestrator === "smg";
@@ -4735,14 +4754,14 @@ function PdClusterBlock({ result, verifyCmd, benchCmd, statusHeader, onRankChang
   // With Mooncake composed in, the tabs become a real launch sequence
   // (config → master → (store) → pools → router), so they get step numbers.
   // Plain PD keeps unnumbered tabs — prefill/decode have no strict order.
-  const tabs = [
+  const preparation = [
     ...(containerHost ? [{
       id: "pool_container", label: "Container", command: containerHost.command, env: {},
       description: `Run on host ${containerHost.host} before the other steps. The remaining steps run inside this container.`,
     }] : []),
     ...(config ? [{
       id: "pool_config", label: "Pool Config", command: config.command, env: {},
-      description: `Run inside the container on ${config.hosts.join(", ")}. The worker steps read this file.`,
+      description: `Run inside the container on ${config.host}.`,
     }] : []),
     ...(service ? [{
       id: "pool_service", label: "Pool Service", command: service.command, env: {},
@@ -4757,24 +4776,27 @@ function PdClusterBlock({ result, verifyCmd, benchCmd, statusHeader, onRankChang
     ...(mc?.store ? [{ id: "mc_store", label: "Mooncake Store", command: mc.store.command, env: {}, description: mc.store.description }] : []),
     // Dynamo: the etcd control plane comes first in the sequence.
     ...(isDynamo && result.infra ? [{ id: "dyn_infra", label: result.infra.label, command: result.infra.command, env: {}, description: result.infra.description }] : []),
+  ];
+  const launch = stages || [
     { id: "prefill", label: "Prefill", command: wrap(result.prefill), env: result.prefill.env, meta: result.prefill },
     { id: "decode", label: "Decode", command: wrap(result.decode), env: result.decode.env, meta: result.decode },
     { id: "router", label: result.router.label || "Router", command: routerDocker || result.router.command, env: result.router.env || {}, install: routerDocker ? null : result.router.install, isRouter: true },
     ...(result.registration ? [{ id: "registration", ...result.registration, env: {}, isRouter: true }] : []),
-  ].map((t, i) => (mc || isDynamo || isSmg || layout ? { ...t, step: i + 1 } : t));
+  ];
+  const tabs = [...preparation, ...launch].map((item, index) => mc || isDynamo || isSmg || layout
+    ? { ...item, step: item.stageIndex == null ? index + 1 : preparation.length + item.stageIndex + 1 }
+    : item);
   // When Mooncake is toggled on/off, jump to the leftmost tab so the launch
   // sequence reads left to right (same behavior as SingleCommandBlock's
   // companion tabs).
-  const hasMc = !!mc;
-  const hasPoolSteps = !!(containerHost || config || service);
+  const firstTab = tabs[0].id;
   useEffect(() => {
-    setTab(hasMc ? "mc_config" : isDynamo && result.infra ? "dyn_infra" : hasPoolSteps ? tabs[0].id : firstRole);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hasMc, isDynamo, isSmg, firstRole, hasPoolSteps]);
+    setTab(firstTab);
+  }, [firstTab, isDynamo, isSmg]);
   const active = tabs.find((t) => t.id === tab) || tabs[0];
-  const instances = layout && active.meta?.instances;
+  const stageNode = active.nodes?.find((node) => node.host === active.meta.host) || active.nodes?.[0];
+  const instances = stageNode?.instances;
   const instance = instances?.find((p) => p.id === processId) || instances?.[0];
-  const startHint = groups?.find(({ processes }) => processes.some((p) => p.id === (instance?.id || "proxy")))?.hint;
   // Docker mode folds env into `-e` flags inside `docker run` for prefill /
   // decode, so no prelude there. Router (and pip mode) keep the export-style
   // env lines (the SMG container command needs no environment prelude).
@@ -4821,7 +4843,7 @@ function PdClusterBlock({ result, verifyCmd, benchCmd, statusHeader, onRankChang
       {layout && (instance || active.isRouter) && (
         <div className="px-4 pt-3 text-[11px] text-[var(--command-fg)]/55 font-mono leading-snug">
           # {instance ? `${instance.host} · ${instance.id} · ${poolInstanceDescription(instance)}` : `Proxy · ${result.router.host}:${result.router.port}`}
-          {startHint && <> · {startHint}</>}
+          {active.hint && <> · {active.hint}</>}
         </div>
       )}
       {!layout && !active.isRouter && active.meta && (
@@ -4839,7 +4861,12 @@ function PdClusterBlock({ result, verifyCmd, benchCmd, statusHeader, onRankChang
           )}
         </div>
       )}
-      {!active.isRouter && active.meta?.nodes > 1 && onRankChange && (
+      {stageNode && (
+        <PoolStepPick label="Host" value={stageNode.host}
+          options={active.nodes.map((node) => ({ key: node.host, name: node.host }))}
+          onChange={(host) => onRankChange(active.role, active.nodes.find((node) => node.host === host).node_rank)} />
+      )}
+      {!layout && !active.isRouter && active.meta?.nodes > 1 && onRankChange && (
         <div className="px-4 pt-2 pb-0 flex items-center gap-2 text-[11px] text-[var(--command-fg)]/70 flex-wrap">
           <span className="font-mono uppercase tracking-wider text-[var(--command-fg)]/50">node</span>
           {/* Display node index is 1-based; the emitted rank flag stays 0-based
@@ -4857,9 +4884,7 @@ function PdClusterBlock({ result, verifyCmd, benchCmd, statusHeader, onRankChang
             }}
             className="w-14 px-2 py-0.5 text-xs font-mono tabular-nums rounded border border-[var(--command-fg)]/20 bg-transparent text-[var(--command-fg)] focus:outline-none focus:border-vllm-blue/60"
           />
-          {layout ? (
-            <span className="text-[var(--command-fg)]/40">of {active.meta.nodes} · {active.meta.host}</span>
-          ) : active.meta.parallelism === "dep" ? (
+          {active.meta.parallelism === "dep" ? (
             <>
               <span className="text-[var(--command-fg)]/40">
                 of 1..{active.meta.nodes} · start_rank = {active.meta.startRank}
@@ -4883,15 +4908,19 @@ function PdClusterBlock({ result, verifyCmd, benchCmd, statusHeader, onRankChang
           options={containerHosts.map((host) => ({ key: host.host, name: host.host }))}
           hint={`Start one container on each of the ${containerHosts.length} hosts.`} />
       )}
+      {["pool_container", "pool_config"].includes(active.id) && layout?.can_create_pool && (
+        <PoolStepPick label="Pool" value={layout.pool_mode} onChange={onPoolModeChange}
+          options={[{ key: "existing", name: "Use existing pool" }, { key: "new", name: "Prepare new pool" }]} />
+      )}
       {active.id === "pool_config" && (
-        <PoolStepPick label="File" value={config?.id} onChange={setConfigId}
-          options={poolConfig.map((step) => ({ key: step.id, name: step.label }))}
-          hint="Write each file on every host listed above." />
+        <PoolStepPick label="File" value={configKey(config)} onChange={setConfigId}
+          options={poolConfig.map((step) => ({ key: configKey(step), name: step.label + " · " + step.host }))}
+          hint="Run each command on its named host." />
       )}
       {active.id === "pool_service" && (
         <PoolStepPick label="Service" value={service?.id} onChange={setServiceId}
-          options={poolService.map((step) => ({ key: step.id, name: step.label }))}
-          hint="Start each service on the host listed above." />
+          options={poolService.map((step) => ({ key: step.id, name: step.label + " · " + step.host }))}
+          hint="Run inside the container on the named host." />
       )}
       {instances?.length > 1 && (
         <label className="flex items-center gap-2 px-4 pt-2 text-[11px] text-[var(--command-fg)]/70">
@@ -4911,6 +4940,11 @@ function PdClusterBlock({ result, verifyCmd, benchCmd, statusHeader, onRankChang
       )}
       {instance?.preflight_command && <PoolStartupCheck key={instance.id} command={instance.preflight_command} />}
       <CommandBody command={instance?.launch_command || instance?.command || active.command} />
+      {!!active.waits?.length && (
+        <div className="px-4 pb-3 text-[11px] text-[var(--command-fg)]/70 font-mono leading-snug">
+          {active.waits.join(" ")}
+        </div>
+      )}
     </div>
   );
 }

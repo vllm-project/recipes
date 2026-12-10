@@ -353,6 +353,7 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
           unset_env: { type: "array", uniqueItems: true, items: { type: "string", pattern: "^[A-Za-z_][A-Za-z0-9_]*$" } },
           container: obj({
             host_prep: { type: "string", description: "Run on the host before docker run" },
+            reuse_host_prep: { type: "string", description: "Read-only host checks when connecting to an existing Memcache pool" },
             note: { type: "string" },
             name: { type: "string", minLength: 1 },
             shm_size: { type: "string", pattern: "^[0-9]+[kKmMgG]?[bB]?$" },
@@ -366,6 +367,7 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
             roles: { type: "array", minItems: 1, uniqueItems: true, items: { enum: ["prefill", "decode"] } },
             path: { type: "string", minLength: 1 }, default: { type: "string", minLength: 1 }, note: { type: "string" },
             content: { type: ["object", "array"] }, text: { type: "string" },
+            memcache_template: { enum: ["mmc-meta.conf", "mmc-local.conf"], description: "Image template for new pools; text lists the INI overrides" },
           }, { required: ["id", "path"] }) },
           pool_service: { type: "array", minItems: 1, items: obj({
             id: stepId, label: { type: "string" }, host: id, description: { type: "string" }, note: { type: "string" },

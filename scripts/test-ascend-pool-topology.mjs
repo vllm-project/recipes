@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { resolveCommand } from "../src/lib/command-synthesis.js";
-import { poolLaunchGroups } from "../src/lib/pool-stage-view.js";
+import { poolLaunchGroups, poolStageTabs } from "../src/lib/pool-stage-view.js";
 import { resolveSelection } from "../src/lib/recipe-render.js";
+import { selectionMarkdown } from "../src/lib/recipe-markdown.js";
 import { validatePresets } from "../src/lib/recipe-presets.js";
 import { loadStrategies } from "../src/lib/strategies.js";
 import { loadTaxonomy } from "../src/lib/taxonomy.js";
 import { ascendPdRecipe } from "./fixtures/ascend-pd.mjs";
+import { memcachePdPreset } from "./fixtures/ascend-pool.mjs";
 
 const taxonomy = loadTaxonomy();
 const strategies = loadStrategies();
@@ -51,7 +53,7 @@ function direct(recipe, inputs = {}) {
 }
 
 // MiniMax-M3.1-Flash §5.4 A3: one Prefill host and four TP4 Decode engines on each of two hosts.
-test("MiniMax pool ranks select physical hosts independently of the engine count", () => {
+function miniMaxRecipe() {
   const recipe = ascendPdRecipe();
   const hardware = "ascend_910c";
   recipe.meta.hardware = { [hardware]: "supported" };
@@ -71,7 +73,12 @@ test("MiniMax pool ranks select physical hosts independently of the engine count
       devices: mask(4).map((i) => i + 4 * (rank % 4)), http_port: 19200 + rank, lookup_id: 37100 + rank,
     })) },
   };
-  const query = new URLSearchParams({ hardware, preset: "ascend_pd" });
+  return recipe;
+}
+
+test("MiniMax pool ranks select physical hosts independently of the engine count", () => {
+  const recipe = miniMaxRecipe();
+  const query = new URLSearchParams({ hardware: "ascend_910c", preset: "ascend_pd" });
   for (const [rank, expectedHost] of [[0, "d1"], [1, "d2"], [99, "d2"]]) {
     query.set("decode_rank", String(rank));
     const { selection, rendering } = resolveSelection(recipe, query, strategies, taxonomy);
@@ -82,6 +89,80 @@ test("MiniMax pool ranks select physical hosts independently of the engine count
       assert.equal(adjusted.used, 1);
       assert.match(adjusted.reason, /decode host rank.*0 to 1/);
     } else assert.equal(adjusted, undefined);
+  }
+});
+
+// Compare the interactive stage tabs and each copyable instance to the
+// complete JSON rendering and the exact order of the Markdown code blocks.
+function stageView(recipe) {
+  const preset = recipe.presets.ascend_pd;
+  const resolved = resolveSelection(recipe, new URLSearchParams({ hardware: preset.hardware, preset: "ascend_pd" }), strategies, taxonomy);
+  const r = resolved.rendering;
+  assert.deepEqual(r.pd_launch.stages, preset.pd_launch.stages);
+  const tabs = poolStageTabs(r.pd_launch, r);
+  const page = "https://recipes.vllm.ai/test/Ascend-PD";
+  const md = selectionMarkdown(recipe, resolved, { taxonomy, strategies, urls: { page, json: page + ".json" } });
+  const serve = md.split("## Serve\n")[1].split("\n## ")[0];
+  const scripts = tabs.flatMap((tab) => tab.isRouter ? [tab.command] : tab.nodes.flatMap((node) => node.instances.map((p) => p.command)));
+  assert.deepEqual(Array.from(serve.matchAll(/^```bash\n([\s\S]+?)\n```$/gm), (match) => match[1]), scripts);
+  return { tabs, serve };
+}
+
+test("MiniMax A3 splits Decode by startup stage and waits before the next host", () => {
+  const recipe = miniMaxRecipe(), preset = recipe.presets.ascend_pd;
+  const ids = preset.roles.decode.instances.map((worker) => worker.id);
+  preset.pd_launch.stages = [
+    { start: ids.slice(0, 4), wait: { instance: ids[0], log_contains: "Started DP Coordinator process" } },
+    { start: ids.slice(4), wait: { http_ready: ids } },
+    { start: ["p"], wait: "http_ready" }, { start: ["proxy"] },
+  ];
+  const { tabs, serve } = stageView(recipe);
+  assert.deepEqual(tabs.map((t) => [t.stageIndex, t.label]), [
+    [0, "Decode · d1"], [1, "Decode · d2"], [2, "Prefill"], [3, "Ascend Router"],
+  ]);
+  for (const [i, tab] of tabs.slice(0, 2).entries()) {
+    assert.equal(tab.nodes.length, 1);
+    assert.deepEqual(tab.nodes[0].instances.map((p) => p.id), ids.slice(i * 4, i * 4 + 4));
+  }
+  assert.match(serve, /on d1[\s\S]+Started DP Coordinator process[\s\S]+on d2[\s\S]+Wait for the decode HTTP endpoints[\s\S]+### Prefill/);
+  assert.match(tabs[0].waits[0], /worker0.*Started DP Coordinator process/);
+});
+
+test("MiniMax 950DT starts both Decode hosts together before Prefill", () => {
+  const recipe = miniMaxRecipe(), preset = recipe.presets.ascend_pd;
+  preset.hardware = "ascend_950dt_8x";
+  recipe.meta.hardware = { [preset.hardware]: "supported" };
+  recipe.variants.default.supported_hardware = [preset.hardware];
+  preset.roles.prefill.pp = 2;
+  preset.roles.prefill.instances[0].devices = mask(8);
+  preset.roles.decode.rank_arg = "start_rank";
+  preset.roles.decode.instances = ["d1", "d2"].map((id, i) => ({
+    id, host: id, devices: mask(8), local_dp: 2, dp_start: i * 2, http_port: 31060, lookup_id: 37100 + i * 2,
+  }));
+  preset.pd_launch.stages = [{ start: ["d1", "d2"], wait: "http_ready" }, { start: ["p"], wait: "http_ready" }, { start: ["proxy"] }];
+  const { tabs } = stageView(recipe);
+  assert.deepEqual(tabs.map((t) => [t.stageIndex, t.role]), [[0, "decode"], [1, "prefill"], [2, "proxy"]]);
+  assert.deepEqual(tabs[0].nodes.map((n) => n.host), ["d1", "d2"]);
+  assert.match(tabs[0].hint, /decode workers.*together/);
+});
+
+test("Qwen A2 gives Prefill and Decode the same step on separate hosts", () => {
+  const recipe = ascendPdRecipe(), preset = memcachePdPreset(true);
+  recipe.presets.ascend_pd = preset;
+  preset.hardware = "ascend_910b";
+  recipe.meta.hardware = { [preset.hardware]: "supported" };
+  recipe.variants.default.supported_hardware = [preset.hardware];
+  preset.pd_launch.hosts = ["p", "d"];
+  preset.pd_launch.proxy.host = "p";
+  preset.roles.prefill.instances[0].host = "p";
+  preset.roles.decode.instances[0].host = "d";
+  preset.pd_launch.stages = [{ start: ["p", "d"], wait: "http_ready" }, { start: ["proxy"] }];
+  const { tabs } = stageView(recipe);
+  assert.deepEqual(tabs.map((t) => [t.stageIndex, t.role]), [[0, "prefill"], [0, "decode"], [1, "proxy"]]);
+  for (const [tab, host] of [[tabs[0], "p"], [tabs[1], "d"]]) {
+    assert.equal(tab.nodes[0].host, host);
+    assert.match(tab.hint, /prefill and decode workers.*together/);
+    assert.match(tab.waits[0], /prefill and decode HTTP endpoints/);
   }
 });
 
@@ -117,8 +198,8 @@ test("Kimi A3 model-parallel Prefill spans four hosts; only the leader enters th
   ]);
   const groups = poolLaunchGroups(rendering.pd_launch, prefill, decode, rendering.router);
   assert.equal(groups[0].processes.length, 4);
-  assert.match(groups[1].hint, /prefill \(p0\)/);
-  assert.doesNotMatch(groups[1].hint, /p[123]/);
+  assert.match(groups[0].waits[0], /prefill \(p0\)/);
+  assert.doesNotMatch(groups[0].waits[0], /p[123]/);
 });
 
 // Kimi-K3.1-Pro §5.3.5: TP1/PP4 Prefill reuses the PCP ranks for DCP.
@@ -240,7 +321,7 @@ test("internal DP serves only the head; native multi-port serves each local rank
   assert.ok(a.includes("--data-parallel-multi-port-external-lb"));
   assert.equal(option(a, "--data-parallel-start-rank"), "4");
   const groups = poolLaunchGroups(result.pdLaunch, result.prefill, result.decode, result.router);
-  assert.match(groups.at(-1).hint, /decode HTTP endpoints/);
+  assert.match(groups.at(-2).waits[0], /decode HTTP endpoints/);
 });
 
 test("invalid groups, actual endpoint readiness, DCP, and proxy bind fail before launch", () => {

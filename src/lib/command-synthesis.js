@@ -1,3 +1,4 @@
+import { ascendDockerArgv, ascendDockerFlags } from "./ascend-docker.js";
 import { reserveTransferPorts } from "./transfer-ports.js";
 import { supportsDcpSize } from "./context-parallel.js";
 import { poolInstanceFlags, poolRoleMeta, renderAscendPoolLaunch, renderSingleEnginePool, singleEnginePoolConnector, validateSingleEnginePool, verifyPoolInstanceFlags } from "./ascend-pool-launch.js";
@@ -1255,47 +1256,6 @@ export function pickDefaultHardware(hwProfiles, variant, recipe) {
 // Exact variant+hardware overrides may also set
 //   variants.<key>.hardware_overrides.<hw_id>.docker_image
 //
-// Host paths every Ascend container needs. `/usr/local/Ascend/driver` goes in
-// whole rather than as the `lib64` + `version.info` pair the older A2/A3
-// guides use: 950-class drivers keep the HCCL topology descriptors under
-// `driver/topo`, and without them `hcclCommInitRootInfoConfig` rejects the
-// communicator with EI0014 before the first forward pass.
-const ASCEND_HOST_MOUNTS = [
-  "/usr/local/Ascend/driver:/usr/local/Ascend/driver",
-  "/etc/ascend_install.info:/etc/ascend_install.info",
-  "/usr/local/dcmi:/usr/local/dcmi",
-  "/usr/local/bin/npu-smi:/usr/local/bin/npu-smi",
-];
-
-// Ascend has no `--gpus`-style flag: each NPU is its own `/dev/davinci<N>`
-// node, and `davinci_manager` plus `hisi_hdc` carry device management and the
-// host-device channel.
-function ascendDeviceNodes(deviceCount, ids = Array.from({ length: deviceCount }, (_, i) => i)) {
-  return [
-    ...ids.map((id) => `/dev/davinci${id}`),
-    "/dev/davinci_manager",
-    "/dev/hisi_hdc",
-  ];
-}
-
-// Four devices per line keeps a 16-NPU node readable without wrapping.
-function ascendDockerFlags(deviceCount, ids) {
-  const devices = ascendDeviceNodes(deviceCount, ids).map((node) => `--device ${node}`);
-  const lines = [];
-  for (let i = 0; i < devices.length; i += 4) {
-    lines.push(devices.slice(i, i + 4).join(" "));
-  }
-  lines.push(...ASCEND_HOST_MOUNTS.map((mount) => `-v ${mount}`));
-  return lines.join(" \\\n  ");
-}
-
-function ascendDockerArgv(deviceCount, ids) {
-  const argv = [];
-  for (const node of ascendDeviceNodes(deviceCount, ids)) argv.push("--device", node);
-  for (const mount of ASCEND_HOST_MOUNTS) argv.push("-v", mount);
-  return argv;
-}
-
 // vLLM's last CUDA 12.9 build is v0.32.0: from the 0.33.0 cycle on, release
 // images, nightly images (`cu129-nightly` stopped updating) and the nightly
 // wheel index (`/nightly/cu129`) are CUDA 13 (cu130) only.

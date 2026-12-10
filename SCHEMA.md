@@ -863,6 +863,15 @@ existing defaults.
 
 - Use `pd_launch.setup_url` to link to the model tutorial's pool prerequisites.
   The KV Offload row and Markdown use the backend's `docs_url` when the preset omits this link.
+- A Memcache preset with preparation steps defaults to `pool_mode=existing`. Each Store worker's
+  approved LocalService file is checked read-only, including the explicit `ubsio.standalone.force_new_disk=false`
+  requirement for SSD reuse. Pool Service checks the MetaService and ConfigStore addresses read from those files.
+  Use `container.reuse_host_prep` for read-only checks of the approved directory and devices on the host.
+- To offer `pool_mode=new`, give every `pool_config` entry a `memcache_template` of `mmc-meta.conf` or
+  `mmc-local.conf` and list only the INI overrides as `text`. Pool Config loads the complete template from the
+  installed `memcache_hybrid/config` directory (or the operator's `MEMCACHE_TEMPLATE_DIR`), updates those keys,
+  and creates a fresh file at `path`. Existing files are preserved. Link first-time SSD provisioning in the
+  model tutorial. The selected mode applies to the page, Copy page and its Markdown and JSON links.
 - `pd_launch.hosts` lists the physical host IDs. A host may serve both roles.
   `proxy.host` selects the host that runs the proxy. `proxy.bind` selects its
   listening interface, e.g. `$HOST_P0` for host ID `p0`, and defaults to
@@ -927,7 +936,9 @@ existing defaults.
   `wait: http_ready` specifies which serving instances need to be ready.
   Use `wait: {http_ready: [d1, d2]}` for named services or
   `wait: {instance: d1, log_contains: "Started DP Coordinator process"}`
-  for a coordinator prerequisite.
+  for a coordinator prerequisite. Processes in one `start` list share a
+  step number. The corresponding tabs offer only the hosts and processes
+  in that stage, with its readiness condition after the launch command.
 
 A preset can also declare the three steps that precede its workers. The page
 then numbers its tabs from left to right: Container, Pool Config, Pool
@@ -939,14 +950,20 @@ proxy steps are shown.
   preset adds what pooling needs on top. `volumes` are extra `-v` mounts,
   `devices` are extra `--device` mappings such as a dedicated SSD, and
   `passthrough_env` passes `-e NAME` with the value from the host shell.
+  Hardware, pool and model-cache mounts share one destination map. Identical
+  mounts appear once. Conflicting sources or permissions for a destination
+  report the host and both declarations.
   `shm_size` or `ipc: host` replaces the hardware default, and `host_prep`
   runs on the host first, for example to create the SSD directory. `note`
   renders as comment lines.
 - `pd_launch.pool_config` lists files to write inside the containers. Each
   entry has an `id`, a `path` that names the environment variable the workers
   read (`$MOONCAKE_CONFIG_PATH` or `${MEMCACHE_CONFIG_DIR}/mmc-meta.conf`),
-  and either `content` (JSON) or `text` (verbatim). `roles` limits the file to
-  the hosts of those roles. `default` supplies a `:-` default when the path is
+  and either `content` (JSON) or `text` (verbatim, or key/value overrides when
+  `memcache_template` is set). `roles` limits the file to
+  the hosts of those roles. Each selected host gets its own command using its
+  local path and values. Co-located roles can share a file when their
+  configurations agree. `default` supplies a `:-` default when the path is
   a single variable; workers on the same hosts then export that default too.
   Any other variable that is still unset stops the step instead of writing an
   empty address into the file.
