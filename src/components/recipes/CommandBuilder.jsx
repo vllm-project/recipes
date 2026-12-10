@@ -12,7 +12,7 @@ import { hubPipInstall, maxVersion, resolveInstall, nvidiaNightlyPipInstall, isF
 import { envToExports } from "@/lib/env-format";
 import { resolveOmniTasks, resolveOmniTaskForHardware } from "@/lib/omni-tasks";
 import { effectivePreset, matchingPresets, presetPoints, presetSelect, resolvePresetKey, withPreset } from "@/lib/recipe-presets";
-import { pdInstanceIndex } from "@/lib/selection-params";
+import { applyBuilderQueryUpdates, pdInstanceIndex } from "@/lib/selection-params";
 import { pdInstanceTransfer, pdNodeHost } from "@/lib/pd-instances";
 import { selectPdDecode } from "@/lib/pd-decode-selection";
 import ShellCode from "@/components/recipes/ShellCode";
@@ -1417,9 +1417,10 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
   const syncUrl = useCallback(
     (updates) => {
       const sp = new URLSearchParams(pendingQs.current ?? searchParams.toString());
-      for (const [k, v] of Object.entries(updates)) {
-        if (v && v !== "default" && v !== recommended) sp.set(k, v);
-        else sp.delete(k);
+      if (applyBuilderQueryUpdates(sp, updates, recommended)) {
+        setPdInstancePicks({});
+        setPdPrefillRank(0);
+        setPdDecodeRank(0);
       }
       // A preset belongs to one strategy, and the recommended strategy (which
       // the URL otherwise omits) depends on the node count a preset may set:
@@ -3477,7 +3478,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
                 )}
                 <span className="text-xs text-muted-foreground tabular-nums">
                   {sharedNode ? <>1 shared node · <code>{effectiveEndpoints.PD_WORKER_HOST || "$PD_WORKER_HOST"}</code></> : <>
-                    total {prefillTotalNodes * prefillPerNode + decodeTotalNodes * decodePerNode} {pdHasInstances && dockerMeta.isNpu ? "NPUs" : "GPUs"}
+                    total {prefillTotalNodes * prefillPerNode + decodeTotalNodes * decodePerNode} {dockerMeta.isNpu ? "NPUs" : "GPUs"}
                     · {pdTotalNodes} node{pdTotalNodes === 1 ? "" : "s"}
                   </>}
                 </span>
@@ -4565,7 +4566,7 @@ function PdClusterBlock({ result, verifyCmd, benchCmd, statusHeader, onRankChang
   // image; vllm-router keeps its pip command and install hint.
   const routerDocker = isDocker && result.router.dockerCommand;
   const quoteWorkerEnv = !!(result.prefill.instanceCount || result.decode.instanceCount);
-  const deviceUnit = quoteWorkerEnv && dockerMeta.isNpu ? "NPU" : "GPU";
+  const deviceUnit = dockerMeta.isNpu ? "NPU" : "GPU";
   const wrap = ({ command, env, devices }) =>
     isDocker
       ? buildDockerRun({ ...dockerMetaForDevices(dockerMeta, devices), command, env, quoteEnv: quoteWorkerEnv, setupCommand: result.workerDockerSetup,

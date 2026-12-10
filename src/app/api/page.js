@@ -67,8 +67,8 @@ The catalog defaults to \`MooncakeConnectorV2\` with pool-size placeholders.
 Recipes can override the implementation and settings through existing named preset
 \`json_args\` edits, including when KV offload is composed; there is no name allowlist.
 
-PD renderings include \`prefill.node_commands[]\` and \`decode.node_commands[]\`, with every node's
-\`node_rank\`, \`command\`, \`argv\`, \`env\`, and Docker equivalents. Run each on its named node;
+For a PD role without an instance list, \`node_commands[]\` covers every node in that role.
+Each entry includes \`node_rank\`, \`command\`, \`argv\`, \`env\`, and Docker equivalents. Run each on its named node;
 the singular role \`command\` remains the node selected by \`prefill_rank\` / \`decode_rank\`.
 A PD rendering with \`shared_node: true\` uses one physical host (\`node_count: 1\`).
 Run both role commands on \`$PD_WORKER_HOST\`. Each role's \`devices\` array lists
@@ -76,7 +76,7 @@ its local devices, and each role has one entry in \`node_commands[]\` at rank ze
 A dedicated role can also publish a \`devices\` array when its preset selects
 specific devices. The IDs apply in order on every node in that role's pool.
 For a role declaring independent instances,
-\`instances[].node_commands[]\` contains all launches, while role-level \`node_commands[]\`
+\`instances[].node_commands[]\` contains all launches for that role, while role-level \`node_commands[]\`
 contains the selected instance's launches.
 
 ## Static files

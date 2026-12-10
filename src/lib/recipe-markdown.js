@@ -343,7 +343,10 @@ export function selectionMarkdown(recipe, resolved, { strategies, taxonomy, urls
     `Configuration: ${configLine(recipe, resolved, strategies)}`,
     "",
     ...(selection.adjusted?.length ? [
-      ...selection.adjusted.map((a) => `> **Note:** requested \`${a.param}=${a.requested}\` is ${a.reason}; rendered \`${a.used}\` instead.`),
+      ...selection.adjusted.map(({ param, requested, reason, used }) => {
+        const replacement = used == null ? "." : `; rendered \`${used}\` instead.`;
+        return `> **Note:** requested \`${param}=${requested}\` is ${reason}${replacement}`;
+      }),
       "",
     ] : []),
     `- Interactive page: ${urls.page}`,

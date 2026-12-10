@@ -17,7 +17,8 @@ function primaryCommand(r) {
 
 export function CommandFallback({ hfId, summary, rendering }) {
   const command = primaryCommand(rendering);
-  const env = envToExports(rendering?.prefill?.env ?? rendering?.env);
+  const hasInstances = !!(rendering?.prefill?.instances || rendering?.decode?.instances);
+  const env = envToExports(rendering?.prefill?.env ?? rendering?.env, hasInstances);
   return (
     <div className="rounded-2xl border border-border overflow-hidden bg-[var(--command-bg)]">
       <div className="px-4 pt-3 text-xs text-muted-foreground">

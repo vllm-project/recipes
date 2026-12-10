@@ -11,26 +11,30 @@ export function isEnvPassthrough(key, value) {
 // The renderer's own address placeholders. Inside a quoted value (a
 // connector's JSON naming the router or this node) they are spliced out of the
 // single quotes so bash still expands them; any other `$` stays literal.
-const ADDRESS_PLACEHOLDER = /(\$(?:ROUTER_HOST|ROUTER_PORT|HEAD_IP|PD_WORKER_HOST|(?:PREFILL|DECODE)_NODE_\d+)(?![A-Za-z0-9_]))/;
+const ADDRESS_NAME = "(?:ROUTER_HOST|ROUTER_PORT|HEAD_IP|PD_WORKER_HOST|(?:PREFILL|DECODE)_NODE_\\d+)";
+const ADDRESS_PLACEHOLDER = new RegExp("(\\$" + ADDRESS_NAME + "(?![A-Za-z0-9_])|\\$\\{" + ADDRESS_NAME + "\\})");
+const ENV_REFERENCE = /(\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*)/;
 
-export function shellQuote(s) {
-  if (typeof s !== "string" || s.length === 0) return s;
-  // Bare $VAR references must stay unquoted so bash expands them at runtime.
-  if (/^\$[A-Z_][A-Z0-9_]*$/.test(s)) return s;
+function quoteWithReferences(s, references) {
+  if (!s) return "''";
   if (/^[A-Za-z0-9_./=:@,+%-]+$/.test(s)) return s;
   const quote = (x) => `'${x.replace(/'/g, "'\\''")}'`;
-  return s.split(ADDRESS_PLACEHOLDER)
+  return s.split(references)
     .map((part, i) => (i % 2 ? `"${part}"` : quote(part)))
     .filter((part) => part !== "''")
     .join("");
 }
 
-// A standalone recipe variable (e.g. $NIC_NAME) expands as one shell word,
-// even in Docker's "-e KEY=value". JSON and other data retain their quoting.
+export function shellQuote(s) {
+  if (typeof s !== "string" || s.length === 0) return s;
+  if (/^\$[A-Z_][A-Z0-9_]*$/.test(s)) return s;
+  return quoteWithReferences(s, ADDRESS_PLACEHOLDER);
+}
+
+// For env assignments, expand named references inside the value while keeping
+// the result a single shell word. All other shell syntax stays quoted.
 export function shellEnvValue(value) {
-  const text = String(value);
-  if (/^\$[A-Z_][A-Z0-9_]*$/.test(text)) return `"${text}"`;
-  return shellQuote(text) || "''";
+  return quoteWithReferences(String(value), ENV_REFERENCE);
 }
 
 export function envToExports(env, quoteEnv = false) {

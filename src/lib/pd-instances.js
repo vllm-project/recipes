@@ -55,7 +55,12 @@ export function validatePdInstanceDelta(delta) {
     return layoutFlags.has(key) || (/^--(?:no-)?data-parallel-/.test(key) && key !== "--data-parallel-rpc-port");
   };
   for (const field of ["args", "remove_args"]) {
-    for (const token of delta[field] || []) {
+    if (delta[field] === undefined) continue;
+    if (!Array.isArray(delta[field]) || delta[field].some((token) => typeof token !== "string")) {
+      errors.push(`${field}: expected an array of strings`);
+      continue;
+    }
+    for (const token of delta[field]) {
       if (restricted(token)) errors.push(`${field}: ${token} is owned by the role topology or transfer configuration`);
     }
   }
@@ -77,6 +82,18 @@ export function validatePdInstanceDelta(delta) {
 export function pdNodeHost(role, meta, node) {
   const offset = meta?.currentInstance ? meta.currentInstance * meta.nodes : 0;
   return `$${role.toUpperCase()}_NODE_${offset + node + 1}`;
+}
+
+// Only the current role's NODE_1 is relative to the instance. Retain braces
+// so concatenations such as `${DECODE_NODE_1}suffix` expand the right name.
+const roleHostRefs = {
+  prefill: /\$PREFILL_NODE_1(?![A-Za-z0-9_])|\$\{PREFILL_NODE_1\}/g,
+  decode: /\$DECODE_NODE_1(?![A-Za-z0-9_])|\$\{DECODE_NODE_1\}/g,
+};
+
+export function pdInstanceHostValue(value, role, host) {
+  if (typeof value !== "string" || !value.includes("$")) return value;
+  return value.replace(roleHostRefs[role], (ref) => ref[1] === "{" ? "${" + host.slice(1) + "}" : host);
 }
 
 export function setPdInstanceEngineId(config, role, meta) {

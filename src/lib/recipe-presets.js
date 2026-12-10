@@ -464,9 +464,12 @@ export function validatePresets(recipe, taxonomy, strategyIds, kvStoreIds = [], 
       if (recipe.model?.install?.docker === false && presetImage(d?.image)?.vllm) {
         errors.push(`${at}.image: cannot pin a vLLM image when model.install.docker is false`);
       }
-      for (const f of d?.remove_args || []) {
-        if (!String(f).startsWith("--")) errors.push(`${at}.remove_args: "${f}" is not a --flag`);
-        if ((d.args || []).map(normFlag).includes(normFlag(f))) errors.push(`${at}: ${f} is both added and removed`);
+      if (Array.isArray(d?.remove_args)) {
+        const added = new Set(Array.isArray(d.args) ? d.args.map(normFlag) : []);
+        for (const f of d.remove_args) {
+          if (!String(f).startsWith("--")) errors.push(`${at}.remove_args: "${f}" is not a --flag`);
+          if (added.has(normFlag(f))) errors.push(`${at}: ${f} is both added and removed`);
+        }
       }
       for (const [f, edit] of Object.entries(d?.json_args || {})) {
         if (!f.startsWith("--")) errors.push(`${at}.json_args: "${f}" is not a --flag`);

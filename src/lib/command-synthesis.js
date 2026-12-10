@@ -1,6 +1,6 @@
 import { applyPresetArgOps, effectivePreset, overrideCompanion, toggleOwnedFlags, matchingPresets, presetImage, presetPoints, resolvePresetKey, withPreset } from "./recipe-presets.js";
 import { isEnvPassthrough, shellEnvValue, shellQuote } from "./env-format.js";
-import { pdInstanceTransfer, pdNodeHost, recordPdInstanceTransfer, setPdInstanceEngineId, validatePdInstanceDelta } from "./pd-instances.js";
+import { pdInstanceHostValue, pdInstanceTransfer, pdNodeHost, recordPdInstanceTransfer, setPdInstanceEngineId, validatePdInstanceDelta } from "./pd-instances.js";
 
 /**
  * Core command synthesis: Recipe + Variant + Strategy + Hardware + Features → vllm serve command.
@@ -2693,6 +2693,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
     const ops = recipe._presetOps;
     const instanceMeta = preset?.roles?.[roleOverride]?.instances ? roleMeta(roleOverride, pick) : null;
     const instance = instanceMeta && preset.roles[roleOverride].instances[instanceMeta.currentInstance];
+    const instanceHead = instanceMeta && roleHost(roleOverride, instanceMeta);
     if (hasPdInstances && roleOverride) out = normalizePcpArgs(out, ascendPcpRoleFlags);
     if (ops || instance) {
       const editOnly = toggleOwnedFlags(recipe, taxonomy);
@@ -2763,6 +2764,15 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
         throw new RangeError(`PD ${roleOverride}: --kv-transfer-config must contain a JSON object with a non-empty transfer kv_connector.`);
       }
     }
+    if (instance) {
+      const localHost = roleHost(roleOverride, instanceMeta, instanceMeta.currentNode);
+      out = out.map((arg, i) => {
+        // The transfer config is serialized below, after resolving its engine ID.
+        if (out[i - 1] === "--kv-transfer-config") return arg;
+        const localBind = out[i - 1] === "--host" || (typeof arg === "string" && arg.startsWith("--host="));
+        return pdInstanceHostValue(arg, roleOverride, localBind ? localHost : instanceHead);
+      });
+    }
     if (roleOverride && strategy.deploy_type === "pd_cluster"
         && (assignedDevices || externalDp || nativePdPcp || preset?.roles?.[roleOverride]?.tp != null
           || pdRoleValue(recipe, roleOverride, "pp", hwProfile, hwProfileId) != null
@@ -2792,7 +2802,10 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
       const foreignRank = ["--data-parallel-rank", "--data-parallel-start-rank"].some((flag) => flag !== rankFlag && flags.has(flag));
       if (hasPdInstances) {
         const hostFlag = dep ? "--data-parallel-address" : "--master-addr";
-        if (wrongNodeLayout || foreignRank || ((dep || meta.nodes > 1) && flags.get(hostFlag) !== roleHost(roleOverride, meta))) {
+        const expectedHost = roleHost(roleOverride, meta);
+        const actualHost = flags.get(hostFlag);
+        const matchesHost = actualHost === expectedHost || (instance && actualHost === "${" + expectedHost.slice(1) + "}");
+        if (wrongNodeLayout || foreignRank || ((dep || meta.nodes > 1) && !matchesHost)) {
           throw new RangeError(`PD ${roleOverride}: launch flags conflict with the instance topology or its rendezvous address.`);
         }
       }
@@ -2849,7 +2862,8 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
       const config = rawTransferConfigOf(out);
       setPdInstanceEngineId(config, roleOverride, instanceMeta);
       out = [...out];
-      out[cfgIndex] = JSON.stringify(config);
+      out[cfgIndex] = JSON.stringify(config, (key, value) =>
+        key === "engine_id" ? value : pdInstanceHostValue(value, roleOverride, instanceHead));
     }
     return dynamo ? dynamoParserArgs(dedupeArgs(out), dynamo, parserWarnings) : out;
   }
@@ -3004,10 +3018,11 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
       const mode = hasPdInstances ? pool.parallelism : pdNodes?.[roleOverride]?.parallelism ||
         pdRoleParallelism(recipe, strategy, roleOverride, hwProfile, hwProfileId);
       for (const key of Object.keys(env)) {
-        if (env[key] !== originalHead) continue;
-        const localBind = key === "HCCL_IF_IP" || key === "VLLM_HOST_IP";
+        if (!pool.instanceCount && env[key] !== originalHead) continue;
+        const localBind = key === "HCCL_IF_IP" || key === "VLLM_HOST_IP" || (pool.instanceCount && key === "VLLM_NIXL_SIDE_CHANNEL_HOST");
         const bindToNode = localBind || (mode === "dep" && !(hasPdInstances && key === "MASTER_ADDR"));
-        env[key] = pdNodeHost(roleOverride, pool, bindToNode ? pool.currentNode : 0);
+        const host = pdNodeHost(roleOverride, pool, bindToNode ? pool.currentNode : 0);
+        env[key] = pool.instanceCount ? pdInstanceHostValue(env[key], roleOverride, host) : host;
       }
     }
 

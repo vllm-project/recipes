@@ -665,6 +665,19 @@ const parseIntParam = (v) => {
   return Number.isFinite(n) ? n : null;
 };
 
+function pdNodeCountReason(value, nodes, selectedDevices) {
+  const requested = Number(value);
+  if (!Number.isInteger(requested) || requested < 1) return "not a positive whole number of nodes";
+  if (requested > MAX_NODES) {
+    return `above the ${MAX_NODES}-node URL limit` + (nodes > MAX_NODES ? ` (the pool requires at least ${nodes} nodes)` : "");
+  }
+  if (nodes > requested) {
+    return selectedDevices ? "below the node count needed with the selected devices per node"
+      : "below the node count needed to meet this pool's minimum device count";
+  }
+  return "outside the selected pool layout";
+}
+
 // Resolve a page URL's query into the selection the command builder opens on
 // and render it. Mirrors the builder's initial state — URL param > recipe
 // default — without the viewer's stored preferences, which a shared link must
@@ -882,15 +895,18 @@ export function resolveSelection(recipe, query, strategies, taxonomy) {
   }
   for (const role of ["prefill", "decode"]) {
     const group = rendering?.[role];
-    note(`${role}_instance`, get(`${role}_instance`), group?.current_instance ?? null,
-      group?.instances ? "outside the preset's instance list" : "this selection has no instance list for this role");
-    if (group?.instances) {
+    const instance = pdNodes?.[role]?.instance ?? null;
+    note(`${role}_instance`, get(`${role}_instance`), instance,
+      !pdNodes ? "only available with `strategy=pd_cluster`"
+        : instance == null ? `only available when the preset declares ${role} instances` : "outside the preset's instance list");
+    if (pdNodes && !sharedNode && group?.currentNode != null) {
       pdNodes[role].rank = group.currentNode;
-      note(`${role}_rank`, get(`${role}_rank`), group.currentNode, "outside the selected instance's nodes");
+      note(`${role}_rank`, get(`${role}_rank`), group.currentNode,
+        group.instances ? "outside the selected instance's node ranks" : `outside the ${role} pool's node ranks`);
     }
   }
   if (sharedNode) {
-    const reason = "the preset places both pools on one shared node";
+    const reason = "incompatible with the preset's single shared node";
     note("nodes", get("nodes"), 1, reason);
     for (const role of ["prefill", "decode"]) {
       note(`${role}_nodes`, get(`${role}_nodes`), 1, reason);
@@ -903,8 +919,8 @@ export function resolveSelection(recipe, query, strategies, taxonomy) {
     if (pcpDeployment) note("prefill_mode", get("prefill_mode"), pdNodes.prefill.parallelism, "not supported by the selected Prefill layout");
     for (const role of ["prefill", "decode"]) {
       const usesDevices = selectedDeviceRoles.includes(role);
-      note(`${role}_nodes`, get(`${role}_nodes`), pdNodes[role].nodes, usesDevices
-        ? "the selected devices per node must cover the pool's GPU minimum" : "outside the dedicated pool layout");
+      const requested = get(`${role}_nodes`);
+      note(`${role}_nodes`, requested, pdNodes[role].nodes, pdNodeCountReason(requested, pdNodes[role].nodes, usesDevices));
       if (usesDevices && !pcpDeployment) {
         note(`${role}_mode`, get(`${role}_mode`), pdNodes[role].parallelism, "not supported by the selected devices per node");
       }
@@ -915,11 +931,11 @@ export function resolveSelection(recipe, query, strategies, taxonomy) {
     : "not available for this hardware and strategy");
   note("frontend", get("frontend"), applied.frontend ?? frontend, "not supported by this recipe or variant");
   if (strategy === "pd_cluster" && rendering) note("pd_router", get("pd_router"), applied.pdRouter,
-    rendering.router_unavailable_reason || (instanceTransfer ? "required by the selected instance layout" : pcpDeployment
+    rendering.router_unavailable_reason || (instanceTransfer ? "incompatible with the selected instance layout" : pcpDeployment
       ? "incompatible with the selected PCP deployment" : "not available for this hardware or configuration"));
   if (pcpDeployment || instanceTransfer) {
     note("pd_connector", get("pd_connector"), applied.pdConnector,
-      instanceTransfer ? "required by the selected instance layout" : "incompatible with the selected PCP deployment");
+      instanceTransfer ? "incompatible with the selected instance layout" : "incompatible with the selected PCP deployment");
   } else if (get("pd_connector") === "mooncake_ascend") {
     note("pd_connector", "mooncake_ascend", applied.pdConnector, "requires an active Ascend PD preset and compatible router");
   }

@@ -854,6 +854,56 @@ function instanceNodes(role, count) {
   return role.instances.map((instance) => instance.node_commands);
 }
 
+test("instance workers bind locally and resolve role address templates against their own hosts", () => {
+  for (const nodes of [1, 2]) {
+    const recipe = instanceRecipe(2, 2);
+    const { prefill, decode } = recipe.presets.ascend_pd.roles;
+    prefill.env.CONTROL = "tcp://$PREFILL_NODE_1:9000";
+    prefill.env.VLLM_HOST_IP = "${PREFILL_NODE_1}";
+    decode.nodes = nodes;
+    decode.args = nodes === 1 ? ["--host=$DECODE_NODE_1"] : ["--host", "$DECODE_NODE_1"];
+    decode.args.push("--data-parallel-address", "${DECODE_NODE_1}");
+    Object.assign(decode.env, {
+      MASTER_ADDR: "$DECODE_NODE_1",
+      SIDE_CHANNEL: "tcp://${DECODE_NODE_1}:9100",
+    });
+    decode.json_args["--kv-transfer-config"] = {
+      kv_ip: "$DECODE_NODE_1",
+      kv_connector_extra_config: {
+        addresses: ["${DECODE_NODE_1}suffix", "$PREFILL_NODE_1", "$DECODE_NODE_10", "$DECODE_NODE_1suffix"],
+      },
+    };
+    const r = renderAscendPreset(recipe);
+    const tpFollower = r.prefill.instances[1].node_commands[1];
+    assert.equal(tpFollower.env.CONTROL, "tcp://$PREFILL_NODE_3:9000");
+    assert.equal(tpFollower.env.VLLM_HOST_IP, "${PREFILL_NODE_4}");
+    for (const [i, group] of r.decode.instances.entries()) {
+      const head = `DECODE_NODE_${i * nodes + 1}`;
+      for (const [rank, node] of group.node_commands.entries()) {
+        const local = `DECODE_NODE_${i * nodes + rank + 1}`;
+        assert.equal(node.env.MASTER_ADDR, "$" + head);
+        assert.equal(node.env.HCCL_IF_IP, "$" + local);
+        assert.equal(node.env.SIDE_CHANNEL, "tcp://${" + local + "}:9100");
+        for (const argv of [node.argv, node.docker_argv]) {
+          if (nodes === 1) assert.ok(argv.includes("--host=$" + local));
+          else assert.equal(flag(argv, "--host"), "$" + local);
+          assert.equal(flag(argv, "--data-parallel-address"), "${" + head + "}");
+          const config = JSON.parse(flag(argv, "--kv-transfer-config"));
+          assert.equal(config.engine_id, `decode-${i}`);
+          assert.equal(config.kv_ip, "$" + head);
+          assert.deepEqual(config.kv_connector_extra_config.addresses,
+            ["${" + head + "}suffix", "$PREFILL_NODE_1", "$DECODE_NODE_10", "$DECODE_NODE_1suffix"]);
+        }
+      }
+    }
+    delete decode.instances;
+    delete prefill.instances;
+    const plain = renderAscendPreset(recipe);
+    assert.equal(plain.decode.env.SIDE_CHANNEL, "tcp://${DECODE_NODE_1}:9100");
+    assert.equal(kvCfg(plain, "decode").kv_ip, "$DECODE_NODE_1");
+  }
+});
+
 test("dedicated instances repeat the role's ordered devices and UB mounts on each host", () => {
   const recipe = instanceRecipe(2, 2);
   recipe.variants.default.hardware_overrides = { ascend_950dt: { docker_ub: true } };
@@ -1054,13 +1104,15 @@ test("the native and Docker worker shells preserve instance environment values",
   const fixture = instanceRecipe(2, 1);
   const values = {
     ASCEND_LOCAL_COMM_RES: '{"version":"1.3"}',
-    TUNING_TEXT: "cost $5 and $HOME, 'quoted', `printf wrong` and $(printf wrong)",
+    TUNING_TEXT: "cost $5 and $TUNING_LABEL, 'quoted', `printf wrong` and $(printf wrong)",
+    TUNING_CACHE: "${recipe_cache}/models",
     TUNING_CONFIG_PATH: "/tmp/worker's config.json",
     HCCL_SOCKET_IFNAME: "$NIC_NAME",
   };
   Object.assign(fixture.presets.ascend_pd.roles.prefill.instances[1].env, values, {
     OPTIONAL_NIC: "${OPTIONAL_NIC}",
   });
+  fixture.presets.ascend_pd.roles.prefill.env.LD_LIBRARY_PATH = "/opt/mooncake:$LD_LIBRARY_PATH";
   const query = new URLSearchParams({ hardware: "ascend_950dt", strategy: "pd_cluster",
     preset: "ascend_pd", prefill_instance: "1", features: "none" });
   const resolved = resolveSelection(fixture, query, strategies, taxonomy);
@@ -1073,9 +1125,12 @@ test("the native and Docker worker shells preserve instance environment values",
 
   const shell = process.env.RECIPES_TEST_SHELL || (process.platform === "win32"
     ? path.join(process.env.ProgramFiles || "C:/Program Files", "Git/bin/bash.exe") : "/bin/sh");
-  const env = { ...process.env, NIC_NAME: "test NIC", PREFILL_NODE_3: "10.0.0.3" };
+  const env = { ...process.env, NIC_NAME: "test NIC", PREFILL_NODE_3: "10.0.0.3",
+    TUNING_LABEL: "two words", recipe_cache: "/tmp/cache with spaces", LD_LIBRARY_PATH: "/opt/host/lib" };
   const run = (script) => execFileSync(shell, ["-c", script], { env, encoding: "utf8" }).split("\0").slice(0, -1);
-  const expected = { ...values, HCCL_SOCKET_IFNAME: env.NIC_NAME, HCCL_IF_IP: env.PREFILL_NODE_3 };
+  const expected = { ...values, HCCL_SOCKET_IFNAME: env.NIC_NAME, HCCL_IF_IP: env.PREFILL_NODE_3,
+    TUNING_TEXT: values.TUNING_TEXT.replace("$TUNING_LABEL", env.TUNING_LABEL),
+    TUNING_CACHE: `${env.recipe_cache}/models`, LD_LIBRARY_PATH: "/opt/mooncake:/opt/host/lib" };
   const nativeEnv = Object.keys(expected).map((key) => `"$${key}"`).join(" ");
   assert.deepEqual(run(`vllm() { printf '%s\\0' ${nativeEnv}; }\n${native}`), Object.values(expected));
   const docker = run(`docker() { printf '%s\\0' "$@"; }\n${node.docker_command}`);

@@ -750,10 +750,10 @@ placeholder values resolve to numbers before JSON serialization; the existing
 `HCCL_IF_IP: "$PREFILL_NODE_1"` or `VLLM_HOST_IP: "$DECODE_NODE_1"` follow the
 node being rendered; DP/master addresses still point to the pool's first node.
 
-Every PD JSON role includes `node_commands[]` for all of its nodes, with
-`node_rank`, command, argv, env and available Docker forms. Markdown lists the
-same complete commands. The singular role command still follows the selected
-node; it is not a command to repeat unchanged on every node.
+For a PD role without an instance list, JSON `node_commands[]` covers every
+node in the role. For a role with instances, it covers the selected instance.
+Each entry includes `node_rank`, command, argv, env and available Docker forms.
+The singular role command follows the selected node. Markdown lists all launches.
 
 ### Prefill and Decode on a shared node
 
@@ -882,6 +882,10 @@ six-host 2P1D deployment.
 An entry inherits the role's command. `args`, `env`, `remove_args`, and
 `json_args` apply to that instance, across its nodes. The router uses each
 instance's resolved HTTP port.
+In native and Docker worker commands, environment values expand named shell
+variables such as `/opt/mooncake:$LD_LIBRARY_PATH` and `${CACHE_ROOT}/models`
+as a single shell word. Quotes, semicolons and command substitutions in the
+value are literal. JSON `env` and `docker_argv` retain the variable references.
 The example changes the KV port at the root and on the named transfer
 connector so it also applies when KV offload composes a MultiConnector.
 `engine_id` is the base string passed to vLLM. An empty entry (`{}`)
@@ -893,10 +897,19 @@ requirements. The Ascend proxy can select any registered worker of a role;
 each instance must accept the requests offered to that role. The host
 variables represent distinct machines.
 
+In an instance's role arguments and JSON options, `$PREFILL_NODE_1` for
+Prefill or `$DECODE_NODE_1` for Decode refers to that instance's head.
+The same references in `--host`, `HCCL_IF_IP`, `VLLM_HOST_IP`, and
+`VLLM_NIXL_SIDE_CHANNEL_HOST` bind to the node running the command.
+In DEP, role environment references also use the current node, except
+that `MASTER_ADDR` always uses the instance head. Both `$NAME` and
+`${NAME}` work inside strings. Other numbered hosts and references to
+the opposite role keep their physical host numbers.
+
 Select an instance with `prefill_instance` or `decode_instance` in the URL
 (zero-based); the existing rank parameters select a node within it. For a
 role with an instance list, JSON publishes `instances[].node_commands[]`
-for the whole deployment and role-level `node_commands[]` for the selected
+for every instance of that role and role-level `node_commands[]` for the selected
 instance. Markdown lists each instance's commands in launch order.
 
 ### Router ports in PD presets

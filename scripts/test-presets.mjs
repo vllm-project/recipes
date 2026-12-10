@@ -424,6 +424,21 @@ test("PD instance entries accept role deltas and report invalid overrides at the
   assert.deepEqual(errors, ["presets.ascend_pd.points.tuned.roles.decode.instances[1]: --max-num-seqs is both added and removed"]);
 });
 
+test("invalid PD instance argument lists return a field error from validation and rendering", () => {
+  const r = ascendPdRecipe();
+  const preset = r.presets.ascend_pd;
+  for (const field of ["args", "remove_args"]) {
+    for (const value of [42, false, {}, "--host", null, [42]]) {
+      preset.roles.prefill.instances = [{}, { args: [], remove_args: ["--port"], [field]: value }];
+      const reason = `${field}: expected an array of strings`;
+      const errors = validatePresets(r, taxonomy, r.compatible_strategies, [], strategies.pd_cluster.connectors);
+      assert.ok(errors.includes(`presets.ascend_pd.roles.prefill.instances[1]: ${reason}`));
+      assert.throws(() => renderCommand(r, "default", "pd_cluster", preset.hardware, 1, [], strategies, taxonomy,
+        ascendPdPools(), null, "ascend_pd", undefined, true), (error) => error.message.includes(`prefill.instances[1]: ${reason}`));
+    }
+  }
+});
+
 test("shared PD points drop inherited instance lists and reject explicit instances", () => {
   const r = ascendPdRecipe();
   const preset = r.presets.ascend_pd;
