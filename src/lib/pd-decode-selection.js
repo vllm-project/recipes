@@ -1,4 +1,20 @@
-import { IncompatibleDecodeTp, IncompatiblePdNodeCount } from "./command-synthesis.js";
+import { IncompatibleDecodeTp, IncompatiblePdNodeCount, MAX_NODES } from "./command-synthesis.js";
+
+// Probe only on a stepper action. Keep the peer pool fixed and use the same
+// renderer as the builder so resize-dependent TP and connector checks apply.
+export function stepPdNodes(pools, role, direction, minNodes, render) {
+  const pool = pools[role];
+  if (direction !== 1 && direction !== -1) return pool.nodes;
+  for (let nodes = pool.nodes + direction; nodes >= minNodes && nodes <= MAX_NODES; nodes += direction) {
+    try {
+      render({ ...pools, [role]: { ...pool, nodes, rank: 0 } });
+      return nodes;
+    } catch (error) {
+      if (!(error instanceof RangeError)) throw error;
+    }
+  }
+  return pool.nodes;
+}
 
 // Only an interactive Ascend PCP selection can substitute a Decode mode. The
 // strict renderer checks the final connector and the actual TP at each pool size.

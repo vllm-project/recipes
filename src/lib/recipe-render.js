@@ -909,7 +909,6 @@ export function resolveSelection(recipe, query, strategies, taxonomy) {
     if (applied.decodeModeReason) note("decode_mode", get("decode_mode"), pdNodes.decode.parallelism, applied.decodeModeReason);
     for (const role of Object.keys(applied.restoredNodes)) {
       note(`${role}_nodes`, get(`${role}_nodes`), pdNodes[role].nodes, "incompatible with the declared parallel layout");
-      note(`${role}_rank`, get(`${role}_rank`), pdNodes[role].rank, "outside the restored node count");
     }
   }
   for (const role of ["prefill", "decode"]) {
@@ -921,7 +920,8 @@ export function resolveSelection(recipe, query, strategies, taxonomy) {
     if (pdNodes && !sharedNode && group?.currentNode != null) {
       pdNodes[role].rank = group.currentNode;
       note(`${role}_rank`, get(`${role}_rank`), group.currentNode,
-        group.instances ? "outside the selected instance's node ranks" : `outside the ${role} pool's node ranks`);
+        applied.restoredNodes?.[role] ? "outside the restored node count"
+          : group.instances ? "outside the selected instance's node ranks" : `outside the ${role} pool's node ranks`);
     }
   }
   if (sharedNode) {
