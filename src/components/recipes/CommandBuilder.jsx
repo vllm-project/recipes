@@ -1480,7 +1480,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   const selectionRef = useRef(null);
-  selectionRef.current = { hardware: hwId, variant, strategy: activeStrategy, kv_offload: activeKvOffload, preset: selectedPreset };
+  selectionRef.current = { hardware: hwId, variant, strategy: activeStrategy, kv_offload: activeKvOffload, preset: selectedPreset, point: selectedPoint };
   const syncUrl = useCallback(
     (updates) => {
       const sp = new URLSearchParams(pendingQs.current ?? searchParams.toString());
@@ -1990,6 +1990,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
   };
 
   const selectPoint = (key) => {
+    if (key === selectedPoint) return;
     track("select_preset", { preset: `${result?.preset?.selected ?? "baseline"}@${key}`, via: "point" });
     const points = result?.preset?.point?.options || [];
     const def = (points.find((pt) => pt.default) || points[0])?.key;

@@ -349,6 +349,7 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
           hosts: ids,
           setup_url: { type: "string", pattern: "^https://[^\\s<>]+$", description: "Pool prerequisites in the model's deployment guide" },
           memcache_storage: { enum: ["ssd", "dram"] },
+          memcache_client_only: { type: "boolean", description: "Require zero capacity in embedded Memcache clients served by standalone providers" },
           model_path: { type: "string", minLength: 1, description: "Prepared model location inside the serving container" },
           unset_env: { type: "array", uniqueItems: true, items: { type: "string", pattern: "^[A-Za-z_][A-Za-z0-9_]*$" } },
           container: obj({
@@ -367,11 +368,13 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
             roles: { type: "array", minItems: 1, uniqueItems: true, items: { enum: ["prefill", "decode"] } },
             path: { type: "string", minLength: 1 }, default: { type: "string", minLength: 1 }, note: { type: "string" },
             content: { type: ["object", "array"] }, text: { type: "string" },
-            memcache_template: { enum: ["mmc-meta.conf", "mmc-local.conf"], description: "Image template for new pools; text lists the INI overrides" },
+            memcache_template: { enum: ["mmc-meta.conf", "mmc-local.conf", false], description: "Image INI template to override, or false when text supplies the complete Memcache configuration" },
           }, { required: ["id", "path"] }) },
           pool_service: { type: "array", minItems: 1, items: obj({
             id: stepId, label: { type: "string" }, host: id, description: { type: "string" }, note: { type: "string" },
             command: { type: "string", minLength: 1 },
+            memcache_config: stepId, memcache_storage: { enum: ["dram", "ssd"] },
+            ready_when: { type: "string", minLength: 1 },
           }, { required: ["id", "host", "command"] }) },
           proxy: obj({ host: id, bind: { type: "string", minLength: 1 }, mode: { enum: ["standard", "layerwise"] }, args: strings }, { required: ["host"] }),
           stages: { type: "array", minItems: 1, items: { ...stage, minProperties: 1 } },
@@ -408,6 +411,8 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
           minProperties: 1,
         }, "single_node_* presets: replace a companion's command / description, or add env exports (null drops an inherited one)");
         const point = obj({
+          pd_launch: obj(Object.fromEntries(["memcache_storage", "container", "pool_config", "pool_service"]
+            .map((field) => [field, pdLaunch.properties[field]])), { minProperties: 1 }),
           shared_node: { type: "boolean" },
           router_port: routerPort,
           label: { type: "string" },

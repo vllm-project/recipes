@@ -8,18 +8,21 @@ destination, template_name, *settings = sys.argv[1:]
 target = Path(destination)
 if target.exists() or target.is_symlink():
     sys.exit(f"{target} already exists. Use the existing pool or choose a new configuration directory.")
-directory = os.getenv("MEMCACHE_TEMPLATE_DIR")
-if not directory:
-    sdk = find_spec("memcache_hybrid")
-    if not sdk or not sdk.submodule_search_locations:
-        sys.exit("Set MEMCACHE_TEMPLATE_DIR to the configuration directory shipped with this image.")
-    directory = Path(next(iter(sdk.submodule_search_locations))) / "config"
-source = Path(directory) / template_name
+source = None
+lines = []
+if template_name != "-":
+    directory = os.getenv("MEMCACHE_TEMPLATE_DIR")
+    if not directory:
+        sdk = find_spec("memcache_hybrid")
+        if not sdk or not sdk.submodule_search_locations:
+            sys.exit("Set MEMCACHE_TEMPLATE_DIR to the configuration directory shipped with this image.")
+        directory = Path(next(iter(sdk.submodule_search_locations))) / "config"
+    source = Path(directory) / template_name
+    with source.open(newline="") as template:
+        lines = template.readlines()
 updates = dict(value.split("=", 1) for value in settings)
 if any("\n" in value or "\r" in value for value in updates.values()):
     sys.exit("Memcache settings must be single-line values.")
-with source.open(newline="") as template:
-    lines = template.readlines()
 seen = set()
 for i, line in enumerate(lines):
     match = re.match(r"^([ \t]*)([\w.-]+)([ \t]*=[ \t]*)", line)
@@ -38,7 +41,7 @@ with tempfile.NamedTemporaryFile(mode="w", newline="", dir=target.parent) as rea
     ready.writelines(lines)
     ready.flush()
     os.link(ready.name, target)  # publish only a complete file, never replace an existing one
-print(f"Created {target} from {source}")`;
+print(f"Created {target}")`;
 
 export const checkMemcacheEndpoints = `import socket, sys
 from pathlib import Path

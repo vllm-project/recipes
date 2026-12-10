@@ -9,10 +9,11 @@ import { memcachePdPreset, poolRecipe } from "./fixtures/ascend-pool.mjs";
 const strategies = loadStrategies();
 const taxonomy = loadTaxonomy();
 
-function resolve(preset, poolInputs) {
+function resolve(preset, poolInputs, point) {
   const recipe = poolRecipe();
   recipe.presets = { pool: preset };
   const query = new URLSearchParams({ preset: "pool", hardware: preset.hardware });
+  if (point) query.set("point", point);
   const resolved = resolveSelection(recipe, query, strategies, taxonomy, { poolInputs });
   assert.equal(resolved.selection.preset, "pool");
   const urls = selectionUrls("https://recipes.example", recipe.hf_id, query, preset.hardware);
@@ -121,4 +122,43 @@ test("MiniMax renders both Decode files using their own paths and shares only th
     assert.ok(config.command.includes('"preferred_segment": ' + (config.id === "decode")));
   }
   await verifyCopies(t, selection);
+});
+
+test("operating points select the same provider storage in the Builder rendering, Copy, JSON and Markdown", async (t) => {
+  const preset = qwenA2();
+  const layout = preset.pd_launch;
+  const { devices } = layout.container;
+  delete layout.container.devices;
+  layout.memcache_storage = "dram";
+  const client = { ...layout.pool_config[1], memcache_template: false,
+    text: "ock.mmc.local_service.protocol=device_sdma\nock.mmc.local_service.dram.size=0GB" };
+  const provider = { ...client, id: "provider", path: "$MEMCACHE_CONFIG_DIR/mmc-local-standalone.conf",
+    text: client.text.replace("0GB", "200GB") };
+  layout.pool_config = [client, provider];
+  const services = ["p", "d"].map((host) => ({ id: "provider-" + host, host, command: "start-provider",
+    ready_when: "Wait for Successful initialization on " + host, memcache_config: "provider", memcache_storage: "dram" }));
+  layout.pool_service = services;
+  preset.points = { dram: { label: "DRAM", default: true },
+    ssd: { label: "DRAM + SSD", pd_launch: { container: { devices }, pool_config: [client,
+      { ...provider, text: provider.text + "\nubsio.disk.path=$SSD_DEVICE_PATH\nubsio.standalone.force_new_disk=false" }],
+      pool_service: services.map((service) => ({ ...service, memcache_storage: "ssd" })) } } };
+  const poolInputs = { pool_mode: "new", "hosts.p.MEMCACHE_CONFIG_DIR": "/cfg/p", "hosts.d.MEMCACHE_CONFIG_DIR": "/cfg/d",
+    "hosts.p.SSD_DEVICE_PATH": "/dev/ssd-p", "hosts.d.SSD_DEVICE_PATH": "/dev/ssd-d" };
+  const dram = resolve(preset, poolInputs).resolved.rendering.pd_launch;
+  assert.equal(dram.pool_mode, "new");
+  for (const host of dram.steps.container.hosts) assert.doesNotMatch(host.command, /ssd-[pd]/);
+  for (const service of dram.steps.service) assert.match(service.command, /DRAM-only LocalService/);
+  const selection = resolve(preset, poolInputs, "ssd");
+  const { steps } = selection.resolved.rendering.pd_launch;
+  await verifyCopies(t, selection);
+  const markdown = selectionMarkdown(selection.recipe, selection.resolved, selection.options);
+  for (const service of steps.service) {
+    const host = service.host;
+    assert.ok(steps.container.hosts.find((step) => step.host === host).command.includes("--device /dev/ssd-" + host));
+    assert.ok(steps.config.find((step) => step.host === host && step.id === "provider").command.includes("/dev/ssd-" + host));
+    assert.ok(service.command.includes("/cfg/" + host + "/mmc-local-standalone.conf"));
+    assert.match(service.command, /requires exactly one explicit/);
+    assert.ok(markdown.includes(service.description));
+    assert.ok(markdown.includes(service.command));
+  }
 });

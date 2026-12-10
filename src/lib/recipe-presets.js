@@ -164,6 +164,7 @@ export function effectivePreset(preset, pointKey, inheritedRoleMode, hardwareDev
   const pt = key ? preset.points[key] : null;
   if (!pt) return preset;
   const out = { ...mergeDelta(preset, pt), point: key };
+  if (preset.pd_launch && pt.pd_launch) out.pd_launch = deepMerge(preset.pd_launch, pt.pd_launch);
   if (pt.router_port !== undefined) out.router_port = pt.router_port;
   if (pt.shared_node !== undefined) out.shared_node = pt.shared_node;
   const changesSharing = Boolean(out.shared_node) !== Boolean(preset.shared_node);
@@ -615,6 +616,7 @@ export function validatePresets(recipe, taxonomy, strategyIds, kvStoreIds = [], 
     for (const pt of points) {
       const at = `${where}.points.${pt.key}`;
       if (isAscendPoolOption(pt.select?.kv_offload) && !p.pd_launch && !p.single_engine_pool) errors.push(`${at}: select the Ascend pool on the preset`);
+      if (pt.pd_launch && !p.pd_launch) errors.push(`${at}.pd_launch requires a pd_launch preset`);
       if (p.pd_launch || p.single_engine_pool) {
         const active = effectivePreset(p, pt.key, undefined, gpus);
         if (active.select?.kv_offload !== p.select?.kv_offload) errors.push(`${at}: a pool point must keep its preset backend`);

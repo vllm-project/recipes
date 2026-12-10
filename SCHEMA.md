@@ -870,7 +870,8 @@ existing defaults.
 - To offer `pool_mode=new`, give every `pool_config` entry a `memcache_template` of `mmc-meta.conf` or
   `mmc-local.conf` and list only the INI overrides as `text`. Pool Config loads the complete template from the
   installed `memcache_hybrid/config` directory (or the operator's `MEMCACHE_TEMPLATE_DIR`), updates those keys,
-  and creates a fresh file at `path`. Existing files are preserved. Link first-time SSD provisioning in the
+  and creates a fresh file at `path`. When the tutorial specifies the complete INI, use
+  `memcache_template: false` with all its settings in `text`. Both forms preserve existing files. Link first-time SSD provisioning in the
   model tutorial. The selected mode applies to the page, Copy page and its Markdown and JSON links.
 - `pd_launch.hosts` lists the physical host IDs. A host may serve both roles.
   `proxy.host` selects the host that runs the proxy. `proxy.bind` selects its
@@ -967,8 +968,17 @@ proxy steps are shown.
   a single variable; workers on the same hosts then export that default too.
   Any other variable that is still unset stops the step instead of writing an
   empty address into the file.
-- `pd_launch.pool_service` lists the pool's own processes. Each entry runs
-  `command` on one declared `host`.
+- `pd_launch.pool_service` lists the pool's own processes in startup order. Each entry runs
+  `command` on one declared `host`. Use `ready_when` to show the expected readiness signal.
+  For a standalone Memcache LocalService, set `memcache_config` to the ID of a pool configuration on that host
+  and `memcache_storage` to `dram` or `ssd`. The command checks and exports that file as `MMC_LOCAL_CONFIG_PATH`.
+  Worker preflight checks both the embedded client's file and every standalone provider file on the same host
+  using the storage tier of each service. Existing-pool checks include provider endpoints and readiness instructions.
+  Set `pd_launch.memcache_client_only: true` with `memcache_storage: dram` when embedded clients must contribute
+  zero capacity. This checks the client's allocated DRAM size and, when present, its HBM size. Limits such as
+  `max.dram.size` still allow the nonzero ceiling specified by the SDK.
+- An operating point can override `memcache_storage`, `container`, `pool_config`, or `pool_service` under its own
+  `pd_launch` to offer DRAM and SSD setups for the same topology. Container properties merge. Lists are replaced.
 
 Select the host, file, service or process when a step has several. Copy
 includes the environment, the read-only configuration check and the displayed
