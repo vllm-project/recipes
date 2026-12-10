@@ -24,7 +24,7 @@ const NVL4_HW_IDS = new Set(["gb200", "gb300", "vr200"]);
 // every recipe falls back to. Whether vLLM can serve a configuration on a
 // frontend is decided there at startup, not listed per recipe; a variant only
 // narrows the choices with `supported_frontends` when its install has no
-// usable Rust frontend.
+// usable Rust frontend, and then defaults to the first one it lists.
 export const FALLBACK_FRONTEND = "auto";
 
 export function isFrontendSupported(recipe, frontend, variant = {}) {
@@ -34,12 +34,16 @@ export function isFrontendSupported(recipe, frontend, variant = {}) {
 
 // Resolve the frontend a command is rendered for: the requested one (URL,
 // saved state, pill click), else the recipe's `default_frontend`, falling back
-// to `auto` when that frontend is unknown to the taxonomy or unavailable for
-// the variant — so a stale `?frontend=rust` link can never emit a broken command.
+// to the variant's first `supported_frontends` entry, or `auto`, when that
+// frontend is unknown to the taxonomy or unavailable for the variant — so a
+// stale `?frontend=rust` link can never emit a broken command, and a variant
+// without a usable Rust frontend forces Python rather than leaving `auto` to
+// look for one.
 export function resolveFrontend(recipe, frontend, taxonomy, variant = {}) {
+  const fallback = variant.supported_frontends?.[0] ?? FALLBACK_FRONTEND;
   const wanted = frontend || recipe.model?.default_frontend;
-  if (!wanted || !taxonomy?.frontends?.[wanted]) return FALLBACK_FRONTEND;
-  return isFrontendSupported(recipe, wanted, variant) ? wanted : FALLBACK_FRONTEND;
+  if (!wanted || !taxonomy?.frontends?.[wanted]) return fallback;
+  return isFrontendSupported(recipe, wanted, variant) ? wanted : fallback;
 }
 
 export function resolveInstall(recipe, variant = {}) {

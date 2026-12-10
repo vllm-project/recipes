@@ -645,7 +645,7 @@ test("variant configuration is preserved in JSON and Markdown selections", () =>
     const r = resolved.rendering;
     assert.deepEqual(resolved.selection.features, features);
     assert.deepEqual(resolved.options.features, ["tool_calling", "reasoning"]);
-    assert.equal(resolved.selection.frontend, "auto");
+    assert.equal(resolved.selection.frontend, "python");
     assert.equal(r.argv.includes("--enable-auto-tool-choice"), features.includes("tool_calling"));
     assert.equal(r.argv.includes("--reasoning-parser"), features.includes("reasoning"));
     assert.equal(r.argv.includes("--trust-remote-code"), false);
@@ -700,7 +700,7 @@ test("variant fallbacks are reported in JSON and Markdown", () => {
     new URLSearchParams({ hardware: "local", variant: "local", ...params }), strategies, localTaxonomy);
   const result = resolve({ frontend: "rust", features: "reasoning,unsupported" });
   assert.deepEqual(result.selection.adjusted.map(({ param, requested, used }) => ({ param, requested, used })), [
-    { param: "frontend", requested: "rust", used: "auto" },
+    { param: "frontend", requested: "rust", used: "python" },
     { param: "features", requested: "reasoning,unsupported", used: "reasoning" },
   ]);
   const md = selectionMarkdown(localRecipe, result, {
@@ -733,6 +733,13 @@ test("Auto renders no frontend variable; Rust and Python force a side", () => {
   const { selection } = resolveSelection(rustDefault,
     new URLSearchParams({ hardware: "local", variant: "local" }), strategies, localTaxonomy);
   assert.equal(selection.frontend, "rust");
+  // A variant without a usable Rust frontend forces Python, whatever the recipe default.
+  for (const model of [localRecipe.model, rustDefault.model]) {
+    const { selection, rendering } = resolveSelection({ ...localRecipe, model },
+      new URLSearchParams({ hardware: "local", variant: "local" }), strategies, localTaxonomy);
+    assert.equal(selection.frontend, "python");
+    assert.equal(rendering.env.VLLM_USE_RUST_FRONTEND, "0");
+  }
 });
 
 test("Apple hardware disables Docker even without a recipe opt-out", () => {

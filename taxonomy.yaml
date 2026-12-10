@@ -647,9 +647,8 @@ strategies:
 # `-e`). `auto` is the baseline: it sets nothing, so `vllm serve` picks Rust
 # when it can serve the configuration and Python otherwise (vLLM 0.36+; older
 # releases run Python). It is what a recipe gets when it sets no
-# `model.default_frontend`, and what synthesis falls back to when a variant
-# rules a frontend out with `supported_frontends`. `rust` and `python` force a
-# side. These entries are the only place recipes get `VLLM_USE_RUST_FRONTEND`.
+# `model.default_frontend`. A variant that lists `supported_frontends` falls
+# back to the first one it lists instead. `rust` and `python` force a side. These entries are the only place recipes get `VLLM_USE_RUST_FRONTEND`.
 frontends:
   auto:
     label: "Auto"
