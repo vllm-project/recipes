@@ -113,6 +113,7 @@ export default async function RootLayout({ children }) {
 
             <nav className="flex items-center gap-4 text-sm text-muted-foreground shrink-0">
               <Link href="/browse" className="hover:text-foreground transition-colors hidden sm:inline">Browse</Link>
+              <Link href="/changelog" className="hover:text-foreground transition-colors hidden sm:inline">Changelog</Link>
               <a href="https://docs.vllm.ai" className="hover:text-foreground transition-colors hidden sm:inline">Docs</a>
               <a href="https://github.com/vllm-project/recipes" className="hover:text-foreground transition-colors hidden sm:inline">GitHub</a>
               <ThemeToggle />
