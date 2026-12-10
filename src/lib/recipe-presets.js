@@ -33,12 +33,17 @@
 //       points:                    # named operating points (e.g. per concurrency)
 //         c16: { label: "C16", concurrency: 16, default: true, roles: {...} }
 //         c32: { label: "C32", concurrency: 32, args: [...], select: {...} }
+//       companion_overrides:       # single_node_* only: reconfigure a companion
+//         kv_offload:umbp:         # the companion's id (`companions[].feature`)
+//           description: "…"       # replaces its description
+//           env: { SSD_BYTES: "2000000000000" }   # `export` lines; null drops one
+//           command: |             # replaces its command
 //       runbook: |                 # prose only: evidence, reproduction, limits
 //
 // A point has the preset's own delta fields (args, env, remove_args,
-// json_args, roles, select, image, tp) and layers on top of it, so the preset
-// holds what every point shares. A point can't change the hardware, strategy
-// or variants: that is another preset.
+// json_args, roles, select, image, tp, companion_overrides) and layers on top
+// of it, so the preset holds what every point shares. A point can't change the
+// hardware, strategy or variants: that is another preset.
 //
 // The active preset is mounted into the exact-GPU strategy and role layers
 // (`strategy_overrides.<s>.hardware_overrides.<hw>` and
@@ -49,6 +54,8 @@
 // (features included). A recipe that moves such blocks into a `default: true`
 // preset therefore renders exactly as before, and Baseline drops the lane's
 // topology together with its flags.
+
+import { envToExports } from "./env-format.js";
 
 export const BASELINE = "baseline";
 const ROLES = ["prefill", "decode"];
@@ -132,6 +139,7 @@ export function effectivePreset(preset, pointKey, inheritedRoleMode, hardwareDev
   if (pt.shared_node !== undefined) out.shared_node = pt.shared_node;
   const changesSharing = Boolean(out.shared_node) !== Boolean(preset.shared_node);
   out.select = pt.select ? deepMerge(preset.select || {}, pt.select) : preset.select;
+  if (pt.companion_overrides) out.companion_overrides = mergeCompanionOverrides(preset.companion_overrides, pt.companion_overrides);
   // A point's image fields layer over the preset's (a point may pin only a
   // different Dynamo commit and keep the preset's vLLM image).
   if (pt.image) out.image = { ...(presetImage(preset.image) || {}), ...presetImage(pt.image) };
@@ -161,6 +169,45 @@ export function effectivePreset(preset, pointKey, inheritedRoleMode, hardwareDev
     }
   }
   return out;
+}
+
+// A point's entry for a companion layers over the preset's: `command` and
+// `description` replace, `env` merges by key (a null drops an inherited key).
+function mergeCompanionOverrides(a = {}, b = {}) {
+  const out = { ...a };
+  for (const [id, o] of Object.entries(b)) {
+    const env = o.env ? { ...(a[id]?.env || {}), ...o.env } : a[id]?.env;
+    out[id] = { ...(a[id] || {}), ...o, ...(env ? { env } : {}) };
+  }
+  return out;
+}
+
+const leadingComments = (lines) => {
+  let i = 0;
+  while (i < lines.length && lines[i].trimStart().startsWith("#")) i++;
+  return i;
+};
+
+/**
+ * A companion process (`{ label, description?, command }`, from a feature, a
+ * KV Offload option or a strategy) with the active preset's
+ * `companion_overrides[id]` applied: `command` and `description` replace the
+ * companion's own; `env` becomes `export` lines after the command's leading
+ * `#` comments, so the notes still head the tab. Null env values render
+ * nothing. Same companion, same tab and gating; only its configuration
+ * changes.
+ */
+export function overrideCompanion(def, override) {
+  if (!override) return { description: def.description || "", command: String(def.command).trimEnd() };
+  const command = String(override.command ?? def.command).trimEnd();
+  const exports = envToExports(Object.fromEntries(Object.entries(override.env || {}).filter(([, v]) => v != null)));
+  let out = command;
+  if (exports) {
+    const lines = command.split("\n");
+    const at = leadingComments(lines);
+    out = [...lines.slice(0, at), exports, ...lines.slice(at)].join("\n");
+  }
+  return { description: override.description ?? def.description ?? "", command: out };
 }
 
 /** `image` as an object: { vllm?, dynamo?, pip?, model_revision? }. */
@@ -474,7 +521,28 @@ export function validatePresets(recipe, taxonomy, strategyIds, kvStoreIds = [], 
         }
       }
     };
+    // Companions render only on single-node commands, so an override anywhere
+    // else would be silently ignored. The id must name a companion source;
+    // whether the configuration actually runs it is checked by the strict
+    // preset renderings (synthesis reports an override it couldn't apply).
+    const checkCompanions = (d, at) => {
+      if (!d?.companion_overrides) return;
+      if (!String(p.strategy || "").startsWith("single_node_")) {
+        errors.push(`${at}.companion_overrides: only a single_node_* preset has companion processes`);
+      }
+      for (const id of Object.keys(d.companion_overrides)) {
+        const [kind, name] = id.includes(":") ? id.split(/:(.*)/s) : ["feature", id];
+        const opt = kind === "kv_offload" ? taxonomy?.kv_offload?.[name] : null;
+        const known = opt ? opt.companion || Object.values(opt.hardware_overrides || {}).some((o) => o?.companion)
+          : kind === "strategy" ? name === p.strategy
+            : kind === "feature" ? recipe.features?.[name]?.companion : false;
+        if (!known) {
+          errors.push(`${at}.companion_overrides.${id}: no such companion (use a feature key, kv_offload:<option> or strategy:${p.strategy || "<strategy>"})`);
+        }
+      }
+    };
     checkDelta(p, where);
+    checkCompanions(p, where);
     checkTopology(p, where);
     checkSelect(p.select, `${where}.select`);
     checkRoles(p, where);
@@ -484,6 +552,7 @@ export function validatePresets(recipe, taxonomy, strategyIds, kvStoreIds = [], 
       const at = `${where}.points.${pt.key}`;
       if (pt.roles && !isPd) errors.push(`${at}.roles: only a pd_cluster preset has roles`);
       checkDelta(pt, at);
+      checkCompanions(pt, at);
       checkTopology(pt, at);
       checkSelect(pt.select, `${at}.select`);
       checkRoles(pt, at);
