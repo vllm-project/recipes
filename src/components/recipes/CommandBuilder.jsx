@@ -4012,7 +4012,7 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
                 "The SMG-compatible gRPC servicer runs through vllm serve --grpc."
               ) : effectiveFrontend === "rust" ? (
                 <>
-                  Forces the experimental Rust frontend, which can improve throughput and latency, especially under high concurrency.
+                  Forces the Rust frontend, which can improve throughput and latency, especially under high concurrency.
                   {" "}vLLM refuses to start if the configuration needs a feature only the Python frontend has.
                 </>
               ) : effectiveFrontend === "python" ? (
