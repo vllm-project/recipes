@@ -3509,7 +3509,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
                       <span className="font-semibold">{n === 1 ? "Single-node" : topo ? `Multi-node (${n}): ${topo} TPU` : `Multi-node (example: ${n})`}</span>
                       {n > 1 && !disabled && !topo && (
                         <span className="text-muted-foreground ml-1.5 font-mono">
-                          {n * (hwProfile.gpu_count || 8)}×{hwProfile.generation === "tpu" ? "TPU" : hwProfile.generation === "cpu" ? "CPU" : "GPU"}
+                          {n * (hwProfile.gpu_count || 8)}×{acceleratorUnit(hwProfile)}
                         </span>
                       )}
                     </Pill>

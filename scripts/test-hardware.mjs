@@ -454,16 +454,28 @@ test("the schema rejects override keys synthesis would ignore", () => {
   }
 });
 
-test("per-device memory labels use each vendor's accelerator name", () => {
-  assert.equal(acceleratorUnit(profiles.h100), "GPU");
-  assert.equal(acceleratorUnit(profiles.mi300x), "GPU");
-  assert.equal(acceleratorUnit(profiles.arc_pro_b60), "GPU");
-  assert.equal(acceleratorUnit(profiles.ascend_910b), "NPU");
-  assert.equal(acceleratorUnit(profiles.ascend_910c), "NPU");
-  assert.equal(acceleratorUnit(profiles.trillium), "TPU");
-  assert.equal(acceleratorUnit(profiles.ironwood), "TPU");
-  assert.equal(acceleratorUnit(profiles["810e"]), "PPU");
-  assert.equal(acceleratorUnit(profiles.xeon6), "CPU");
-  assert.equal(acceleratorUnit({ generation: "hpu" }), "HPU");
+test("every hardware profile has the expected accelerator unit", () => {
+  const expectedUnits = {
+    ada: "GPU",
+    amd: "GPU",
+    ampere: "GPU",
+    blackwell: "GPU",
+    cpu: "CPU",
+    hopper: "GPU",
+    metal: "GPU",
+    npu: "NPU",
+    ppu: "PPU",
+    rubin: "GPU",
+    tpu: "TPU",
+    xpu: "GPU",
+  };
+  for (const [id, profile] of Object.entries(profiles)) {
+    const { generation } = profile;
+    assert.ok(Object.hasOwn(expectedUnits, generation), `Missing expected unit for ${id} (${generation})`);
+    assert.equal(acceleratorUnit(profile), expectedUnits[generation], `${id} (${generation})`);
+  }
+});
+
+test("accelerator unit defaults to GPU without a generation", () => {
   assert.equal(acceleratorUnit({}), "GPU");
 });

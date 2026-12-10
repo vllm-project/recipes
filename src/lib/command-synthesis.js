@@ -801,22 +801,14 @@ export function isPrecisionCompatible(profile, variant) {
   return matchesConstraint(profile, constraint);
 }
 
-/**
- * Unit for a hardware profile's per-device memory label (e.g. "64G/NPU").
- * Vendors name their accelerators differently: Huawei Ascend is an NPU,
- * Google Cloud TPU a TPU, Zhenwu a PPU, and Intel Gaudi an HPU, while CPU
- * profiles and GPU families (NVIDIA, AMD, Intel Arc, Apple) keep their usual
- * names. The lookup is by `generation`, not brand, because one vendor can ship
- * more than one accelerator family (Intel ships Arc GPUs and Gaudi HPUs).
- */
 const ACCELERATOR_UNIT_BY_GENERATION = Object.freeze({
   cpu: "CPU",
   npu: "NPU",
   tpu: "TPU",
   ppu: "PPU",
-  hpu: "HPU",
 });
 
+/** Unit for a hardware profile's memory and device-count labels. */
 export function acceleratorUnit(profile) {
   const generation = String(profile?.generation || "").toLowerCase();
   return ACCELERATOR_UNIT_BY_GENERATION[generation] || "GPU";
