@@ -135,6 +135,82 @@ test("a Memcache preset without image templates always selects the read-only exi
   assert.doesNotMatch(JSON.stringify(pdLaunch.steps), /start-meta-service|cat >|os\.link\(/);
 });
 
+// DeepSeek-V4.1-Flash §5.3.2: the embedded clients contribute 0 GB. Independent
+// LocalServices on both hosts own the 200 GB DRAM allocation and optional SSD.
+test("standalone providers and 0 GB clients use separate files and storage checks on each host", (t) => {
+  const { dir, run } = environment(t);
+  const preset = presetFor("dram", true);
+  const client = "mmc-local.conf", provider = "mmc-local-standalone.conf";
+  const providerReady = 'Wait for "Successfully initialized Memcache" on both providers.';
+  const inputs = {};
+  const services = [];
+  for (const [role, host] of [["prefill", "p"], ["decode", "d"]]) {
+    preset.roles[role].instances[0].host = host;
+    inputs["hosts." + host + ".address"] = "127.0.0.1";
+    inputs["hosts." + host + ".MEMCACHE_CONFIG_DIR"] = dir + "/" + host;
+    services.push({ id: "provider-" + host, host, memcache_config: "provider", memcache_storage: "ssd",
+      ready_when: providerReady, command: 'echo "provider-started $MMC_LOCAL_CONFIG_PATH"' });
+  }
+  const clientText = step5.replace("device_urma", "device_sdma").replace("64GB", "0GB") + "ock.mmc.local_service.max.dram.size=1024GB\n";
+  const providerText = clientText.replace("0GB", "200GB") + storage + "=true\n" + force + "=false";
+  Object.assign(preset.pd_launch, { hosts: ["p", "d"], proxy: { host: "p" }, pool_service: services, memcache_client_only: true,
+    pool_config: [
+      { id: "client", path: "$MEMCACHE_CONFIG_DIR/" + client, memcache_template: false, text: clientText },
+      { id: "provider", path: "$MEMCACHE_CONFIG_DIR/" + provider, memcache_template: false, text: providerText },
+    ] });
+  const fresh = render(dir, preset, { ...inputs, pool_mode: "new", MMC_LOCAL_CONFIG_PATH: "/different/client.conf" }).pdLaunch;
+  assert.equal(fresh.pool_mode, "new");
+  for (const step of fresh.steps.config) {
+    const made = run(step.command);
+    assert.equal(made.status, 0, made.stderr);
+    assert.notEqual(run(step.command).status, 0, "cannot replace an approved file");
+  }
+  for (const service of fresh.steps.service) {
+    assert.ok(service.description.includes(providerReady));
+    assert.ok(service.command.includes(providerReady));
+    const started = run(service.command);
+    assert.equal(started.status, 0, started.stderr);
+    assert.ok(started.stdout.includes("provider-started " + dir + "/" + service.host + "/" + provider));
+  }
+  const existing = render(dir, preset, inputs);
+  assert.equal(existing.pdLaunch.pool_mode, "existing");
+  for (const { host, paths } of existing.pdLaunch.preflight) {
+    assert.deepEqual(paths, [client, provider].map((file) => dir + "/" + host + "/" + file));
+    const check = existing.pdLaunch.steps.service.find((step) => step.host === host);
+    assert.ok(check.command.includes(dir + "/" + host));
+    for (const file of paths) assert.ok(check.command.includes(path.basename(file)));
+    assert.ok(check.description.includes(providerReady));
+    assert.doesNotMatch(check.command, /provider-started/);
+  }
+  const dProvider = dir + "/d/" + provider, dClient = dir + "/d/" + client;
+  const approved = fs.readFileSync(dProvider, "utf8"), clientBytes = fs.readFileSync(dClient, "utf8");
+  const startedWorker = run(existing.decode.command);
+  assert.equal(startedWorker.status, 0, startedWorker.stderr);
+  const configCheck = existing.pdLaunch.steps.config.find((step) => step.path === dProvider);
+  for (const value of ["true", "unknown", "", "false\n" + force + "=true"]) {
+    const invalid = approved.replace(force + " = false", value ? force + " = " + value : "");
+    fs.writeFileSync(dProvider, invalid);
+    for (const command of [existing.decode.command, configCheck.command, fresh.steps.service[1].command]) {
+      const result = run(command);
+      assert.notEqual(result.status, 0);
+      assert.ok(result.stderr.includes(provider));
+      assert.doesNotMatch(result.stdout, /(?:worker|provider)-started/);
+    }
+    assert.equal(fs.readFileSync(dProvider, "utf8"), invalid);
+    assert.equal(fs.readFileSync(dClient, "utf8"), clientBytes);
+    assert.equal(run(existing.prefill.command).status, 0);
+  }
+  fs.writeFileSync(dProvider, approved);
+  fs.writeFileSync(dClient, clientBytes.replace("dram.size = 0GB", "dram.size = 200GB"));
+  assert.notEqual(run(existing.decode.command).status, 0, "embedded clients cannot reserve the provider's capacity");
+  fs.writeFileSync(dClient, clientBytes + "ock.mmc.local_service.hbm.size=1GB\n");
+  assert.notEqual(run(existing.decode.command).status, 0);
+  fs.writeFileSync(dClient, clientBytes + "ubsio.disk.path=/dev/simulated\n");
+  assert.notEqual(run(existing.decode.command).status, 0, "the client must still pass the DRAM-only guard");
+  preset.pd_launch.pool_config[1].roles = ["prefill"];
+  assert.throws(() => render(dir, preset, inputs), /LocalService memcache_config on its host/);
+});
+
 test("only Memcache presets can select an explicit storage mode", () => {
   for (const mode of ["auto", "", null, true]) {
     const preset = presetFor(mode);

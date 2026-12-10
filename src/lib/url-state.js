@@ -14,6 +14,6 @@ export function replaceQuery(qs) {
 
 // Preparing a new pool is an explicit choice for one deployment.
 export function changesPoolSelection(query, updates, selection) {
-  return ["preset", "hardware", "variant", "strategy", "kv_offload"].some((key) =>
+  return ["preset", "point", "hardware", "variant", "strategy", "kv_offload"].some((key) =>
     Object.hasOwn(updates, key) && (updates[key] || null) !== (query.get(key) ?? selection[key] ?? null));
 }

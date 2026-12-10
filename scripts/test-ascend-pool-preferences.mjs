@@ -10,13 +10,13 @@ const variant = "default";
 
 test("a new pool selection is scoped to its preset and hardware, while ordinary controls retain it", () => {
   const query = new URLSearchParams({ hardware, variant, strategy: "pd_cluster", preset: "pd",
-    kv_offload: memcache, pool_mode: "new" });
+    kv_offload: memcache, point: "dram", pool_mode: "new" });
   const selected = Object.fromEntries(query);
-  for (const change of [{ preset: "second" }, { preset: "" }, { hardware: "ascend_910b" },
+  for (const change of [{ preset: "second" }, { preset: "" }, { point: "ssd" }, { hardware: "ascend_910b" },
     { strategy: "single_node_tp" }, { variant: "another" }, { kv_offload: "" }]) {
     assert.equal(changesPoolSelection(query, change, selected), true);
   }
-  for (const change of [{ preset: "pd" }, { hardware, variant }, { prefill_rank: 1 }, { frontend: "python" }]) {
+  for (const change of [{ preset: "pd" }, { point: "dram" }, { hardware, variant }, { prefill_rank: 1 }, { frontend: "python" }]) {
     assert.equal(changesPoolSelection(query, change, selected), false);
   }
   const shortLink = new URLSearchParams({ preset: "pd", pool_mode: "new" });

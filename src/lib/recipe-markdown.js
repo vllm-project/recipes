@@ -64,7 +64,7 @@ function serveSection(r) {
       const { container, config = [], service = [] } = r.pd_launch.steps || {};
       const containers = (container?.hosts || []).filter((host) => host.command);
       if (r.pd_launch.pool_mode) out.push(r.pd_launch.pool_mode === "new"
-        ? "Prepare a new Memcache pool using the configuration templates in the selected image."
+        ? "Prepare the configuration files for the selected Memcache deployment."
         : "Connect to the existing Memcache pool using its approved LocalService files and running endpoints.", "");
       out.push(containers.length
         ? "Start one container on each host. The remaining steps run inside those containers, in a separate shell for each process."
@@ -285,7 +285,7 @@ function pdOptions(recipe, resolved, strategies) {
   if (!resolved.options.strategies.includes("pd_cluster")) return [];
   if (resolved.rendering?.pd_launch) return [
     "- This pool preset fixes the physical hosts, devices, role sizes, Ascend proxy, and transfer connector.",
-    ...(resolved.rendering.pd_launch.can_create_pool ? ["- `pool_mode=existing` checks an existing Memcache pool. `pool_mode=new` prepares fresh configurations from the image templates."] : []),
+    ...(resolved.rendering.pd_launch.can_create_pool ? ["- `pool_mode=existing` checks an existing Memcache pool. `pool_mode=new` prepares fresh configurations for the selected deployment."] : []),
     "- `prefill_rank` and `decode_rank` select the displayed role node. `node_commands[]` includes all hosts and their instances.",
   ];
   const pd = strategies.pd_cluster;
