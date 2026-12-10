@@ -20,9 +20,9 @@
       "repo": "SOMEONEUNSEEN/vllm-ascend",
       "ref": "preview/recipes-1306-kv-pools",
       "path": "recipes",
-      "sha": "b1147551539997dac1510fbf84a249f567ab6cdf",
-      "tree_sha": "504ce2be098f934e676b7a73ad1fe3c2e9f2b251",
-      "resolved_at": "2026-12-09T03:38:21Z"
+      "sha": "3e22f6c328770089816ca58e1f7c89dff3494632",
+      "tree_sha": "6d7d56ad50ad50282a845cde271407b5802acccf",
+      "resolved_at": "2026-12-10T06:38:45.060Z"
     },
     "vllm-metal": {
       "repo": "vllm-project/vllm-metal",
