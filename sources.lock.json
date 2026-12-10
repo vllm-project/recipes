@@ -4,17 +4,17 @@
       "repo": "vllm-project/vllm",
       "ref": "main",
       "path": "recipes",
-      "sha": "400090cbf663e475825a9b662e325420c4b6e7b3",
-      "tree_sha": "754b2262b0bae059bfa2cae2c89757c39203f9eb",
-      "resolved_at": "2026-12-10T17:37:58.430Z"
+      "sha": "0a48cf7b82702a4393a705f8d42a1d9ae7b5eb93",
+      "tree_sha": "0ec2e81f96e7b57f73ac3218567d2cecf28e1719",
+      "resolved_at": "2026-12-10T19:40:17.735Z"
     },
     "vllm-omni": {
       "repo": "vllm-project/vllm-omni",
       "ref": "main",
       "path": "recipes",
-      "sha": "da604a88d672aaa3694ebf9d9c0a221c5e32bc1a",
-      "tree_sha": "7992925cb0212e2c32fa8cdfce82e8c69dffaf6b",
-      "resolved_at": "2026-12-10T17:38:00.029Z"
+      "sha": "0f9ded37da921e8d6d87bfa1e4a19c9d236e3815",
+      "tree_sha": "aa00b21f7f38b44a57a37c6f4b2d3b0aaf1cf27b",
+      "resolved_at": "2026-12-10T19:40:19.882Z"
     },
     "vllm-ascend": {
       "repo": "vllm-project/vllm-ascend",
