@@ -4,14 +4,14 @@ import { useState, useMemo, useCallback, useEffect, useId, useRef } from "react"
 import { createPortal } from "react-dom";
 import { track } from "@vercel/analytics";
 import { useSearchParams } from "next/navigation";
-import { changesPoolSelection, replaceQuery } from "@/lib/url-state";
+import { applyRecipeQueryUpdates, changesPoolSelection, replaceQuery } from "@/lib/url-state";
 import { Copy, Check, Terminal, Gauge, Sparkles, ChevronDown, Package, Info, Zap, Globe, Wrench, Brain, ExternalLink } from "lucide-react";
 import { checkpointLink } from "@/lib/checkpoint-link";
 import { HuggingFaceIcon, ModelScopeIcon } from "@/components/icons/PlatformLogos";
 import { hubPipInstall, maxVersion, resolveInstall, nvidiaNightlyPipInstall, isFeatureAllowedForVariant, restoreVariantDefaults, FEATURE_MUTEX, hardwareInstall, hwPipOverride, multiNodeFloor, resolveCommand, recommendStrategy, isPrecisionCompatible, isHardwareSupported, isVariantHardwareSupported, fitsSingleNode, isHardwareScalable, isKvStoreBrandSupported, variantRunsOnHardware, variantVramMinimumGb, pickFittingVariant, pickLinkedVariant, pickDefaultHardware, resolveSingleNodeTp, lastIntFlag, computeDockerMeta, dockerMetaForDevices, cu129DockerImage, LAST_CU129_RELEASE, buildDockerRun, resolveOmniCommand, pdPoolModes, pdPcpDeployment, pdPoolDefaultNodes, pdRoleParallelism, defaultModeFor, isModeSupported, isModeAllowedForVariant, resolveModeKey, isFeatureAllowedForStrategy, isFeatureSupportedOnHardware, isKvOffloadAllowedForStrategy, isKvOffloadSupportedForRecipe, isKvOffloadBrandSupported, isKvOffloadInstallable, isPipInstallAvailable, kvOffloadInstallSteps, resolveKvOffloadOption, strategyAllowsKvOffload, MAX_NODES, nodesForStrategy, isStrategyReachable, isStrategySupportedOnHardware, effectiveCompatibleStrategies, needsMultiNode, multiNodeUnavailable, resolveFrontend, isFrontendSupported, isDynamoSupportedOnHardware, smgUnsupportedReason, pdConnectorUnavailableReason, ascendPdUnavailableReason } from "@/lib/command-synthesis";
 import { envToExports } from "@/lib/env-format";
 import { resolveOmniTasks, resolveOmniTaskForHardware } from "@/lib/omni-tasks";
-import { effectivePreset, isAscendPoolOption, matchingPoolPresets, matchingPresets, poolPresetForSelection, presetPoints, presetSelect, resolvePresetKey, withPreset } from "@/lib/recipe-presets";
+import { effectivePreset, isAscendPoolOption, matchingPoolPresets, matchingPresets, poolPresetForSelection, presetPoints, presetSelect, resolvePresetKey, strategySelectionUpdate, withPreset } from "@/lib/recipe-presets";
 import { requestedPoolPreset, resolveSelection } from "@/lib/recipe-render";
 import { copySelectionMarkdown, selectionUrls } from "@/lib/recipe-markdown";
 import { poolClients, resolveClientModelId, resolveClientTarget } from "@/lib/recipe-clients";
@@ -1488,19 +1488,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
         sp.delete("pool_mode");
         setPoolMode("existing");
       }
-      for (const [k, v] of Object.entries(updates)) {
-        if (v && v !== "default" && v !== recommended) sp.set(k, v);
-        else sp.delete(k);
-      }
-      // A preset belongs to one strategy, and the recommended strategy (which
-      // the URL otherwise omits) depends on the node count a preset may set:
-      // a link naming a preset names its strategy too, or reloading it can
-      // land on another strategy (and that strategy's default preset).
-      if (sp.get("preset") && !sp.get("strategy")) {
-        const s = updates.strategy || selectionRef.current.strategy;
-        if (s) sp.set("strategy", s);
-      }
-      const qs = sp.toString();
+      const qs = applyRecipeQueryUpdates(sp, updates, selectionRef.current.strategy, recommended);
       pendingQs.current = qs;
       replaceQuery(qs);
     },
@@ -1691,20 +1679,21 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
   // `preset` rides along when a Preset pill for another strategy triggers the
   // switch (see selectPreset); otherwise the pick is cleared.
   const selectStrategy = (s, { preset = "" } = {}) => {
+    const updates = strategySelectionUpdate(recipe, activeServingStrategy, activePoolPreset, s, preset);
+    if (!updates) return;
     setStrategyOverride(s);
     // Grow the cluster to this strategy's GPU floor so the pick is immediately
     // valid instead of rendering below its own bar.
     const needed = nodesNeededFor(s);
     const grow = needed > nodeCount;
     if (grow) setNodeCount(needed);
-    const backend = recipe.presets?.[preset]?.select?.kv_offload;
-    const leavePool = activePoolPreset && !isAscendPoolOption(backend);
+    const leavePool = activePoolPreset && !isAscendPoolOption(updates.kv_offload);
     if (leavePool) {
       setKvOffload("");
       setPresetPick(preset || null);
       setPointPick(null);
     }
-    syncUrl({ strategy: s, preset, point: "", ...((activePoolPreset || isAscendPoolOption(backend)) && { kv_offload: backend || "" }), ...(grow && { nodes: String(needed) }) });
+    syncUrl({ ...updates, ...(grow && { nodes: String(needed) }) });
     // Persisted per-recipe (keyed by hf_id), so picking TP here doesn't
     // affect any other recipe's default. Spec-decoding auto-enable for
     // latency strategies is handled by an effect below so it also fires
@@ -1722,10 +1711,11 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
   const selectKvOffload = (v) => {
     const key = isAscendPoolOption(v) ? poolPresetForSelection(recipe, hwId, activeServingStrategy, variant, v, presetPick) : null;
     if (isAscendPoolOption(v) && !key) return;
+    const clearStrategy = !!activePoolPreset && !key && !isStrategySupported(activeServingStrategy);
     if (key || activePoolPreset) {
       setPresetPick(key || "baseline");
       setPointPick(null);
-      if (!key && !isStrategySupported(activeServingStrategy)) setStrategyOverride("");
+      if (clearStrategy) setStrategyOverride("");
     }
     setKvOffload(v);
     // Off resets the Mooncake sub-state (instances count + rendered instance)
@@ -1736,8 +1726,8 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
       setKvInstances(null);
       setKvInstanceIdx(0);
     }
-    syncUrl({ kv_offload: v, ...(key || activePoolPreset ? { preset: key || "baseline", point: "", ...(!key && !isStrategySupported(activeServingStrategy) && { strategy: "" }) } : {}), ...(v ? {} : { kv_instances: "", kv_instance: "" }) });
-    saveRecipeState(recipe.hf_id, { ...kvOffloadPreference(recipe, v, key), ...(v ? {} : { kvInstances: undefined }) });
+    syncUrl({ kv_offload: v, ...(key || activePoolPreset ? { preset: key || "baseline", point: "", ...(clearStrategy && { strategy: "" }) } : {}), ...(v ? {} : { kv_instances: "", kv_instance: "" }) });
+    saveRecipeState(recipe.hf_id, { ...kvOffloadPreference(recipe, v, key, clearStrategy), ...(v ? {} : { kvInstances: undefined }) });
   };
 
   // Mooncake instance count. The active topology's default stays out of the
@@ -3061,7 +3051,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
                     controls={choosePool ? pdPoolChoiceId : undefined}
                     onClick={() => {
                       if (choosePool) document.getElementById(pdPoolChoiceId)?.focus();
-                      else if (poolOnly) selectPreset(pdPoolChoices[0].key);
+                      else if (poolOnly && s !== activeServingStrategy) selectPreset(pdPoolChoices[0].key);
                       else selectStrategy(s);
                     }}
                     title={choosePool ? "Choose a qualified PD pool in the Preset row." : supported

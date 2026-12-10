@@ -435,6 +435,18 @@ export function selectionMarkdown(recipe, resolved, { strategies, taxonomy, urls
   return lines.join("\n");
 }
 
+export function recipeAgentPrompt({ hfId, summary, markdownUrl, pooled }) {
+  const steps = pooled
+    ? 'Fetch the recipe. Follow the steps under "Serve" in order, using the host or container specified for each step.'
+    : 'Fetch it, check that the GPUs here match that configuration, then run the commands under "Install" and "Serve".';
+  return [
+    `Deploy ${hfId} with vLLM${pooled ? "" : " on this machine"}, following this recipe${summary ? ` (rendered for ${summary})` : ""}:`,
+    markdownUrl,
+    "",
+    `${steps} If the hardware differs, change the URL's query string (the recipe lists the options under "Other configurations") and fetch it again.`,
+  ].join("\n");
+}
+
 // The builder omits the guide from its initial payload. Fetch it only on copy,
 // keeping site-specific inputs in the locally resolved commands.
 export async function copySelectionMarkdown(recipe, resolved, options) {

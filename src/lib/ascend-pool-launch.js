@@ -171,6 +171,16 @@ function configHosts(preset, entry) {
     : preset.pd_launch.hosts;
 }
 
+function configPathVariable(path) {
+  const [name] = requiredVariables(path);
+  return isEnvPassthrough(name, path.trim()) ? name : undefined;
+}
+
+function poolEnvExport(name, value, bindings) {
+  if (isEnvPassthrough(name, value) && !Object.hasOwn(bindings, name)) return "export " + name;
+  return "export " + name + "=" + template(value, bindings, true);
+}
+
 function validatePoolSteps(preset, backend) {
   const layout = preset.pd_launch, hosts = layout.hosts;
   const { container, pool_config = [], pool_service = [] } = layout;
@@ -247,19 +257,50 @@ function memcacheTemplateCommand(entry, vars, path) {
     "python3 - " + [path, entry.memcache_template || "-", ...args].join(" \\\n  ") + " <<'PY'", createMemcacheConfig, "PY"];
 }
 
-function poolConfigCommand(entry, body, vars, path, pathVariable, memcacheMode) {
+// Authored commands retain their quoting and shell syntax. Pass site values as
+// data before the command, so a dollar sign or a quote cannot change the script.
+function bindShellCommand(command, vars) {
+  const names = unique(Array.from(command.matchAll(reference), (m) => m.groups.name || m.groups.plain));
+  const exports = names.filter((name) => Object.hasOwn(vars, name))
+    .map((name) => "export " + name + "=" + quote(vars[name]));
+  return [...exports, command].join("\n");
+}
+
+// References in serialized JSON occur inside strings. Encode each replacement
+// for JSON separately from quoting it for the shell. Values from the invoking
+// shell are only known at runtime, so pass them to its JSON encoder as argv.
+function jsonConfigWriter(body, vars, path) {
+  const args = [];
+  const format = body.replaceAll("%", "%%").replace(reference, (ref, ...match) => {
+    const { plain, name = plain } = match.at(-1);
+    if (Object.hasOwn(vars, name)) {
+      const encoded = JSON.stringify(template(ref, vars)).slice(1, -1);
+      return encoded.replaceAll("%", "%%");
+    }
+    args.push(template(ref, vars, true));
+    return "%s";
+  });
+  // A serialized JSON string contains no literal newline, so its data cannot
+  // terminate this quoted heredoc. Only runtime replacements need an encoder.
+  const writer = args.length ? "python3 -c 'import json, sys\n"
+    + "sys.stdout.write(sys.stdin.read() % tuple(json.dumps(v, ensure_ascii=False)[1:-1] for v in sys.argv[1:]))' "
+    + args.join(" ") : "cat";
+  return writer + " > " + path + " <<'JSON'\n" + (args.length ? format : format.replaceAll("%%", "%")) + "\nJSON";
+}
+
+function poolConfigCommand(entry, body, vars, path, pathVariable, memcacheMode, defaults) {
   const bound = (name) => Object.hasOwn(vars, name);
   const required = unique([...requiredVariables(entry.path), ...requiredVariables(body)]);
   return [
     ...commentLines(entry.note), "set -eu",
-    ...(pathVariable && entry.default ? ["export " + pathVariable + '="${' + pathVariable + ":-" + entry.default + '}"'] : []),
+    ...defaults,
     ...(pathVariable && !entry.default && !bound(pathVariable)
       ? [': "${' + pathVariable + ':?Export this path or set it in the Endpoints panel before pasting}"'] : []),
     ...required.filter((name) => !bound(name) && name !== pathVariable)
       .map((name) => ': "${' + name + ':?Set this value in the Endpoints panel or export it before pasting}"'),
     ...(memcacheMode === "new" ? memcacheTemplateCommand(entry, vars, path) : [
       'mkdir -p "$(dirname ' + path + ')"',
-      "cat > " + path + " <<EOF", template(body, vars), "EOF",
+      entry.content != null ? jsonConfigWriter(body, vars, path) : "printf '%s\\n' " + template(body, vars, true) + " > " + path,
     ]),
   ].join("\n");
 }
@@ -288,10 +329,11 @@ function poolContainerVolumes(host, cacheMount) {
 // Docker metadata; the preset adds only what pooling needs on top of them.
 export function poolContainerCommand(host, meta) {
   if (!meta?.image || !meta.isNpu) return null;
+  const hostIpc = host.ipc === "host" || (!host.shm_size && meta.ipc === "host");
   const flags = [
     ascendDockerFlags(meta.npuDeviceCount, meta.npuDeviceIds, []),
     "--privileged --net=host",
-    host.ipc === "host" || meta.ipc === "host" ? "--ipc=host" : "--shm-size=" + (host.shm_size || meta.shmSize || "16g"),
+    hostIpc ? "--ipc=host" : "--shm-size=" + (host.shm_size || meta.shmSize || "16g"),
     ...(host.devices || []).map((device) => "--device " + device),
     ...poolContainerVolumes(host, meta.cacheMount),
     ...(host.passthrough_env || []).map((name) => "-e " + name),
@@ -306,7 +348,7 @@ export function poolContainerCommand(host, meta) {
     ...(host.host_prep ? [host.host_prep, ""] : []),
     'docker run -it --name "$NAME" \\',
     ...flags.map((flag) => "  " + flag + " \\"),
-    '  -it "$IMAGE" bash',
+    '  "$IMAGE" bash',
   ].join("\n");
 }
 
@@ -789,8 +831,7 @@ export function renderSingleEnginePool(preset, argv, env, poolInputs = {}) {
   for (const [name, value] of Object.entries(env)) {
     if (!envName.test(name)) throw new RangeError("single_engine_pool: invalid environment key " + name);
     resolvedEnv[name] = template(value, bindings);
-    if (isEnvPassthrough(name, value) && !Object.hasOwn(bindings, name)) lines.push("export " + name);
-    else lines.push("export " + name + "=" + template(value, bindings, true));
+    lines.push(poolEnvExport(name, value, bindings));
   }
   lines.push(memcache ? makeCheck(["$MMC_LOCAL_CONFIG_PATH"], {}, pool.memcache_storage)
     : 'test -r "$MOONCAKE_CONFIG_PATH" || { echo "Cannot read $MOONCAKE_CONFIG_PATH" >&2; exit 1; }');
@@ -834,6 +875,25 @@ export function renderAscendPoolLaunch({ preset, pdNodes, poolInputs = {}, build
       inputs.push({ key, host, variable, label: variable });
       if (poolInputs[key]) hostBindings.get(host)[variable] = String(poolInputs[key]);
     }
+  }
+  const configDefaults = new Map(layout.hosts.map((host) => [host, new Map()]));
+  for (const entry of layout.pool_config || []) {
+    const name = configPathVariable(entry.path);
+    if (!name || !entry.default) continue;
+    for (const host of configHosts(preset, entry)) {
+      const defaults = configDefaults.get(host);
+      if (defaults.has(name) && defaults.get(name) !== entry.default)
+        fail("conflicting defaults for " + name + " on " + host);
+      defaults.set(name, entry.default);
+    }
+  }
+  // Each step runs in a separate shell. Apply only defaults for paths it reads
+  // on this host; an explicit site binding already supplies the path literally.
+  function pathDefaultExports(host, values) {
+    const defaults = configDefaults.get(host), vars = hostBindings.get(host);
+    const names = unique(values.flatMap((value) => [...requiredVariables(value)]));
+    return names.filter((name) => defaults.has(name) && !Object.hasOwn(vars, name))
+      .map((name) => "export " + name + '="${' + name + ":-" + defaults.get(name) + '}"');
   }
   const workers = [], localFiles = new Map(layout.hosts.map((host) => [host, new Map()]));
   function addLocalFile(host, path, storage = "ssd") {
@@ -891,12 +951,13 @@ export function renderAscendPoolLaunch({ preset, pdNodes, poolInputs = {}, build
       if (paths.length) checks.push(makeCheck(paths, vars, tier));
     }
     hostChecks.set(host, checks.join("\n"));
-    const script = "set -eu\n" + hostChecks.get(host);
-    preflight.push({ host, paths: [...files.values()].map((file) => template(file.path, vars)), command: script, argv: ["bash","-c",script] });
+    const paths = [...files.values()].map((file) => file.path);
+    const script = ["set -eu", ...pathDefaultExports(host, paths), hostChecks.get(host)].join("\n");
+    preflight.push({ host, paths: paths.map((path) => template(path, vars)), command: script, argv: ["bash","-c",script] });
   }
   // Steps before the workers. Unbound `$VAR` references stay in the command
   // for the Endpoints panel or the pasting shell to supply.
-  const steps = {}, configDefaults = new Map();
+  const steps = {};
   if (layout.container) {
     const spec = layout.container;
     const hostPrep = poolMode === "existing" ? spec.reuse_host_prep : spec.host_prep;
@@ -906,8 +967,7 @@ export function renderAscendPoolLaunch({ preset, pdNodes, poolInputs = {}, build
         collectSiteFields(host, [hostPrep, ...(spec.volumes || []), ...(spec.devices || [])]);
         return { host, shm_size: spec.shm_size, ipc: spec.ipc, name: spec.name,
           npu_ids: unique(workers.filter((worker) => worker.host === host).flatMap((worker) => worker.devices)).sort((a, b) => a - b),
-          // Authored as a shell line; a bound site value replaces its variable verbatim.
-          host_prep: template((hostPrep || "").trim(), vars),
+          host_prep: bindShellCommand((hostPrep || "").trim(), vars),
           volumes: (spec.volumes || []).map((volume) => template(volume, vars, true)),
           devices: (spec.devices || []).map((device) => template(device, vars, true)),
           passthrough_env: spec.passthrough_env || [],
@@ -922,14 +982,10 @@ export function renderAscendPoolLaunch({ preset, pdNodes, poolInputs = {}, build
   for (const entry of poolMode === "existing" ? [] : layout.pool_config || []) {
     const targets = configHosts(preset, entry);
     const body = entry.text != null ? entry.text.trimEnd() : JSON.stringify(entry.content, null, 2);
-    const variable = /^\$\{?([A-Za-z_]\w*)\}?$/.exec(entry.path.trim())?.[1];
+    const variable = configPathVariable(entry.path);
     for (const host of targets) {
       collectSiteFields(host, [entry.path, body]);
       const vars = hostBindings.get(host);
-      if (variable && entry.default) {
-        if (!configDefaults.has(host)) configDefaults.set(host, {});
-        configDefaults.get(host)[variable] = entry.default;
-      }
       const path = template(entry.path, vars);
       const files = hostFiles.get(host);
       const target = template(entry.path, vars, true);
@@ -942,7 +998,7 @@ export function renderAscendPoolLaunch({ preset, pdNodes, poolInputs = {}, build
       }
       files.set(target, { contents, source: entry.memcache_template, fallback: entry.default });
       steps.config.push({ id: entry.id, label: entry.label || entry.id, host, hosts: [host], path, note: entry.note || "",
-        command: poolConfigCommand(entry, body, vars, target, variable, poolMode) });
+        command: poolConfigCommand(entry, body, vars, target, variable, poolMode, pathDefaultExports(host, [entry.path, body])) });
     }
   }
   steps.service = (poolMode === "existing" ? [] : layout.pool_service || []).map((entry) => {
@@ -950,14 +1006,14 @@ export function renderAscendPoolLaunch({ preset, pdNodes, poolInputs = {}, build
     const config = providers.get(entry.id);
     collectSiteFields(entry.host, [entry.command], config && "MMC_LOCAL_CONFIG_PATH");
     const description = [entry.description, entry.ready_when].filter(Boolean).join(" ");
-    const lines = [...commentLines(entry.note), ...commentLines(entry.ready_when)];
+    const lines = [...commentLines(entry.note), ...commentLines(entry.ready_when), ...pathDefaultExports(entry.host, [config || "", entry.command])];
     if (config) {
       lines.push("set -eu", "export MMC_LOCAL_CONFIG_PATH=" + template(config, vars, true),
         makeCheck(["$MMC_LOCAL_CONFIG_PATH"], {}, entry.memcache_storage));
     }
     const commandVars = { ...vars };
     if (config) delete commandVars.MMC_LOCAL_CONFIG_PATH;
-    lines.push(template(entry.command, commandVars));
+    lines.push(bindShellCommand(entry.command, commandVars));
     return { id: entry.id, label: entry.label || entry.id, host: entry.host, description, note: entry.note || "", command: lines.join("\n") };
   });
   if (poolMode === "existing") {
@@ -967,13 +1023,14 @@ export function renderAscendPoolLaunch({ preset, pdNodes, poolInputs = {}, build
       for (const [index, { path: file, storage }] of [...files.values()].entries()) {
         const path = template(file, vars);
         steps.config.push({ id: "local-" + index, label: path.split("/").pop(), host, hosts: [host], path,
-          command: "set -eu\n" + makeCheck([file], vars, storage) });
+          command: ["set -eu", ...pathDefaultExports(host, [file]), makeCheck([file], vars, storage)].join("\n") });
       }
       const readiness = (layout.pool_service || []).filter((service) => providers.has(service.id) && service.host === host)
         .map((service) => service.ready_when).filter(Boolean);
+      const paths = [...files.values()].map((file) => file.path);
       steps.service.push({ id: "check-" + host, host, label: "Check existing pool endpoints",
         description: ["Read the MetaService and ConfigStore addresses from each approved LocalService config.", ...readiness].join(" "),
-        command: [...readiness.flatMap(commentLines), "set -eu", "python3 - " + [...files.values()].map((file) => template(file.path, vars, true)).join(" ") + " <<'PY'",
+        command: [...readiness.flatMap(commentLines), "set -eu", ...pathDefaultExports(host, paths), "python3 - " + paths.map((path) => template(path, vars, true)).join(" ") + " <<'PY'",
           checkMemcacheEndpoints, "PY"].join("\n") });
     }
   }
@@ -988,11 +1045,11 @@ export function renderAscendPoolLaunch({ preset, pdNodes, poolInputs = {}, build
         const usesStore = storeWorkers.has(worker.id);
         const workerUnset = usesStore ? storeUnset : unset;
         if (workerUnset.length) lines.push("unset " + workerUnset.join(" "));
-        for (const [name, fallback] of Object.entries(configDefaults.get(host) || {}))
-          lines.push("export " + name + '="${' + name + ":-" + fallback + '}"');
+        const checkedPaths = usesStore ? [...localFiles.get(host).values()].map((file) => file.path) : [];
+        lines.push(...pathDefaultExports(host, [...Object.values(worker.env), ...checkedPaths]));
         for (const [key, value] of Object.entries(worker.env)) {
           env[key] = template(value, vars);
-          lines.push("export " + key + "=" + template(value, vars, true));
+          lines.push(poolEnvExport(key, value, vars));
         }
         if (usesStore) {
           if (backend === "memcache") lines.push(hostChecks.get(host));

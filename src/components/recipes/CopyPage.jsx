@@ -11,6 +11,7 @@ import { useEffect, useRef, useState } from "react";
 import { track } from "@vercel/analytics";
 import { Bot, Braces, Check, ChevronDown, Copy, ExternalLink, FileText } from "lucide-react";
 import { useSelection } from "@/lib/selection-store";
+import { recipeAgentPrompt } from "@/lib/recipe-markdown";
 
 const COPIED_MS = 2000;
 
@@ -76,14 +77,7 @@ export function CopyPage({ hfId, labels }) {
   // Markdown itself, so the prompt stays short and the recipe stays current.
   async function copyPrompt() {
     track("copy_page", { action: "copy_prompt", hfId });
-    // The URL sits on its own line, so no punctuation is read as part of it.
-    const prompt = [
-      `Deploy ${hfId} with vLLM on this machine, following this recipe${summary ? ` (rendered for ${summary})` : ""}:`,
-      `${window.location.origin}${mdPath}`,
-      "",
-      (sel?.copyMarkdown ? "Run the worker and proxy commands under \"Serve\" in the specified containers. " : "Fetch it, check that the GPUs here match that configuration, then run the commands under \"Install\" and \"Serve\". ")
-        + "If the hardware differs, change the URL's query string (the recipe lists the options under \"Other configurations\") and fetch it again.",
-    ].join("\n");
+    const prompt = recipeAgentPrompt({ hfId, summary, markdownUrl: window.location.origin + mdPath, pooled: !!sel?.copyMarkdown });
     try {
       await navigator.clipboard.writeText(prompt);
       setPromptCopied(true);

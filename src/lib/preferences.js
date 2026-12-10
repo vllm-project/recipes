@@ -52,14 +52,13 @@ export function loadRecipeState(hfId) {
 
 // A backend can have several qualified launches on the same hardware. Store
 // the user's explicit preset and its strategy together with the backend.
-export function kvOffloadPreference(recipe, backend, pick) {
+export function kvOffloadPreference(recipe, backend, pick, clearStrategy = false) {
   const preset = recipe.presets?.[pick];
   const pool = isAscendPoolOption(backend) && preset?.select?.kv_offload === backend;
-  return {
-    kvOffload: backend || undefined,
-    poolPreset: pool ? pick : undefined,
-    ...(pool && { strategy: preset.strategy }),
-  };
+  const preference = { kvOffload: backend || undefined, poolPreset: pool ? pick : undefined };
+  if (pool) preference.strategy = preset.strategy;
+  else if (clearStrategy) preference.strategy = undefined;
+  return preference;
 }
 
 export function restorePoolPreference(recipe, hwId, variant, query, saved) {
