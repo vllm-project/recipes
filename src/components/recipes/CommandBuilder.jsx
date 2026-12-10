@@ -432,9 +432,9 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
   const [variant, setVariant] = useState(initial.variantKey);
   const [hwId, setHwId] = useState(initial.hwId);
   const scopedVariants = recipe.meta?.supported_variants?.[hwId];
-  const [frontend, setFrontend] = useState(() =>
-    resolveFrontend(recipe, searchParams.get("frontend") || undefined, taxonomy)
-  );
+  // The requested frontend; `effectiveFrontend` resolves it against the
+  // current variant, whose `supported_frontends` may change the fallback.
+  const [frontend, setFrontend] = useState(() => searchParams.get("frontend") || undefined);
 
   // Active omni task — drives the `vllm serve --omni` model_id swap (Wan2.2's
   // T2V/I2V/TI2V) and the cURL endpoint/body shown in the Try-it popover.
@@ -4016,11 +4016,11 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
                   {" "}vLLM refuses to start if the configuration needs a feature only the Python frontend has.
                 </>
               ) : effectiveFrontend === "python" ? (
-                "Forces the Python frontend."
-              ) : isFrontendSupported(recipe, "rust", currentVariant) ? (
-                "vLLM uses the Rust frontend when it supports this configuration and the Python frontend otherwise. Needs vLLM 0.36 or later; earlier releases use the Python frontend."
+                isFrontendSupported(recipe, "rust", currentVariant)
+                  ? "Forces the Python frontend."
+                  : "The Rust frontend is unavailable for this configuration, so commands force the Python frontend."
               ) : (
-                "The Rust frontend is unavailable for this configuration, so vLLM uses the Python frontend."
+                "vLLM uses the Rust frontend when it supports this configuration and the Python frontend otherwise. Needs vLLM 0.36 or later; earlier releases use the Python frontend."
               )}
             </p>
           </ConfigRow>
