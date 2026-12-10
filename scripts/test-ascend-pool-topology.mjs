@@ -15,7 +15,7 @@ const strategies = loadStrategies();
 const mask = (size) => Array.from({ length: size }, (_, i) => i);
 const option = (argv, key) => argv.includes(key) ? argv[argv.indexOf(key) + 1] : undefined;
 
-// Four-host PP group on Prefill, four independent serving ranks on Decode.
+// Four-host PP group on Prefill, four serving ranks in the same DP group on Decode.
 function kimi(hardware = "ascend_910c") {
   const recipe = ascendPdRecipe();
   recipe.meta.hardware = { [hardware]: "supported" };
@@ -38,9 +38,9 @@ function kimi(hardware = "ascend_910c") {
         { start: decode.map((i) => i.id), wait: "http_ready" }, { start: ["proxy"] }] },
     env: { MMC_LOCAL_CONFIG_PATH: "/srv/local.ini", PYTHONHASHSEED: "0" },
     roles: {
-      prefill: { tp: 4, pp: 4, pcp: 4, parallelism: "tep", args: ["--master-port", "7060"], instances: prefill },
+      prefill: { tp: 4, pp: 4, pcp: 4, parallelism: "tep", args: ["--master-port", "7060"], processes: prefill },
       decode: { tp: 16, dcp: 16, rank_arg: "rank", parallelism: "dep",
-        args: ["--data-parallel-address", "$HOST_D0", "--data-parallel-rpc-port", "13389"], instances: decode },
+        args: ["--data-parallel-address", "$HOST_D0", "--data-parallel-rpc-port", "13389"], processes: decode },
     },
   } };
   return recipe;
@@ -65,10 +65,10 @@ function miniMaxRecipe() {
   preset.select.kv_offload = "ascend_store_mooncake";
   preset.pd_launch = { hosts: ["p", "d1", "d2"], proxy: { host: "p" } };
   preset.roles = {
-    prefill: { parallelism: "tep", tp: 4, pp: 4, instances: [
+    prefill: { parallelism: "tep", tp: 4, pp: 4, processes: [
       { id: "p", host: "p", devices: mask(16), dp_start: 0, local_dp: 1, http_port: 19100, lookup_id: 37000 },
     ] },
-    decode: { parallelism: "dep", tp: 4, rank_arg: "rank", instances: Array.from({ length: 8 }, (_, rank) => ({
+    decode: { parallelism: "dep", tp: 4, rank_arg: "rank", processes: Array.from({ length: 8 }, (_, rank) => ({
       id: "worker" + rank, host: rank < 4 ? "d1" : "d2", dp_start: rank, local_dp: 1,
       devices: mask(4).map((i) => i + 4 * (rank % 4)), http_port: 19200 + rank, lookup_id: 37100 + rank,
     })) },
@@ -92,7 +92,7 @@ test("MiniMax pool ranks select physical hosts independently of the engine count
   }
 });
 
-// Compare the interactive stage tabs and each copyable instance to the
+// Compare the interactive stage tabs and each copyable process to the
 // complete JSON rendering and the exact order of the Markdown code blocks.
 function stageView(recipe) {
   const preset = recipe.presets.ascend_pd;
@@ -103,16 +103,16 @@ function stageView(recipe) {
   const page = "https://recipes.vllm.ai/test/Ascend-PD";
   const md = selectionMarkdown(recipe, resolved, { taxonomy, strategies, urls: { page, json: page + ".json" } });
   const serve = md.split("## Serve\n")[1].split("\n## ")[0];
-  const scripts = tabs.flatMap((tab) => tab.isRouter ? [tab.command] : tab.nodes.flatMap((node) => node.instances.map((p) => p.command)));
+  const scripts = tabs.flatMap((tab) => tab.isRouter ? [tab.command] : tab.nodes.flatMap((node) => node.processes.map((p) => p.command)));
   assert.deepEqual(Array.from(serve.matchAll(/^```bash\n([\s\S]+?)\n```$/gm), (match) => match[1]), scripts);
   return { tabs, serve };
 }
 
 test("MiniMax A3 splits Decode by startup stage and waits before the next host", () => {
   const recipe = miniMaxRecipe(), preset = recipe.presets.ascend_pd;
-  const ids = preset.roles.decode.instances.map((worker) => worker.id);
+  const ids = preset.roles.decode.processes.map((worker) => worker.id);
   preset.pd_launch.stages = [
-    { start: ids.slice(0, 4), wait: { instance: ids[0], log_contains: "Started DP Coordinator process" } },
+    { start: ids.slice(0, 4), wait: { process: ids[0], log_contains: "Started DP Coordinator process" } },
     { start: ids.slice(4), wait: { http_ready: ids } },
     { start: ["p"], wait: "http_ready" }, { start: ["proxy"] },
   ];
@@ -122,7 +122,7 @@ test("MiniMax A3 splits Decode by startup stage and waits before the next host",
   ]);
   for (const [i, tab] of tabs.slice(0, 2).entries()) {
     assert.equal(tab.nodes.length, 1);
-    assert.deepEqual(tab.nodes[0].instances.map((p) => p.id), ids.slice(i * 4, i * 4 + 4));
+    assert.deepEqual(tab.nodes[0].processes.map((p) => p.id), ids.slice(i * 4, i * 4 + 4));
   }
   assert.match(serve, /on d1[\s\S]+Started DP Coordinator process[\s\S]+on d2[\s\S]+Wait for the decode HTTP endpoints[\s\S]+### Prefill/);
   assert.match(tabs[0].waits[0], /worker0.*Started DP Coordinator process/);
@@ -134,9 +134,9 @@ test("MiniMax 950DT starts both Decode hosts together before Prefill", () => {
   recipe.meta.hardware = { [preset.hardware]: "supported" };
   recipe.variants.default.supported_hardware = [preset.hardware];
   preset.roles.prefill.pp = 2;
-  preset.roles.prefill.instances[0].devices = mask(8);
+  preset.roles.prefill.processes[0].devices = mask(8);
   preset.roles.decode.rank_arg = "start_rank";
-  preset.roles.decode.instances = ["d1", "d2"].map((id, i) => ({
+  preset.roles.decode.processes = ["d1", "d2"].map((id, i) => ({
     id, host: id, devices: mask(8), local_dp: 2, dp_start: i * 2, http_port: 31060, lookup_id: 37100 + i * 2,
   }));
   preset.pd_launch.stages = [{ start: ["d1", "d2"], wait: "http_ready" }, { start: ["p"], wait: "http_ready" }, { start: ["proxy"] }];
@@ -154,8 +154,8 @@ test("Qwen A2 gives Prefill and Decode the same step on separate hosts", () => {
   recipe.variants.default.supported_hardware = [preset.hardware];
   preset.pd_launch.hosts = ["p", "d"];
   preset.pd_launch.proxy.host = "p";
-  preset.roles.prefill.instances[0].host = "p";
-  preset.roles.decode.instances[0].host = "d";
+  preset.roles.prefill.processes[0].host = "p";
+  preset.roles.decode.processes[0].host = "d";
   preset.pd_launch.stages = [{ start: ["p", "d"], wait: "http_ready" }, { start: ["proxy"] }];
   const { tabs } = stageView(recipe);
   assert.deepEqual(tabs.map((t) => [t.stageIndex, t.role]), [[0, "prefill"], [0, "decode"], [1, "proxy"]]);
@@ -176,7 +176,7 @@ test("Kimi A3 model-parallel Prefill spans four hosts; only the leader enters th
   const { prefill, decode } = rendering;
   assert.deepEqual([prefill.dpSize, prefill.poolGpus, prefill.pcp, decode.dpSize, decode.dcp], [1, 64, 4, 4, 16]);
   for (const [i, node] of prefill.node_commands.entries()) {
-    const [worker] = node.instances, argv = worker.serve_argv;
+    const [worker] = node.processes, argv = worker.serve_argv;
     assert.equal(option(argv, "--nnodes"), "4");
     assert.equal(option(argv, "--master-addr"), "192.0.2.10");
     assert.equal(option(argv, "--master-port"), "7060");
@@ -186,7 +186,7 @@ test("Kimi A3 model-parallel Prefill spans four hosts; only the leader enters th
     assert.equal(argv.includes("--port"), i === 0);
   }
   for (const [i, node] of decode.node_commands.entries()) {
-    const [worker] = node.instances;
+    const [worker] = node.processes;
     assert.equal(option(worker.serve_argv, "--decode-context-parallel-size"), "16");
     assert.equal(option(worker.serve_argv, "--data-parallel-rank"), String(i));
     assert.equal(option(worker.serve_argv, "--seed"), String(10 + i));
@@ -226,7 +226,7 @@ for (const [hardware, width] of [["ascend_910c", 16], ["ascend_950dt_8x", 8]]) {
       }
       cfg.args.push("--kv-transfer-config", JSON.stringify({ kv_connector: "MultiConnector", kv_role,
         kv_connector_extra_config: { connectors } }));
-      for (const inst of cfg.instances) {
+      for (const inst of cfg.processes) {
         inst.devices = mask(width);
         if (!usesStore) delete inst.lookup_id;
       }
@@ -236,7 +236,7 @@ for (const [hardware, width] of [["ascend_910c", 16], ["ascend_950dt_8x", 8]]) {
     const { rendering } = resolveSelection(recipe, new URLSearchParams({ hardware, preset: "pool" }), strategies, taxonomy);
     for (const [role, cfg] of Object.entries(preset.roles)) {
       assert.equal(rendering[role].node_commands.length, 4);
-      for (const { instances: [worker] } of rendering[role].node_commands) {
+      for (const { processes: [worker] } of rendering[role].node_commands) {
         const argv = worker.serve_argv;
         assert.equal(Number(option(argv, "--tensor-parallel-size")), cfg.tp);
         assert.equal(Number(option(argv, "--pipeline-parallel-size")), cfg.pp ?? 1);
@@ -254,46 +254,19 @@ for (const [hardware, width] of [["ascend_910c", 16], ["ascend_950dt_8x", 8]]) {
 test("pooled Prefill can reuse the full TP × PCP group for DCP", () => {
   const recipe = kimi();
   recipe.presets.pool.roles.prefill.dcp = 16; // TP4 × PCP4
-  const argv = direct(recipe).prefill.node_commands[0].instances[0].serve_argv;
+  const argv = direct(recipe).prefill.node_commands[0].processes[0].serve_argv;
   assert.equal(option(argv, "--decode-context-parallel-size"), "16");
 });
 
-test("DeepSeek-V4-Pro 950DT keeps each PP2 prefill replica at DP1", () => {
-  // Official §5.3: P0/P1 and P2/P3 are independent TP1/PP2/PCP8
-  // replicas. 4 decode hosts each expose 8 TP1 workers, for global DP32.
-  const recipe = kimi(), p = recipe.presets.pool;
-  p.hardware = "ascend_950dt";
-  p.roles.prefill.tp = 1;
-  p.roles.prefill.pp = 2;
-  p.roles.prefill.pcp = 8;
-  p.roles.prefill.args = ["--data-parallel-size", "1"];
-  p.roles.prefill.instances.forEach((inst, i) => Object.assign(inst, {
-    group: i < 2 ? "replica_a" : "replica_b", node_rank: i % 2, headless: i % 2 !== 0,
-    devices: mask(8), http_port: 8000, kv_port: i < 2 ? "30000" : "30200",
-  }));
-  const d = p.roles.decode;
-  d.tp = 1;
-  d.dcp = 1;
-  d.args = ["--data-parallel-address", "$HOST_D0", "--data-parallel-rpc-port", "12321"];
-  d.instances = d.instances.flatMap((inst, i) => mask(8).map((j) => ({
-    ...inst, id: "d" + i + "r" + j, devices: [j], dp_start: i * 8 + j,
-    http_port: 8000 + j, kv_port: "30100", lookup_id: 0,
-  })));
-  p.pd_launch.stages[1].start = d.instances.map((i) => i.id);
-  const result = direct(recipe);
-  assert.equal(result.prefill.dpSize, 1);
-  assert.equal(result.decode.dpSize, 32);
-  for (const [index, node] of result.prefill.node_commands.entries()) {
-    const argv = node.instances[0].serve_argv;
-    assert.equal(option(argv, "--data-parallel-size") ?? "1", "1");
-    assert.equal(option(argv, "--master-addr"), index < 2 ? "$HOST_P0" : "$HOST_P2");
-    const connector = JSON.parse(option(argv, "--kv-transfer-config")).kv_connector_extra_config.connectors[0];
-    assert.equal(connector.kv_connector_extra_config.prefill.dp_size, 1);
-    assert.equal(connector.kv_connector_extra_config.decode.dp_size, 32);
+test("pooled processes cannot describe the two independent PP2 Prefill services in DeepSeek-V4-Pro", () => {
+  const recipe = kimi("ascend_950dt");
+  const prefill = recipe.presets.pool.roles.prefill;
+  Object.assign(prefill, { tp: 1, pp: 2, pcp: 8 });
+  for (const [index, worker] of prefill.processes.entries()) {
+    Object.assign(worker, { group: index < 2 ? "replica_a" : "replica_b", node_rank: index % 2,
+      headless: index % 2 !== 0, devices: mask(8), http_port: 8000 });
   }
-  const router = result.router.argv;
-  assert.deepEqual(router.slice(router.indexOf("--prefiller-hosts") + 1, router.indexOf("--prefiller-ports")), ["$HOST_P0", "$HOST_P2"]);
-  assert.equal(router.length - router.indexOf("--decoder-ports") - 1, 32);
+  assert.throws(() => direct(recipe), /independent|replica/i);
 });
 
 test("internal DP serves only the head; native multi-port serves each local rank", () => {
@@ -304,20 +277,20 @@ test("internal DP serves only the head; native multi-port serves each local rank
   d.rank_arg = "start_rank";
   d.tp = 4;
   d.dcp = 1;
-  d.instances.forEach((inst, i) => Object.assign(inst, { dp_start: 2 * i, local_dp: 2, devices: mask(8), headless: i !== 0 }));
+  d.processes.forEach((inst, i) => Object.assign(inst, { dp_start: 2 * i, local_dp: 2, devices: mask(8), headless: i !== 0 }));
   let result = direct(recipe);
   for (const [i, node] of result.decode.node_commands.entries()) {
-    const argv = node.instances[0].serve_argv;
+    const argv = node.processes[0].serve_argv;
     assert.equal(option(argv, "--data-parallel-start-rank"), i === 0 ? undefined : String(i * 2));
     assert.equal(option(argv, "--data-parallel-size-local"), "2");
   }
   assert.deepEqual(result.router.argv.slice(-4), ["--decoder-hosts", "$HOST_D0", "--decoder-ports", "8000"]);
 
   delete d.data_parallel_lb;
-  d.instances.forEach((inst) => Object.assign(inst, { headless: false, http_ports: [8000, 8001] }));
+  d.processes.forEach((inst) => Object.assign(inst, { headless: false, http_ports: [8000, 8001] }));
   result = direct(recipe);
   assert.deepEqual(result.router.argv.slice(-9), ["--decoder-ports", "8000", "8001", "8000", "8001", "8000", "8001", "8000", "8001"]);
-  const a = result.decode.node_commands[2].instances[0].serve_argv;
+  const a = result.decode.node_commands[2].processes[0].serve_argv;
   assert.ok(a.includes("--data-parallel-multi-port-external-lb"));
   assert.equal(option(a, "--data-parallel-start-rank"), "4");
   const groups = poolLaunchGroups(result.pdLaunch, result.prefill, result.decode, result.router);
@@ -326,17 +299,17 @@ test("internal DP serves only the head; native multi-port serves each local rank
 
 test("invalid groups, actual endpoint readiness, DCP, and proxy bind fail before launch", () => {
   for (const [change, error] of [
-    [(p) => { p.roles.prefill.instances[3].node_rank = 1; }, /group/],
-    [(p) => { p.roles.prefill.instances[1].devices = [0, 1]; }, /devices/],
-    [(p) => { p.roles.prefill.instances[1].headless = false; }, /headless/],
-    [(p) => { p.roles.prefill.instances[1].args = ["--master-port", "7061"]; }, /rendezvous/],
-    [(p) => { p.roles.prefill.instances[1].args = ["--master-addr", "$HOST_P1"]; }, /rendezvous/],
-    [(p) => { p.roles.decode.instances[2].args.push("--data-parallel-rpc-port", "13388"); }, /rendezvous/],
-    [(p) => { p.roles.decode.instances[2].args.push("-dpa", "$HOST_D2"); }, /rendezvous/],
+    [(p) => { p.roles.prefill.processes[3].node_rank = 1; }, /group/],
+    [(p) => { p.roles.prefill.processes[1].devices = [0, 1]; }, /devices/],
+    [(p) => { p.roles.prefill.processes[1].headless = false; }, /headless/],
+    [(p) => { p.roles.prefill.processes[1].args = ["--master-port", "7061"]; }, /rendezvous/],
+    [(p) => { p.roles.prefill.processes[1].args = ["--master-addr", "$HOST_P1"]; }, /rendezvous/],
+    [(p) => { p.roles.decode.processes[2].args.push("--data-parallel-rpc-port", "13388"); }, /rendezvous/],
+    [(p) => { p.roles.decode.processes[2].args.push("-dpa", "$HOST_D2"); }, /rendezvous/],
     [(p) => { p.pd_launch.stages[0].wait = { http_ready: ["p1"] }; }, /readiness/],
     [(p) => {
       p.roles.prefill.rank_arg = "rank";
-      for (const [i, inst] of p.roles.prefill.instances.entries()) {
+      for (const [i, inst] of p.roles.prefill.processes.entries()) {
         inst.group = i < 2 ? "a" : "b";
         inst.node_rank = i % 2;
         inst.dp_start = Math.floor(i / 2);
@@ -344,10 +317,10 @@ test("invalid groups, actual endpoint readiness, DCP, and proxy bind fail before
         inst.http_port = 8000;
       }
       p.roles.prefill.pp = 2;
-    }, /DP1/],
+    }, /independent|replica/i],
     [(p) => {
       const cfg = p.roles.prefill;
-      cfg.instances = [{ id: "p0", host: "p0", devices: mask(16), dp_start: 0, local_dp: 2,
+      cfg.processes = [{ id: "p0", host: "p0", devices: mask(16), dp_start: 0, local_dp: 2,
         http_port: 8000, http_ports: [8000,8001], kv_port: 33100, lookup_id: 33101 }];
       cfg.pp = 1;
       cfg.pcp = 2;

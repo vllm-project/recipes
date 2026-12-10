@@ -57,8 +57,8 @@ test("normal static API build publishes the same PD and single-engine launches a
   assert.ok(md.includes(`[Pool setup guide](<${rendering.pd_launch.setup_url}>)`));
   const serve = md.split("## Serve\n")[1].split("\n## ")[0];
   const commands = Array.from(serve.matchAll(/^```bash\n([\s\S]+?)\n```$/gm), (match) => match[1]);
-  assert.deepEqual(commands, [rendering.prefill.node_commands[0].instances[0].command,
-    rendering.decode.node_commands[0].instances[0].command, rendering.router.command]);
+  assert.deepEqual(commands, [rendering.prefill.node_commands[0].processes[0].command,
+    rendering.decode.node_commands[0].processes[0].command, rendering.router.command]);
   assert.equal(serve.split("Started DP Coordinator process").length - 1, 1);
   assert.doesNotMatch(serve, /^### (?:Preflight|Stage|All \d+ processes)/m);
   query.set("preset", "pd");
@@ -149,12 +149,12 @@ test("invalid layouts cannot publish a preset", () => {
   const key = "pd";
   for (const mutate of [
     (p) => { p.shared_node = true; },
-    (p) => { p.roles.decode.devices = [...p.roles.decode.instances[0].devices]; },
+    (p) => { p.roles.decode.devices = [...p.roles.decode.processes[0].devices]; },
     (p) => { p.points = { shared: { label: "Shared host", shared_node: true } }; },
-    (p) => { p.roles.decode.instances[0].devices = p.roles.prefill.instances[0].devices; },
-    (p) => { p.roles.decode.instances[0].http_port = p.router_port; },
-    (p) => { p.roles.decode.instances[0].lookup_id = p.roles.prefill.instances[0].lookup_id; },
-    (p) => { p.roles.decode.instances[0].dp_start = 7; },
+    (p) => { p.roles.decode.processes[0].devices = p.roles.prefill.processes[0].devices; },
+    (p) => { p.roles.decode.processes[0].http_port = p.router_port; },
+    (p) => { p.roles.decode.processes[0].lookup_id = p.roles.prefill.processes[0].lookup_id; },
+    (p) => { p.roles.decode.processes[0].dp_start = 7; },
     (p) => { p.pd_launch.stages[0].start = ["absent"]; },
     (p) => { p.select.pd_router = "dynamo"; },
   ]) {
@@ -162,6 +162,26 @@ test("invalid layouts cannot publish a preset", () => {
     mutate(p);
     const errors = validatePresets({ ...recipe, presets: { [key]: p } }, taxonomy, ["pd_cluster"], [], strategies.pd_cluster.connectors);
     assert.ok(errors.some((e) => e.includes(key)), JSON.stringify(p.pd_launch));
+  }
+});
+
+test("independent service declarations cannot be interpreted as pooled worker processes", () => {
+  for (const mutate of [
+    (p) => {
+      p.roles.prefill.instances = p.roles.prefill.processes;
+      delete p.roles.prefill.processes;
+    },
+    (p) => { p.roles.prefill.instances = [{ engine_id: "second" }]; },
+    (p) => { p.points = { dual: { label: "Two Prefills", roles: { prefill: { instances: [{ engine_id: "second" }] } } } }; },
+  ]) {
+    const { recipe } = fixture();
+    const preset = recipe.presets.pd;
+    mutate(preset);
+    const point = preset.points?.dual ? "dual" : undefined;
+    assert.throws(() => renderCommand(recipe, "default", "pd_cluster", preset.hardware, 1, [], strategies, taxonomy,
+      null, backend, "pd", point, true), /instances|processes/);
+    const errors = validatePresets(recipe, taxonomy, recipe.compatible_strategies, [], strategies.pd_cluster.connectors);
+    assert.match(errors.join("\n"), /instances|processes/);
   }
 });
 

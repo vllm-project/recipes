@@ -115,7 +115,7 @@ test("existing Memcache checks the approved worker files and probes their actual
     fs.writeFileSync(d, approved);
     const shouldPass = setting.endsWith("false");
     assert.equal(run(checkD.command).status === 0, shouldPass);
-    assert.equal(run(decode.instances[0].preflight_command).status === 0, shouldPass);
+    assert.equal(run(decode.processes[0].preflight_command).status === 0, shouldPass);
     assert.equal(fs.readFileSync(d, "utf8"), approved);
     assert.equal(fs.readFileSync(p, "utf8"), safe);
   }
@@ -145,7 +145,7 @@ test("standalone providers and 0 GB clients use separate files and storage check
   const inputs = {};
   const services = [];
   for (const [role, host] of [["prefill", "p"], ["decode", "d"]]) {
-    preset.roles[role].instances[0].host = host;
+    preset.roles[role].processes[0].host = host;
     inputs["hosts." + host + ".address"] = "127.0.0.1";
     inputs["hosts." + host + ".MEMCACHE_CONFIG_DIR"] = dir + "/" + host;
     services.push({ id: "provider-" + host, host, memcache_config: "provider", memcache_storage: "ssd",
@@ -300,7 +300,7 @@ test("a colocated live-only Decode starts without a cache file; Prefill still re
   const live = JSON.parse(decode.args[1]);
   decode.args[1] = JSON.stringify({ kv_connector: "MultiConnector", kv_role: live.kv_role,
     kv_connector_extra_config: { connectors: [live] } });
-  delete decode.instances[0].lookup_id;
+  delete decode.processes[0].lookup_id;
   const result = render(dir, preset);
   const [check] = result.pdLaunch.preflight;
   const file = dir + "/mmc-local-p.conf";

@@ -1,7 +1,7 @@
 import { ascendDockerArgv, ascendDockerFlags } from "./ascend-docker.js";
 import { reserveTransferPorts } from "./transfer-ports.js";
 import { supportsDcpSize } from "./context-parallel.js";
-import { poolInstanceFlags, poolRoleMeta, renderAscendPoolLaunch, renderSingleEnginePool, singleEnginePoolConnector, validateSingleEnginePool, verifyPoolInstanceFlags } from "./ascend-pool-launch.js";
+import { poolProcessFlags, poolRoleMeta, renderAscendPoolLaunch, renderSingleEnginePool, singleEnginePoolConnector, validateSingleEnginePool, verifyPoolProcessFlags } from "./ascend-pool-launch.js";
 import { BASELINE, applyPresetArgOps, effectivePreset, overrideCompanion, toggleOwnedFlags, matchingPresets, presetImage, presetPoints, resolvePresetKey, validatePoolPreset, withPreset } from "./recipe-presets.js";
 import { isEnvPassthrough } from "./env-format.js";
 
@@ -2288,7 +2288,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
   // zero-based node index that feeds --node-rank (TP/TEP/PP) or the
   // --data-parallel-start-rank offset (DEP). Defaults to 1, the first follower,
   // so existing two-node callers are unchanged.
-  function buildArgsRaw(roleOverride, nodeRole, nodeRank = 1, instance) {
+  function buildArgsRaw(roleOverride, nodeRole, nodeRank = 1, poolProcess) {
     const mpRank = nodeRole === "worker" ? Math.max(1, nodeRank) : 0;
     let args = [];
 
@@ -2328,7 +2328,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
       }
     } else if (roleOverride) {
       const roleArgs = strategy[roleOverride]?.vllm_args;
-      if (roleArgs) args.push(...(instance?.headless && instance.http_port == null ? stripArgs(roleArgs, ["--port"]) : roleArgs));
+      if (roleArgs) args.push(...(poolProcess?.headless && poolProcess.http_port == null ? stripArgs(roleArgs, ["--port"]) : roleArgs));
       const transfer = pdConnector?.[roleOverride]?.config;
       if (transfer) args.push("--kv-transfer-config", JSON.stringify(transfer));
     }
@@ -2384,8 +2384,8 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
       args.push("--node-rank", String(mpRank));
       args.push("--master-addr", mpMasterAddr);
       if (mpRank > 0) args.push("--headless");
-    } else if (instance) {
-      args.push(...poolInstanceFlags(preset, roleOverride, instance));
+    } else if (poolProcess) {
+      args.push(...poolProcessFlags(preset, roleOverride, poolProcess));
     } else if (strategy.deploy_type === "pd_cluster") {
       // PD splits inference across separate prefill and decode pools.
       //
@@ -2557,7 +2557,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
     }
     // A fixed pool layout can qualify a different scalar for an enabled
     // feature (e.g. a parser or a per-role speculative configuration).
-    if (instance) args.push(...(preset.args || []), ...(preset.roles[roleOverride].args || []), ...(instance.args || []));
+    if (poolProcess) args.push(...(preset.args || []), ...(preset.roles[roleOverride].args || []), ...(poolProcess.args || []));
 
     // 8. Composing KV offload (taxonomy.kv_offload.<key>) — the option's
     //    --kv-transfer-config is appended last so it wins the last-wins
@@ -2602,7 +2602,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
     // Dynamo workers serve no HTTP of their own (the frontend does), so drop
     // flags like --port whichever layer emitted them.
     let out = dynamo?.remove_args?.length ? stripArgs(args, dynamo.remove_args) : args;
-    if (instance) out = normalizePcpArgs(out, ascendPcpRoleFlags);
+    if (poolProcess) out = normalizePcpArgs(out, ascendPcpRoleFlags);
     // 9. The active preset's `remove_args` / `json_args` (recipe-presets.js),
     //    after every layer so they also reach feature and KV-offload flags
     //    (e.g. num_speculative_tokens inside --speculative-config).
@@ -2670,8 +2670,8 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
         throw new RangeError(`PD ${roleOverride}: --kv-transfer-config must contain a JSON object with a non-empty transfer kv_connector.`);
       }
     }
-    if (instance) verifyPoolInstanceFlags(preset, roleOverride, instance, parallelArgValues(out));
-    if (!instance && roleOverride && strategy.deploy_type === "pd_cluster"
+    if (poolProcess) verifyPoolProcessFlags(preset, roleOverride, poolProcess, parallelArgValues(out));
+    if (!poolProcess && roleOverride && strategy.deploy_type === "pd_cluster"
         && (assignedDevices || externalDp || nativePdPcp || preset?.roles?.[roleOverride]?.tp != null
           || pdRoleValue(recipe, roleOverride, "pp", hwProfile, hwProfileId) != null
           || pdRoleValue(recipe, roleOverride, "pcp", hwProfile, hwProfileId) != null)) {
@@ -3011,7 +3011,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
     if (dcpSize != null && dcpSize !== poolRoleMeta(preset, "decode").dcp)
       throw new RangeError("pd_launch: DCP conflicts with the fixed decode role");
     return renderAscendPoolLaunch({ preset, pdNodes, poolInputs, architecture: recipe.model?.architecture, proxy: ascend, selectedConnector: pdConnectorSel,
-      build: (role, instance) => ({ argv: formatArgv(buildArgsRaw(role, null, 0, instance)), env: { ...buildEnv(role), ...instance.env } }),
+      build: (role, poolProcess) => ({ argv: formatArgv(buildArgsRaw(role, null, 0, poolProcess)), env: { ...buildEnv(role), ...poolProcess.env } }),
     });
   }
   if (deployType === "pd_cluster") {

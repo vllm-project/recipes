@@ -15,7 +15,7 @@ import { effectivePreset, isAscendPoolOption, matchingPoolPresets, matchingPrese
 import { requestedPoolPreset, resolveSelection } from "@/lib/recipe-render";
 import { copySelectionMarkdown, selectionUrls } from "@/lib/recipe-markdown";
 import { poolClients, resolveClientModelId, resolveClientTarget } from "@/lib/recipe-clients";
-import { poolInstanceDescription, poolStageTabs } from "@/lib/pool-stage-view";
+import { poolProcessDescription, poolStageTabs } from "@/lib/pool-stage-view";
 import { attachPoolContainers } from "@/lib/ascend-pool-launch";
 import { selectPdDecode } from "@/lib/pd-decode-selection";
 import ShellCode from "@/components/recipes/ShellCode";
@@ -3938,7 +3938,7 @@ function deviceRange(devices) {
 
 function PdNodeInput({ label, value, sharedNode, devices, gpuPerNode, onChange, modes, parallelism, onParChange, showSingleMode, fixedRole }) {
   const hostDevices = fixedRole?.node_commands.map((node) =>
-    node.instances.flatMap((worker) => worker.devices).sort((a, b) => a - b));
+    node.processes.flatMap((worker) => worker.devices).sort((a, b) => a - b));
   const firstDevices = hostDevices?.[0];
   const uniform = !hostDevices || hostDevices.every((ids) => ids.length === firstDevices.length && ids.every((id, i) => id === firstDevices[i]));
   const shownDevices = fixedRole ? (uniform ? firstDevices : null) : devices;
@@ -4796,13 +4796,13 @@ function PdClusterBlock({ result, verifyCmd, benchCmd, statusHeader, onRankChang
   }, [firstTab, isDynamo, isSmg]);
   const active = tabs.find((t) => t.id === tab) || tabs[0];
   const stageNode = active.nodes?.find((node) => node.host === active.meta.host) || active.nodes?.[0];
-  const instances = stageNode?.instances;
-  const instance = instances?.find((p) => p.id === processId) || instances?.[0];
+  const processes = stageNode?.processes;
+  const worker = processes?.find((p) => p.id === processId) || processes?.[0];
   // Docker mode folds env into `-e` flags inside `docker run` for prefill /
   // decode, so no prelude there. Router (and pip mode) keep the export-style
   // env lines (the SMG container command needs no environment prelude).
-  const prelude = instance || (isDocker && !active.isRouter) ? "" : envToExports(active.env);
-  const fullScript = instance?.command || (prelude ? `${prelude}\n\n${active.command}` : active.command);
+  const prelude = worker || (isDocker && !active.isRouter) ? "" : envToExports(active.env);
+  const fullScript = worker?.command || (prelude ? `${prelude}\n\n${active.command}` : active.command);
   return (
     <div>
       <div className="px-4 pt-3 pb-1">
@@ -4841,9 +4841,9 @@ function PdClusterBlock({ result, verifyCmd, benchCmd, statusHeader, onRankChang
           # {active.description}
         </div>
       )}
-      {layout && (instance || active.isRouter) && (
+      {layout && (worker || active.isRouter) && (
         <div className="px-4 pt-3 text-[11px] text-[var(--command-fg)]/55 font-mono leading-snug">
-          # {instance ? `${instance.host} · ${instance.id} · ${poolInstanceDescription(instance)}` : `Proxy · ${result.router.host}:${result.router.port}`}
+          # {worker ? `${worker.host} · ${worker.id} · ${poolProcessDescription(worker)}` : `Proxy · ${result.router.host}:${result.router.port}`}
           {active.hint && <> · {active.hint}</>}
         </div>
       )}
@@ -4923,14 +4923,14 @@ function PdClusterBlock({ result, verifyCmd, benchCmd, statusHeader, onRankChang
           options={poolService.map((step) => ({ key: step.id, name: step.label + " · " + step.host }))}
           hint="Run inside the container on the named host." />
       )}
-      {instances?.length > 1 && (
+      {processes?.length > 1 && (
         <label className="flex items-center gap-2 px-4 pt-2 text-[11px] text-[var(--command-fg)]/70">
           Process
-          <select value={instance.id} onChange={(event) => setProcessId(event.target.value)}
+          <select value={worker.id} onChange={(event) => setProcessId(event.target.value)}
             className="rounded border border-[var(--command-fg)]/20 bg-[var(--command-bg)] px-2 py-1 font-mono">
-            {instances.map((p) => <option key={p.id} value={p.id}>{p.id}</option>)}
+            {processes.map((p) => <option key={p.id} value={p.id}>{p.id}</option>)}
           </select>
-          <span>Run each of the {instances.length} processes in its own shell.</span>
+          <span>Run each of the {processes.length} processes in its own shell.</span>
         </label>
       )}
       {!layout && !active.isRouter && <CommandNote note={commandNote} />}
@@ -4939,8 +4939,8 @@ function PdClusterBlock({ result, verifyCmd, benchCmd, statusHeader, onRankChang
           <ShellCode>{prelude}</ShellCode>
         </pre>
       )}
-      {instance?.preflight_command && <PoolStartupCheck key={instance.id} command={instance.preflight_command} />}
-      <CommandBody command={instance?.launch_command || instance?.command || active.command} />
+      {worker?.preflight_command && <PoolStartupCheck key={worker.id} command={worker.preflight_command} />}
+      <CommandBody command={worker?.launch_command || worker?.command || active.command} />
       {!!active.waits?.length && (
         <div className="px-4 pb-3 text-[11px] text-[var(--command-fg)]/70 font-mono leading-snug">
           {active.waits.join(" ")}

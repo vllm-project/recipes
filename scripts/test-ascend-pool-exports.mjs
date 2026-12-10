@@ -14,7 +14,7 @@ const strategies = loadStrategies();
 const schema = new Ajv({ strict: false }).compile(buildRecipeSchema({ taxonomy, strategies }).properties.presets);
 
 // v0.34.0rc GLM5.2.md §5.1.4, 950DT (GLM-5.3 checkpoint): two PP members, 16
-// independent Decode engines on two hosts, and a separate proxy host.
+// Decode ranks on two hosts, and a separate proxy host.
 // https://github.com/vllm-project/vllm-ascend/blob/c8832bffa5e3276067f00523c68520e3468e1a8e/docs/source/tutorials/models/GLM5.2.md#L2425-L2429
 function glmPool() {
   const recipe = ascendPdRecipe();
@@ -48,8 +48,8 @@ function glmPool() {
       kv_load_failure_policy: "fail", kv_connector_extra_config: { connectors } });
   };
   p.roles = {
-    prefill: { parallelism: "tp", tp: 1, pp: 2, pcp: 8, instances: prefill, args: ["--kv-transfer-config", kvConfig(true)] },
-    decode: { parallelism: "dep", tp: 1, rank_arg: "rank", instances: decode, args: ["--kv-transfer-config", kvConfig(false)] },
+    prefill: { parallelism: "tp", tp: 1, pp: 2, pcp: 8, processes: prefill, args: ["--kv-transfer-config", kvConfig(true)] },
+    decode: { parallelism: "dep", tp: 1, rank_arg: "rank", processes: decode, args: ["--kv-transfer-config", kvConfig(false)] },
   };
   p.pd_launch = {
     hosts: ["p0", "p1", "d0", "d1", "proxy"], proxy: { host: "proxy" }, memcache_storage: "dram",
@@ -75,7 +75,7 @@ test("GLM 950DT schema, selected rendering, proxy and Markdown agree on the serv
     ...Array(8).fill("$HOST_D0"), ...Array(8).fill("$HOST_D1"), "--decoder-ports",
     ...Array.from({ length: 16 }, (_, i) => String(8000 + i % 8)),
   ]);
-  const last = r.decode.node_commands[1].instances.at(-1).serve_argv;
+  const last = r.decode.node_commands[1].processes.at(-1).serve_argv;
   const cfg = JSON.parse(last[last.indexOf("--kv-transfer-config") + 1]);
   assert.equal(last.filter((arg) => arg === "--kv-transfer-config").length, 1);
   assert.deepEqual([cfg.engine_id, cfg.kv_port, cfg.kv_load_failure_policy], ["2", 29200, "fail"]);
@@ -89,14 +89,14 @@ test("GLM 950DT schema, selected rendering, proxy and Markdown agree on the serv
   assert.match(md, /prefill_pp node rank 1 · Headless/);
   const serve = md.split("## Serve\n")[1].split("\n## ")[0];
   const commands = Array.from(serve.matchAll(/^```bash\n([\s\S]+?)\n```$/gm), (match) => match[1]);
-  const workers = [...r.prefill.node_commands, ...r.decode.node_commands].flatMap((node) => node.instances);
-  assert.deepEqual(commands, [...workers.map((instance) => instance.command), r.router.command]);
+  const workers = [...r.prefill.node_commands, ...r.decode.node_commands].flatMap((node) => node.processes);
+  assert.deepEqual(commands, [...workers.map((worker) => worker.command), r.router.command]);
   assert.doesNotMatch(serve, /### (?:Preflight|Stage|All \d+ processes)|Wait for /);
 });
 
 test("clients use the proxy's listening interface and keep site-supplied values literal", () => {
   const result = { pdLaunch: { proxy: { bind: "$HOST_P0" } }, router: { host: "p0", port: 1999 },
-    prefill: { instances: [{ serve_argv: ["vllm", "serve", "test/checkpoint"] }] } };
+    prefill: { processes: [{ serve_argv: ["vllm", "serve", "test/checkpoint"] }] } };
   const template = poolClients({}, result);
   assert.match(template.verify_command, /http:\/\/"\$\{HOST_P0\}":1999/);
   assert.ok(template.benchmark_command.includes('--host "${HOST_P0}"'));

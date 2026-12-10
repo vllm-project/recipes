@@ -32,11 +32,11 @@ function preset() {
     ] },
     env: { MMC_LOCAL_CONFIG_PATH: "/conf/local.ini" },
     roles: {
-      prefill: { parallelism: "dep", tp: 2, rank_arg: "rank", args: cli(multi("kv_producer", "MooncakeConnectorV1")), instances: [
+      prefill: { parallelism: "dep", tp: 2, rank_arg: "rank", args: cli(multi("kv_producer", "MooncakeConnectorV1")), processes: [
         { id: "p0", host: "p", dp_start: 0, local_dp: 1, devices: [0,1], http_port: 8000 },
         { id: "p1", host: "p", dp_start: 1, local_dp: 1, devices: [2,3], http_port: 8001 },
       ] },
-      decode: { parallelism: "tp", tp: 1, args: cli(multi("kv_consumer", "MooncakeConnectorV1")), instances: [
+      decode: { parallelism: "tp", tp: 1, args: cli(multi("kv_consumer", "MooncakeConnectorV1")), processes: [
         { id: "d0", host: "d", dp_start: 0, local_dp: 1, devices: [0], http_port: 8000 },
       ] },
     },
@@ -53,26 +53,26 @@ function connector(worker) {
   return JSON.parse(worker.serve_argv[worker.serve_argv.indexOf("--kv-transfer-config") + 1]);
 }
 
-test("normal synthesis preserves full ordered connector trees, outer fields, and instance overrides", () => {
+test("normal synthesis preserves full ordered connector trees, outer fields, and process overrides", () => {
   const p = preset();
   const different = multi("kv_producer", "MooncakeConnectorV1", true);
   different.engine_id = "1";
-  const second = p.roles.prefill.instances[1];
+  const second = p.roles.prefill.processes[1];
   second.args = cli(different);
   second.kv_port = "33000";
   second.lookup_id = "7";
   const output = render(p);
-  const [p0, p1] = output.prefill.instances;
+  const [p0, p1] = output.prefill.processes;
   assert.deepEqual(connector(p0), multi("kv_producer", "MooncakeConnectorV1"));
   different.kv_port = "33000";
   different.kv_connector_extra_config.connectors[0].kv_connector_extra_config.lookup_rpc_port = "7";
   different.kv_connector_extra_config.connectors[1].kv_port = "33000";
   assert.deepEqual(connector(p1), different);
-  assert.deepEqual(connector(output.decode.instances[0]), multi("kv_consumer", "MooncakeConnectorV1"));
+  assert.deepEqual(connector(output.decode.processes[0]), multi("kv_consumer", "MooncakeConnectorV1"));
   different.kv_port = "42000"; // independent outer port, not the child's base
   second.args = cli(different);
   second.kv_port = "33500";
-  assert.equal(connector(render(p).prefill.instances[1]).kv_port, "42000");
+  assert.equal(connector(render(p).prefill.processes[1]).kv_port, "42000");
 });
 
 // Kimi-K3.1-Pro §5.3.5 on 950DT: Prefill accesses the pool, Decode only
@@ -93,15 +93,15 @@ for (const backend of ["memcache", "mooncake"]) test(backend + " pool access and
   p.roles.decode.args = cli(decode);
   p.env = { [configPath]: "$POOL_CONFIG" };
   const output = render(p);
-  assert.deepEqual(connector(output.decode.instances[0]), decode);
-  assert.deepEqual(connector(output.prefill.instances[0]), prefill);
-  assert.equal(output.prefill.instances[0].env[configPath], "$POOL_CONFIG");
-  assert.equal(output.decode.instances[0].env[configPath], undefined);
+  assert.deepEqual(connector(output.decode.processes[0]), decode);
+  assert.deepEqual(connector(output.prefill.processes[0]), prefill);
+  assert.equal(output.prefill.processes[0].env[configPath], "$POOL_CONFIG");
+  assert.equal(output.decode.processes[0].env[configPath], undefined);
   assert.deepEqual(output.pdLaunch.inputs.filter((field) => field.variable === "POOL_CONFIG").map((field) => field.host), ["p"]);
   assert.doesNotMatch(output.decode.command, /POOL_CONFIG|MOONCAKE_CONFIG_PATH|MMC_LOCAL_CONFIG_PATH|force_new_disk/);
   assert.deepEqual(output.pdLaunch.preflight.map((check) => check.host), backend === "memcache" ? ["p"] : []);
   if (backend === "mooncake") {
-    assert.match(output.prefill.instances[0].preflight_command, /test -r "\$MOONCAKE_CONFIG_PATH"/);
+    assert.match(output.prefill.processes[0].preflight_command, /test -r "\$MOONCAKE_CONFIG_PATH"/);
     assert.doesNotMatch(output.decode.command, /unset MOONCAKE_MASTER/);
   }
   // Only Prefill needs a config; it may be supplied directly on that role.
@@ -115,23 +115,23 @@ test("an explicitly unpooled worker has no Store lookup override; a pooled prese
   const p = preset();
   p.roles.prefill.args = cli(multi("kv_producer"));
   p.roles.decode.args = cli(liveOnly("kv_consumer"));
-  const worker = p.roles.decode.instances[0];
+  const worker = p.roles.decode.processes[0];
   worker.lookup_id = "1";
   assert.throws(() => validateAscendPoolLaunch(p, hardware), /lookup_id requires an AscendStoreConnector/);
   delete worker.lookup_id;
   p.roles.prefill.args = cli(liveOnly("kv_producer"));
-  assert.throws(() => validateAscendPoolLaunch(p, hardware), /at least one worker with AscendStoreConnector/);
+  assert.throws(() => validateAscendPoolLaunch(p, hardware), /at least one process with AscendStoreConnector/);
 
   // Preset JSON edits run after the raw flags. Check the actual worker's
   // resulting tree before emitting commands or requiring a pool file.
-  const first = p.roles.prefill.instances[0];
+  const first = p.roles.prefill.processes[0];
   first.args = cli(multi("kv_producer"));
   const output = render(p);
-  assert.match(output.prefill.instances[0].command, /force_new_disk/);
-  assert.doesNotMatch(output.prefill.instances[1].command, /force_new_disk|MMC_LOCAL_CONFIG_PATH/);
+  assert.match(output.prefill.processes[0].command, /force_new_disk/);
+  assert.doesNotMatch(output.prefill.processes[1].command, /force_new_disk|MMC_LOCAL_CONFIG_PATH/);
   p.roles.prefill.json_args = { "--kv-transfer-config": { kv_connector_extra_config: liveOnly("kv_producer").kv_connector_extra_config } };
   assert.doesNotThrow(() => validateAscendPoolLaunch(p, hardware));
-  assert.throws(() => render(p), /at least one worker with AscendStoreConnector/);
+  assert.throws(() => render(p), /at least one process with AscendStoreConnector/);
 });
 
 test("validate the role, topology and selected backend of the actual children", () => {
@@ -172,7 +172,7 @@ test("the layerwise proxy uses the final live protocol from JSON edits or catalo
     validateAscendPoolLaunch(p, hardware);
     const output = render(p, strategies);
     assert.match(output.router.argv[1], /load_balance_proxy_layerwise_server_example\.py$/);
-    for (const worker of [...output.prefill.instances, ...output.decode.instances]) {
+    for (const worker of [...output.prefill.processes, ...output.decode.processes]) {
       const live = connector(worker).kv_connector_extra_config.connectors[0];
       assert.equal(live.kv_connector, "MooncakeConnectorV2");
       assert.equal(live.kv_connector_extra_config.use_layerwise, true);
@@ -207,26 +207,26 @@ test("shared Mooncake base reserves actual worker and scheduler listeners by ran
   // A V1 producer binds two workers per rank: 30000,30001 on rank 0;
   // 30002,30003 on rank 1. Both ranks have the same connector base.
   assert.doesNotThrow(() => validateAscendPoolLaunch(p, hardware));
-  p.roles.prefill.instances[0].http_port = 30003;
+  p.roles.prefill.processes[0].http_port = 30003;
   assert.throws(() => validateAscendPoolLaunch(p, hardware), /worker.*http_port|http_port.*worker/);
   // A V2 pull producer only binds the scheduler, one port per DP rank after
   // the complete world. The worker handshake ports are not local listeners.
   p.roles.prefill.args = cli(multi("kv_producer"));
   p.roles.decode.args = cli(multi("kv_consumer"));
   assert.doesNotThrow(() => validateAscendPoolLaunch(p, hardware));
-  p.roles.prefill.instances[0].http_port = 30005;
+  p.roles.prefill.processes[0].http_port = 30005;
   assert.throws(() => validateAscendPoolLaunch(p, hardware), /scheduler.*http_port|http_port.*scheduler/);
-  p.roles.prefill.instances[0].http_port = 30003;
+  p.roles.prefill.processes[0].http_port = 30003;
   assert.throws(() => validateAscendPoolLaunch(p, hardware, "dense"), /scheduler.*http_port|http_port.*scheduler/);
   assert.doesNotThrow(() => validateAscendPoolLaunch(p, hardware, "moe"));
-  p.roles.prefill.instances[0].http_port = 8000;
-  p.roles.prefill.instances[1].kv_port = 65535;
+  p.roles.prefill.processes[0].http_port = 8000;
+  p.roles.prefill.processes[1].kv_port = 65535;
   assert.throws(() => validateAscendPoolLaunch(p, hardware), /outside 1\.\.65535/);
 });
 
 test("non-layerwise Store reserves its default lookup IPC only within a DP index and runtime directory", () => {
   const p = preset();
-  const d = p.roles.decode.instances[0];
+  const d = p.roles.decode.processes[0];
   p.pd_launch.hosts = ["p"];
   Object.assign(d, { host: "p", devices: [4], http_port: 8200 });
   assert.throws(() => validateAscendPoolLaunch(p, hardware), /lookup_id/);
@@ -244,7 +244,7 @@ test("non-layerwise Store reserves its default lookup IPC only within a DP index
 });
 
 test("a multi-port supervisor cannot bind an API or transfer listener on its host", () => {
-  const p = preset(), cfg = p.roles.decode, d = cfg.instances[0];
+  const p = preset(), cfg = p.roles.decode, d = cfg.processes[0];
   p.roles.prefill.args = cli(multi("kv_producer"));
   cfg.args = cli(multi("kv_consumer"));
   Object.assign(d, { devices: [0, 1], local_dp: 2, http_port: 9255, http_ports: [9255, 9256] });
@@ -255,18 +255,18 @@ test("a multi-port supervisor cannot bind an API or transfer listener on its hos
 
 test("implicit DP and MP rendezvous ports are checked on the listening leader", () => {
   const p = preset();
-  p.roles.prefill.instances[0].http_port = 29550;
+  p.roles.prefill.processes[0].http_port = 29550;
   assert.throws(() => validateAscendPoolLaunch(p, hardware), /rpc-port.*http_port|http_port.*rpc-port/);
   p.roles.prefill.args.push("--data-parallel-rpc-port", "29300");
   assert.doesNotThrow(() => validateAscendPoolLaunch(p, hardware));
   const cfg = p.roles.decode;
   cfg.args = cli(multi("kv_consumer"));
   p.roles.prefill.args = cli(multi("kv_producer"));
-  p.roles.prefill.instances[0].http_port = 8000;
+  p.roles.prefill.processes[0].http_port = 8000;
   cfg.tp = 2;
-  const leader = cfg.instances[0];
+  const leader = cfg.processes[0];
   Object.assign(leader, { group: "mp", node_rank: 0, devices: [0], http_port: 29501 });
-  cfg.instances.unshift({ id: "dworker", host: "dworker", group: "mp", node_rank: 1,
+  cfg.processes.unshift({ id: "dworker", host: "dworker", group: "mp", node_rank: 1,
     dp_start: 0, local_dp: 1, devices: [0], headless: true });
   p.pd_launch.hosts.push("dworker");
   p.pd_launch.stages[0].start.push("dworker");
