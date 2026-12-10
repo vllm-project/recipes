@@ -390,6 +390,29 @@ test("a strategy family key still replaces the recipe family key, not a recipe e
   assert.ok(!argv.includes("--recipe-family"));
 });
 
+test("a variant's exact GPU value beats a family entry on the same flag or variable", () => {
+  const r = hoRecipe({
+    hardware_overrides: { blackwell: { extra_env: { SHARED: "family" } } },
+    variants: {
+      default: {
+        precision: "bf16",
+        vram_minimum_gb: 10,
+        hardware_overrides: {
+          blackwell: { extra_args: ["--moe-backend", "deep_gemm_mega_moe"] },
+          dgx_spark_gb10: { extra_args: ["--moe-backend", "b12x", "--max-num-seqs", "8"], extra_env: { SHARED: "exact" } },
+        },
+      },
+    },
+  });
+  const spark = hoOut(r, "dgx_spark_gb10");
+  assert.equal(spark.argv[spark.argv.indexOf("--moe-backend") + 1], "b12x");
+  assert.equal(spark.argv.filter((t) => t === "--moe-backend").length, 1);
+  assert.equal(spark.env.SHARED, "exact");
+  const b200 = hoOut(r, "b200");
+  assert.equal(b200.argv[b200.argv.indexOf("--moe-backend") + 1], "deep_gemm_mega_moe");
+  assert.equal(b200.env.SHARED, "family");
+});
+
 test("brand and default keys reach the command where no generation key matches", () => {
   const r = hoRecipe({ hardware_overrides: { default: { extra_args: ["--any"] }, amd: { extra_args: ["--amd"] } } });
   assert.ok(hoOut(r, "h200").argv.includes("--any"));

@@ -133,7 +133,7 @@ function hardwareKeyedValue(map, hwProfile, hwProfileId) {
  * family entry instead of replacing it. Every level shares this keyspace.
  */
 export function hardwareOverrideEntries(map, hwProfile, hwProfileId) {
-  if (!map || typeof map !== "object") return { general: undefined, exact: undefined };
+  if (!map || typeof map !== "object" || Array.isArray(map)) return { general: undefined, exact: undefined };
   const gen = normalizeGeneration(hwProfile?.generation || hwProfile?.gpu_generation);
   const brand = typeof hwProfile?.brand === "string" ? hwProfile.brand.toLowerCase() : null;
   const arch = hwProfile?.compute_arch;
@@ -142,6 +142,37 @@ export function hardwareOverrideEntries(map, hwProfile, hwProfileId) {
     ?? (brand ? map[brand] : undefined)
     ?? map.default;
   return { general, exact: hwProfileId != null ? map[hwProfileId] : undefined };
+}
+
+/** Split an argv fragment into `{ flag, value? }` units (positional tokens dropped). */
+function argUnits(args) {
+  const units = [];
+  for (let i = 0; i < (args || []).length; i++) {
+    const cur = args[i];
+    if (typeof cur !== "string" || !cur.startsWith("-")) continue;
+    const next = args[i + 1];
+    if (next !== undefined && !(typeof next === "string" && next.startsWith("-"))) {
+      units.push({ flag: cur, value: next });
+      i++;
+    } else {
+      units.push({ flag: cur });
+    }
+  }
+  return units;
+}
+
+/**
+ * A variant's exact-GPU args are emitted early, with the variant's own args,
+ * so a family entry emitted later could override them under last-wins dedupe.
+ * Returns the exact-GPU units to emit again after the family entries: only
+ * those whose flag a family entry set to a different value, so flags with no
+ * conflict keep their position in the command.
+ */
+function exactArgsOverFamily(exactArgs, familyArgs) {
+  const family = new Map(argUnits(familyArgs).map((u) => [u.flag, u.value]));
+  return argUnits(exactArgs)
+    .filter((u) => family.has(u.flag) && family.get(u.flag) !== u.value)
+    .flatMap((u) => (u.value === undefined ? [u.flag] : [u.flag, u.value]));
 }
 
 /**
@@ -2521,17 +2552,19 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
     //    additive and applied after the family layer.
     const recipeHo = hardwareOverrideEntries(recipe.hardware_overrides, hwProfile, hwProfileId);
     const strategyHo = hardwareOverrideEntries(so?.hardware_overrides, hwProfile, hwProfileId);
-    if (strategyHo.general) {
-      if (strategyHo.general.extra_args) args.push(...strategyHo.general.extra_args);
-    } else {
-      if (recipeHo.general?.extra_args) args.push(...recipeHo.general.extra_args);
-      const variantGenHo = hardwareOverrideEntries(variant?.hardware_overrides, hwProfile, hwProfileId).general;
-      if (variantGenHo?.extra_args) args.push(...variantGenHo.extra_args);
-    }
+    const familyArgs = strategyHo.general
+      ? strategyHo.general.extra_args || []
+      : [
+        ...(recipeHo.general?.extra_args || []),
+        ...(hardwareOverrideEntries(variant?.hardware_overrides, hwProfile, hwProfileId).general?.extra_args || []),
+      ];
+    args.push(...familyArgs);
     // Exact-GPU recipe, strategy and role tweaks are a final, additive layer.
     // They handle exceptions within one generation without replacing its
-    // baseline. (The variant's exact-GPU entry is applied with the variant's
-    // own args in step 2.)
+    // baseline. The variant's exact-GPU entry is emitted with the variant's
+    // own args in step 2; a flag of it that a family entry above set to
+    // another value is emitted again here so the exact value wins.
+    args.push(...exactArgsOverFamily(variantHardwareOverride?.extra_args, familyArgs));
     if (recipeHo.exact?.extra_args) args.push(...recipeHo.exact.extra_args);
     if (strategyHo.exact?.extra_args) args.push(...strategyHo.exact.extra_args);
     const roleExactHo = roleOverride
@@ -2846,12 +2879,17 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
     // An exact-GPU strategy delta is then applied last.
     const envRecipeHo = hardwareOverrideEntries(recipe.hardware_overrides, hwProfile, hwProfileId);
     const envStrategyHo = hardwareOverrideEntries(so?.hardware_overrides, hwProfile, hwProfileId);
-    if (envStrategyHo.general) {
-      if (envStrategyHo.general.extra_env) Object.assign(env, envStrategyHo.general.extra_env);
-    } else {
-      if (envRecipeHo.general?.extra_env) Object.assign(env, envRecipeHo.general.extra_env);
-      const envVariantGenHo = hardwareOverrideEntries(variant?.hardware_overrides, hwProfile, hwProfileId).general;
-      if (envVariantGenHo?.extra_env) Object.assign(env, envVariantGenHo.extra_env);
+    const familyEnv = envStrategyHo.general
+      ? { ...(envStrategyHo.general.extra_env || {}) }
+      : {
+        ...(envRecipeHo.general?.extra_env || {}),
+        ...(hardwareOverrideEntries(variant?.hardware_overrides, hwProfile, hwProfileId).general?.extra_env || {}),
+      };
+    Object.assign(env, familyEnv);
+    // The variant's exact-GPU env (applied with the variant's env above) wins
+    // over a family entry that set the same variable.
+    for (const [k, v] of Object.entries(variantHardwareOverride?.extra_env || {})) {
+      if (k in familyEnv) env[k] = v;
     }
     if (envRecipeHo.exact?.extra_env) Object.assign(env, envRecipeHo.exact.extra_env);
     if (envStrategyHo.exact?.extra_env) Object.assign(env, envStrategyHo.exact.extra_env);
