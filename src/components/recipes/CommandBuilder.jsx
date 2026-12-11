@@ -4234,7 +4234,7 @@ function CommandNote({ note }) {
 
 function PoolStartupCheck({ command }) {
   return <details className="px-4 pt-2 text-[11px] text-[var(--command-fg)]/70">
-    <summary className="cursor-pointer">Environment and startup check (included in Copy)</summary>
+    <summary className="cursor-pointer">Environment and read-only config check (included in Copy)</summary>
     <pre className="mt-2 overflow-x-auto font-mono"><ShellCode>{command}</ShellCode></pre>
   </details>;
 }
@@ -4752,7 +4752,7 @@ function PdClusterBlock({ result, verifyCmd, benchCmd, statusHeader, onRankChang
     }] : []),
     ...(config ? [{
       id: "pool_config", label: "Pool Config", command: config.command, env: {},
-      description: `Run inside the container on ${config.host}.`,
+      description: `${layout.pool_mode === "existing" ? "Check existing" : "Prepare"} ${config.path} inside the container on ${config.host}.`,
     }] : []),
     ...(service ? [{
       id: "pool_service", label: "Pool Service", command: service.command, env: {},

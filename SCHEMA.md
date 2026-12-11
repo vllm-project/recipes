@@ -905,8 +905,11 @@ existing defaults.
   Use `data_parallel_lb: internal` for a DP head with headless DP peers.
 - Each serving process declares its `http_port`. A native multi-port external
   DP process additionally declares `http_ports`, one consecutive port per local
-  rank starting at `http_port`. For PCP greater than one, declare the worker
-  processes individually. Headless members may omit `http_port`.
+  rank starting at `http_port`. Assign all local devices to that process.
+  Ascend v0.34.0rc1 includes the supervisor patch that assigns
+  TP × PP × PCP devices to each child, including Prefill with PCP greater than one.
+  Use an image carrying that patch for multi-port PCP launches.
+  Headless members may omit `http_port`.
   Proxy registration and HTTP readiness use the advertised endpoints.
 - Role `args/env/json_args` carry model tuning. Processes can override role
   arguments or environment variables with `args` or `env`. Supply the live

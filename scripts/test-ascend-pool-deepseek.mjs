@@ -3,6 +3,9 @@ import { spawnSync } from "node:child_process";
 import path from "node:path";
 import { test } from "node:test";
 import { resolveSelection } from "../src/lib/recipe-render.js";
+import { copySelectionMarkdown, selectionMarkdown, selectionUrls } from "../src/lib/recipe-markdown.js";
+import { poolStageTabs } from "../src/lib/pool-stage-view.js";
+import { toBuilderRecipe } from "../src/lib/recipe-utils.js";
 import { loadStrategies } from "../src/lib/strategies.js";
 import { loadTaxonomy } from "../src/lib/taxonomy.js";
 import { ascendPdRecipe } from "./fixtures/ascend-pd.mjs";
@@ -44,7 +47,7 @@ function connector(example, prefill) {
   };
 }
 
-function render(example, poolInputs) {
+function recipeFor(example, multiPort = false) {
   const { hardware, backend } = example;
   const a2 = hardware === "ascend_910b";
   const a3 = hardware === "ascend_910c";
@@ -70,7 +73,7 @@ function render(example, poolInputs) {
     const pcp = prefill ? example.pcp : 1;
     const prefixCaching = backend === "memcache" && (prefill || (!a2 && !a3));
     preset.roles[role] = {
-      tp: 1, pcp, parallelism: "dep", rank_arg: "rank",
+      tp: 1, pcp, parallelism: "dep", rank_arg: multiPort ? "start_rank" : "rank",
       args: [
         "--data-parallel-address", prefill ? "$HOST_P" : "$HOST_D", "--data-parallel-rpc-port", "12321",
         prefill ? "--swa-bounded-replay" : "--no-swa-bounded-replay",
@@ -78,13 +81,22 @@ function render(example, poolInputs) {
         ...(a3 && !prefill ? ["--async-scheduling"] : []),
         "--kv-transfer-config", JSON.stringify(connector(example, prefill)),
       ],
-      processes: Array.from({ length: example[role] }, (_, rank) => ({
+      processes: multiPort ? [{
+        id: host + "0", host, local_dp: example[role], dp_start: 0, http_port: 7100,
+        http_ports: Array.from({ length: example[role] }, (_, rank) => 7100 + rank),
+        devices: Array.from({ length: pcp * example[role] }, (_, device) => device),
+      }] : Array.from({ length: example[role] }, (_, rank) => ({
         id: host + rank, host, local_dp: 1, dp_start: rank, http_port: 7100 + rank,
         devices: Array.from({ length: pcp }, (_, device) => rank * pcp + device),
       })),
     };
   }
   const query = new URLSearchParams({ hardware, preset: "ascend_pd", kv_offload: preset.select.kv_offload });
+  return { recipe, query };
+}
+
+function render(example, poolInputs) {
+  const { recipe, query } = recipeFor(example);
   return resolveSelection(recipe, query, strategies, taxonomy, { poolInputs }).rendering;
 }
 
@@ -125,6 +137,59 @@ for (const example of examples) {
     ]);
   });
 }
+
+for (const example of examples.filter((entry) => entry.hardware !== "ascend_910b")) {
+  test("DeepSeek native multi-port DP preserves the " + example.hardware + " " + example.backend + " rank topology", () => {
+    const { recipe, query } = recipeFor(example, true);
+    const result = resolveSelection(recipe, query, strategies, taxonomy).rendering;
+    const individual = render(example);
+    assert.deepEqual(result.router.argv, individual.router.argv);
+    for (const role of ["prefill", "decode"]) {
+      const [node] = result[role].node_commands;
+      assert.equal(result[role].node_commands.length, 1);
+      assert.equal(node.processes.length, 1);
+      const [worker] = node.processes, argv = worker.serve_argv;
+      assert.equal(argv[argv.indexOf("--data-parallel-size") + 1], String(example[role]));
+      assert.equal(argv[argv.indexOf("--data-parallel-size-local") + 1], String(example[role]));
+      assert.equal(argv[argv.indexOf("--data-parallel-start-rank") + 1], "0");
+      assert.ok(argv.includes("--data-parallel-multi-port-external-lb"));
+      assert.ok(!argv.includes("--data-parallel-rank"));
+      assert.equal(node.command, worker.command);
+      assert.deepEqual(JSON.parse(argv[argv.indexOf("--kv-transfer-config") + 1]), connector(example, role === "prefill"));
+      // The Ascend supervisor assigns TP × PP × PCP devices and port + local rank.
+      const pcp = role === "prefill" ? example.pcp : 1;
+      for (const [rank, child] of individual[role].node_commands[0].processes.entries()) {
+        assert.equal(worker.http_ports[rank], child.http_port);
+        assert.deepEqual(worker.devices.slice(rank * pcp, (rank + 1) * pcp), child.devices);
+      }
+      assert.equal(worker.env.ASCEND_RT_VISIBLE_DEVICES, worker.devices.join(","));
+    }
+  });
+}
+
+test("multi-port A3 Prefill and Decode share one command per host across the page, Copy and exports", async (t) => {
+  const { recipe, query } = recipeFor(examples.find((entry) => entry.hardware === "ascend_910c"), true);
+  const resolved = resolveSelection(recipe, query, strategies, taxonomy);
+  const options = { strategies, taxonomy, urls: selectionUrls("https://recipes.example", recipe.hf_id, query, "ascend_910c") };
+  const markdown = selectionMarkdown(recipe, resolved, options);
+  t.mock.method(globalThis, "fetch", async () => Response.json({ guide: recipe.guide }));
+  const builderRecipe = toBuilderRecipe(recipe);
+  const builder = resolveSelection(builderRecipe, query, strategies, taxonomy);
+  assert.equal(await copySelectionMarkdown(builderRecipe, builder, options), markdown);
+  const json = await Response.json(resolved.rendering).json();
+  const tabs = poolStageTabs(builder.rendering.pd_launch, builder.rendering);
+  for (const role of ["prefill", "decode"]) {
+    const tab = tabs.find((entry) => entry.role === role);
+    assert.equal(tab.nodes.length, 1);
+    assert.equal(tab.nodes[0].processes.length, 1);
+    const command = tab.nodes[0].processes[0].command;
+    assert.equal(json[role].node_commands[0].processes[0].command, command);
+    assert.ok(markdown.includes("\n```bash\n" + command + "\n```"));
+    assert.equal(markdown.split(command).length - 1, 1);
+  }
+  assert.equal(tabs.find((entry) => entry.isRouter).command, json.router.command);
+  assert.ok(markdown.includes(json.router.command));
+});
 
 test("Memcache paths append the inherited library path only when nonempty under set -u", () => {
   const example = examples.find((entry) => entry.hardware === "ascend_910b");

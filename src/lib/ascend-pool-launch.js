@@ -475,9 +475,8 @@ export function validateAscendPoolLaunch(preset, hardware, architecture) {
       }
       if ((!worker.headless || worker.http_port != null) && (!positive(worker.http_port) || !tcpPort(worker.http_port)))
         fail(where + ": invalid HTTP port");
-      // vLLM's native supervisor partitions devices by TP × PP per
-      // child. PCP launchers must declare their worker processes individually.
-      if (worker.http_ports != null && (worker.headless || worker.group || (cfg.pcp ?? 1) !== 1 || cfg.rank_arg === "rank" || cfg.data_parallel_lb === "internal"
+      // Ascend's supervisor includes PCP in each child's device slice.
+      if (worker.http_ports != null && (worker.headless || worker.group || cfg.rank_arg === "rank" || cfg.data_parallel_lb === "internal"
           || worker.local_dp < 2 || !Array.isArray(worker.http_ports) || worker.http_ports.length !== worker.local_dp
           || worker.http_ports.some((p, index) => p !== worker.http_port + index || !tcpPort(p))))
         fail(where + ": multi-port external DP needs one consecutive HTTP port per local rank starting at http_port");

@@ -321,7 +321,7 @@ test("invalid groups, actual endpoint readiness, DCP, and proxy bind fail before
     [(p) => {
       const cfg = p.roles.prefill;
       cfg.processes = [{ id: "p0", host: "p0", devices: mask(16), dp_start: 0, local_dp: 2,
-        http_port: 8000, http_ports: [8000,8001], kv_port: 33100, lookup_id: 33101 }];
+        http_port: 8000, http_ports: [8000,8002], kv_port: 33100, lookup_id: 33101 }];
       cfg.pp = 1;
       cfg.pcp = 2;
     }, /multi-port/],
