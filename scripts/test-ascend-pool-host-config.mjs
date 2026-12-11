@@ -144,10 +144,17 @@ test("operating points select the same provider storage in the Builder rendering
       pool_service: services.map((service) => ({ ...service, memcache_storage: "ssd" })) } } };
   const poolInputs = { pool_mode: "new", "hosts.p.MEMCACHE_CONFIG_DIR": "/cfg/p", "hosts.d.MEMCACHE_CONFIG_DIR": "/cfg/d",
     "hosts.p.SSD_DEVICE_PATH": "/dev/ssd-p", "hosts.d.SSD_DEVICE_PATH": "/dev/ssd-d" };
-  const dram = resolve(preset, poolInputs).resolved.rendering.pd_launch;
+  const dramSelection = resolve(preset, poolInputs);
+  const dram = dramSelection.resolved.rendering.pd_launch;
   assert.equal(dram.pool_mode, "new");
+  await verifyCopies(t, dramSelection);
+  const dramMarkdown = selectionMarkdown(dramSelection.recipe, dramSelection.resolved, dramSelection.options);
   for (const host of dram.steps.container.hosts) assert.doesNotMatch(host.command, /ssd-[pd]/);
-  for (const service of dram.steps.service) assert.match(service.command, /DRAM-only LocalService/);
+  for (const service of dram.steps.service) {
+    assert.match(service.command, /storage.enabled/);
+    assert.doesNotMatch(service.command, /unsupported DRAM-only LocalService setting|protocols =|settings =/);
+    assert.ok(dramMarkdown.includes(service.command));
+  }
   const selection = resolve(preset, poolInputs, "ssd");
   const { steps } = selection.resolved.rendering.pd_launch;
   await verifyCopies(t, selection);

@@ -933,11 +933,13 @@ existing defaults.
   Store worker, Recipes checks all LocalService files used by Store workers
   on that host. Each SSD configuration must contain exactly one explicit
   `ubsio.standalone.force_new_disk=false`. Choose `dram` only for memory-only
-  engine LocalService configurations. Each file must declare a recognized
-  protocol and DRAM size (including `0GB` for clients of a separate provider).
-  The SDK's default disabled storage is accepted. Explicit storage or
-  disk-initialization switches must be `false`. Unknown settings, duplicate
-  entries and disk-backed configurations fail the DRAM check. A worker with
+  engine LocalService configurations. Its check only requires
+  `ock.mmc.local_service.storage.enabled` to be absent (the SDK defaults it
+  to `false`) or set to exactly one explicit `false`. Other settings are
+  parsed by the SDK, including fractional capacities such as `2.5GB` and
+  bare byte counts. Disabled SSD settings may remain in the official template,
+  including `force_new_disk=true`; they do not enable SSD storage. Recipes
+  does not rewrite these files during startup. A worker with
   only the live connector starts without a Store file or storage check.
 - Optionally set `pd_launch.stages` when a model requires a particular
   startup order. A `start` list names processes or `proxy`.
@@ -982,7 +984,8 @@ proxy steps are shown.
   Worker preflight checks both the embedded client's file and every standalone provider file on the same host
   using the storage tier of each service. Existing-pool checks include provider endpoints and readiness instructions.
   Set `pd_launch.memcache_client_only: true` with `memcache_storage: dram` when embedded clients must contribute
-  zero capacity. This checks the client's allocated DRAM size and, when present, its HBM size. Limits such as
+  zero capacity. This requires an explicit zero DRAM size (for example `0`, `0GB`, or `0.0GB`)
+  and, when present, zero HBM size. Limits such as
   `max.dram.size` still allow the nonzero ceiling specified by the SDK.
 - An operating point can override `memcache_storage`, `container`, `pool_config`, or `pool_service` under its own
   `pd_launch` to offer DRAM and SSD setups for the same topology. Container properties merge. Lists are replaced.

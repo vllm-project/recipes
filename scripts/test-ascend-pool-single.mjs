@@ -120,9 +120,19 @@ test("single-engine Memcache checks the selected INI before the worker starts", 
   };
   const dram = "ock.mmc.local_service.protocol=device_sdma\nock.mmc.local_service.dram.size=6GB\n";
   const key = "ubsio.standalone.force_new_disk=";
-  const ok = run(dram);
-  assert.equal(ok.status, 0, ok.stderr);
-  assert.match(ok.stdout, /worker-started/);
+  const storage = "ock.mmc.local_service.storage.enabled=";
+  for (const contents of [dram, dram.replace("6GB", "2.5GB"), dram.replace("6GB", "134217728"),
+    dram + storage + "false\n" + key + "true\nubsio.disk.path=/dev/simulated\nubsio.mem.size_in_gb=10\n"]) {
+    const ok = run(contents);
+    assert.equal(ok.status, 0, ok.stderr);
+    assert.match(ok.stdout, /worker-started/);
+  }
+  for (const setting of ["true", "unknown", "false\n" + storage + "false"]) {
+    const failed = run(dram + storage + setting);
+    assert.notEqual(failed.status, 0);
+    assert.match(failed.stderr, /storage.enabled/);
+    assert.doesNotMatch(failed.stdout, /worker-started/);
+  }
   delete config.memcache_storage; // SSD reuse is the default.
   for (const contents of [dram, key + "true", key + "unknown", key + "false\n" + key + "false"]) {
     const failed = run(contents);
