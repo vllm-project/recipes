@@ -275,8 +275,18 @@ test("standalone providers and 0 GB clients use separate files and storage check
   assert.notEqual(run(existing.decode.command).status, 0, "embedded clients cannot reserve the provider's capacity");
   fs.writeFileSync(dClient, clientBytes + "ock.mmc.local_service.hbm.size=1GB\n");
   assert.notEqual(run(existing.decode.command).status, 0);
-  fs.writeFileSync(dClient, clientBytes + "ubsio.disk.path=/dev/simulated\n");
-  assert.notEqual(run(existing.decode.command).status, 0, "the client must still pass the DRAM-only guard");
+  for (const zero of ["0", "0GB", "0.0GB"]) {
+    const contents = clientBytes.replace("dram.size = 0GB", "dram.size = " + zero) +
+      "ock.mmc.local_service.hbm.size=" + zero + "\n" + force + "=true\nubsio.disk.path=/dev/simulated\n";
+    fs.writeFileSync(dClient, contents);
+    const started = run(existing.decode.command);
+    assert.equal(started.status, 0, started.stderr);
+    assert.equal(fs.readFileSync(dClient, "utf8"), contents);
+  }
+  fs.writeFileSync(dClient, clientBytes.replace(/^ock\.mmc\.local_service\.dram\.size.*\n/m, ""));
+  assert.notEqual(run(existing.decode.command).status, 0, "the SDK's default DRAM capacity is not a zero-capacity client");
+  fs.writeFileSync(dClient, clientBytes + storage + "=true\n");
+  assert.notEqual(run(existing.decode.command).status, 0, "the client must not silently enable SSD storage");
   preset.pd_launch.pool_config[1].roles = ["prefill"];
   assert.throws(() => render(dir, preset, inputs), /LocalService memcache_config on its host/);
 });
@@ -300,8 +310,8 @@ test("DRAM guard accepts the documented LocalService files and checks both roles
   const [p, d] = check.paths;
   assert.equal(check.paths.length, 2);
   for (const file of check.paths) assert.equal(path.dirname(file), dir);
-  fs.writeFileSync(p, step5);
-  fs.writeFileSync(d, glm);
+  fs.writeFileSync(p, step5.replace("64GB", "2.5GB") + force + "=true\nubsio.disk.path=/dev/simulated-p\n");
+  fs.writeFileSync(d, glm.replace("40GB", "134217728") + "\nubsio.mem.size_in_gb=10\n");
   const originals = [p, d].map((file) => fs.readFileSync(file));
   const commands = [check.command, result.prefill.command, result.decode.command];
   for (const [i, command] of commands.entries()) {
@@ -312,7 +322,8 @@ test("DRAM guard accepts the documented LocalService files and checks both roles
   }
   for (const file of [p, d]) {
     const before = fs.readFileSync(file, "utf8");
-    fs.writeFileSync(file, before + force + " = true\n");
+    const enabled = before.includes(storage) ? before.replace(storage + " = false", storage + " = true") : before + storage + " = true\n";
+    fs.writeFileSync(file, enabled);
     const invalid = [p, d].map((file) => fs.readFileSync(file));
     for (const command of commands) {
       const stopped = run(command);
@@ -321,12 +332,12 @@ test("DRAM guard accepts the documented LocalService files and checks both roles
       assert.doesNotMatch(stopped.stdout, /worker-started/);
       assert.deepEqual([p, d].map((file) => fs.readFileSync(file)), invalid);
     }
-    assert.equal(fs.readFileSync(file, "utf8"), before + force + " = true\n");
+    assert.equal(fs.readFileSync(file, "utf8"), enabled);
     fs.writeFileSync(file, before);
   }
 });
 
-test("DRAM preflight rejects ambiguous, disk-backed, unknown and missing LocalService files", (t) => {
+test("DRAM preflight checks only the storage mode and leaves other LocalService settings to the SDK", (t) => {
   const { dir, run } = environment(t);
   const rendered = render(dir, presetFor("dram", true));
   const [check] = rendered.pdLaunch.preflight;
@@ -340,23 +351,71 @@ test("DRAM preflight rejects ambiguous, disk-backed, unknown and missing LocalSe
     assert.doesNotMatch(missing.stdout, /worker-started/);
     assert.equal(fs.existsSync(file), false);
   }
-  for (const text of ["", storage + "=false", "ock.mmc.meta_service_url=tcp://localhost:5000",
-    step5 + storage + "=true", step5 + storage + "=off", glm + "\n" + storage + "=false",
-    step5 + storage.toUpperCase() + "=true", step5 + "UBSIO.STANDALONE.FORCE_NEW_DISK=true",
-    step5 + force + "=unknown", step5 + force + "=false\n" + force + "=false",
-    step5 + "ubsio.disk.path=/dev/loop0", glm + "\nubsio.mem.size_in_gb=10",
-    step5 + "include=/etc/other.conf", "[local]\n" + glm, step5 + "setting without equals",
-    step5.replace("64GB", "unknown"), step5.replace("device_urma", "unknown")]) {
+  for (const text of [step5 + storage + "=true", step5 + storage + "=off", glm + "\n" + storage + "=false",
+    step5 + storage.toUpperCase() + "=true", step5 + storage.toUpperCase() + "=false",
+    step5 + storage + ":false", step5 + storage, step5 + storage + "=false\n" + storage + "=true"]) {
     fs.writeFileSync(file, text);
     const result = run(check.command);
     assert.equal(result.status, 1, text);
     assert.ok(result.stderr.includes(path.basename(file)));
     assert.equal(fs.readFileSync(file, "utf8"), text);
   }
-  const embedded = step5.replace("64GB", "0GB") + force + " = false";
-  fs.writeFileSync(file, embedded);
-  assert.equal(run(check.command).status, 0);
-  assert.equal(fs.readFileSync(file, "utf8"), embedded);
+  // SDK configuration validation is deliberately outside this safety check.
+  for (const contents of ["", storage + "=false", step5, glm,
+    step5.replace("64GB", "2.5GB"), step5.replace("64GB", "134217728"),
+    glm + "\n" + force + "=true\nubsio.disk.path=/dev/simulated\nubsio.mem.size_in_gb=10\n",
+    step5.replace("64GB", "sdk-owned-size").replace("device_urma", "sdk-owned-protocol")]) {
+    fs.writeFileSync(file, contents);
+    const accepted = run(check.command);
+    assert.equal(accepted.status, 0, accepted.stderr);
+    assert.equal(fs.readFileSync(file, "utf8"), contents);
+  }
+});
+
+test("DRAM mode checks each host's actual config without changing it or borrowing the other host's path", (t) => {
+  const { dir, run } = environment(t);
+  const preset = presetFor("dram", true);
+  preset.roles.prefill.processes[0].host = "p";
+  preset.roles.decode.processes[0].host = "d";
+  Object.assign(preset.pd_launch, { hosts: ["p", "d"], proxy: { host: "p" },
+    pool_config: [{ id: "local", path: "$MEMCACHE_CONFIG_DIR/mmc-local.conf", memcache_template: false, text: step5 }],
+  });
+  const inputs = {};
+  for (const host of ["p", "d"]) {
+    fs.mkdirSync(dir + "/" + host);
+    inputs["hosts." + host + ".address"] = "127.0.0.1";
+    inputs["hosts." + host + ".MEMCACHE_CONFIG_DIR"] = dir + "/" + host;
+  }
+  const result = render(dir, preset, inputs);
+  assert.equal(result.pdLaunch.pool_mode, "existing");
+  assert.equal(result.pdLaunch.steps.config.length, 2);
+  const files = result.pdLaunch.preflight.map(({ paths }) => paths[0]);
+  fs.writeFileSync(files[0], step5.replace("64GB", "2.5GB"));
+  fs.writeFileSync(files[1], glm.replace("40GB", "134217728"));
+  for (const [index, role] of ["prefill", "decode"].entries()) {
+    const own = files[index], other = files[1 - index];
+    const configStep = result.pdLaunch.steps.config.find((step) => step.path === own);
+    const check = result.pdLaunch.preflight[index];
+    assert.equal(result[role].processes[0].env.MMC_LOCAL_CONFIG_PATH, own);
+    assert.ok(!result[role].command.includes(other));
+    const before = fs.readFileSync(own, "utf8"), otherBytes = fs.readFileSync(other);
+    for (const command of [check.command, configStep.command, result[role].command]) {
+      const accepted = run(command);
+      assert.equal(accepted.status, 0, accepted.stderr);
+    }
+    const enabled = before.includes(storage) ? before.replace(storage + " = false", storage + " = true") : before + storage + "=true\n";
+    fs.writeFileSync(own, enabled);
+    for (const command of [check.command, configStep.command, result[role].command]) {
+      const stopped = run(command);
+      assert.equal(stopped.status, 1, stopped.stderr);
+      assert.ok(stopped.stderr.includes(own));
+      assert.doesNotMatch(stopped.stdout, /worker-started/);
+      assert.equal(fs.readFileSync(own, "utf8"), enabled);
+      assert.deepEqual(fs.readFileSync(other), otherBytes);
+    }
+    assert.equal(run(result[index ? "prefill" : "decode"].command).status, 0);
+    fs.writeFileSync(own, before);
+  }
 });
 
 test("unspecified and explicit SSD both retain the existing disk reuse guard", (t) => {

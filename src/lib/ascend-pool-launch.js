@@ -649,44 +649,20 @@ for filename in dict.fromkeys(sys.argv[1:]):
     if len(entries) != 1 or not safe.fullmatch(entries[0]):
         sys.exit(f"{path}: existing pool requires exactly one explicit '{key} = false'")
 `;
-// The SDK defaults storage.enabled to false. Only infer that default from an
-// identifiable LocalService file containing documented memory-only settings.
+// Match the SDK's default (SSD disabled). Leave other settings to the SDK;
+// selecting DRAM must not bypass the SSD reuse guard for a disk-backed file.
 const dramGuard = String.raw`import re, sys
 from pathlib import Path
-
-local = "ock.mmc.local_service."
-storage = local + "storage.enabled"
-force = "ubsio.standalone.force_new_disk"
-settings = {
-    "ock.mmc.meta_service_url", "ock.mmc.log_level", "ock.mmc.log_output_target",
-    local + "config_store_url", local + "world_size", local + "hcom_url", local + "protocol",
-    local + "dram.size", local + "max.dram.size", local + "hbm.size", local + "max.hbm.size",
-    storage, force,
-}
-protocols = {"host_rdma", "host_urma", "host_tcp", "host_shm",
-             "device_sdma", "device_rdma", "device_urma", "device_uboe"}
-
+key = "ock.mmc.local_service.storage.enabled"
+setting = re.compile(r"\s*" + re.escape(key) + r"(?=[\s:=]|$)", re.IGNORECASE)
+safe = re.compile(r"\s*" + re.escape(key) + r"\s*=\s*false\s*")
 for filename in dict.fromkeys(sys.argv[1:]):
     path = Path(filename)
-    values = {}
     with path.open() as config:
-        for number, line in enumerate(config, 1):
-            line = line.strip()
-            if not line or line.startswith(("#", ";")):
-                continue
-            key, equals, value = (part.strip() for part in line.partition("="))
-            if key not in settings or not equals:
-                sys.exit(f"{path}:{number}: unsupported DRAM-only LocalService setting: {key}")
-            if key in values or not re.fullmatch(r"[\w.:/%+@,<>\[\]-]+", value):
-                sys.exit(f"{path}:{number}: duplicate or ambiguous setting: {key}")
-            values[key] = value
-    for key in (storage, force):
-        if key in values and values[key] != "false":
-            sys.exit(f"{path}: DRAM-only mode requires {key} = false when present")
-    if values.get(local + "protocol") not in protocols or not re.fullmatch(
-        r"[0-9]+(?:B|KB|MB|GB|TB)", values.get(local + "dram.size", "")
-    ):
-        sys.exit(f"{path}: DRAM-only LocalService requires a known protocol and an explicit DRAM size")
+        lines = list(config)
+    entries = [line for line in lines if setting.match(line)]
+    if entries and (len(entries) != 1 or not safe.fullmatch(entries[0])):
+        sys.exit(f"{path}: DRAM-only mode requires '{key} = false' or its omission (SDK default)")
 `;
 const supervisor = `import os, signal, subprocess, sys, time
 workers = []
@@ -734,9 +710,12 @@ finally:
 function makeCheck(paths, bindings, storage) {
   // Append to the DRAM guard's loop so every embedded client is checked. The
   // SDK's max.dram.size is a ceiling and may be nonzero on zero-capacity clients.
-  const clientGuard = dramGuard + String.raw`    for key in (local + "dram.size", local + "hbm.size"):
-        if key in values and not re.fullmatch(r"0+(?:B|KB|MB|GB|TB)", values[key]):
-            sys.exit(f"{path}: a client-only LocalService requires zero {key}")
+  const clientGuard = dramGuard + String.raw`    for kind in ("dram", "hbm"):
+        capacity = "ock.mmc.local_service." + kind + ".size"
+        entries = [line for line in lines if re.match(r"\s*" + re.escape(capacity) + r"(?=[\s:=]|$)", line, re.IGNORECASE)]
+        zero = r"\s*" + re.escape(capacity) + r"\s*=\s*0+(?:\.0+)?(?:B|KB|MB|GB|TB)?\s*"
+        if (kind == "dram" or entries) and (len(entries) != 1 or not re.fullmatch(zero, entries[0])):
+            sys.exit(f"{path}: a client-only LocalService requires zero {capacity}")
 `;
   const guard = { client: clientGuard, dram: dramGuard, ssd: ssdGuard }[storage || "ssd"];
   return "python3 - " + unique(paths).map((p) => template(p, bindings, true)).join(" ") + " <<'PY'\n" + guard + "PY";
