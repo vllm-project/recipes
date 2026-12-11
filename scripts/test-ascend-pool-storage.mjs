@@ -302,20 +302,24 @@ test("DRAM guard accepts the documented LocalService files and checks both roles
   for (const file of check.paths) assert.equal(path.dirname(file), dir);
   fs.writeFileSync(p, step5);
   fs.writeFileSync(d, glm);
+  const originals = [p, d].map((file) => fs.readFileSync(file));
   const commands = [check.command, result.prefill.command, result.decode.command];
   for (const [i, command] of commands.entries()) {
     const ok = run(command);
     assert.equal(ok.status, 0, ok.stderr);
     if (i) assert.match(ok.stdout, /worker-started/);
+    assert.deepEqual([p, d].map((file) => fs.readFileSync(file)), originals);
   }
   for (const file of [p, d]) {
     const before = fs.readFileSync(file, "utf8");
     fs.writeFileSync(file, before + force + " = true\n");
+    const invalid = [p, d].map((file) => fs.readFileSync(file));
     for (const command of commands) {
       const stopped = run(command);
       assert.equal(stopped.status, 1, stopped.stderr);
       assert.ok(stopped.stderr.includes(path.basename(file)));
       assert.doesNotMatch(stopped.stdout, /worker-started/);
+      assert.deepEqual([p, d].map((file) => fs.readFileSync(file)), invalid);
     }
     assert.equal(fs.readFileSync(file, "utf8"), before + force + " = true\n");
     fs.writeFileSync(file, before);
@@ -324,13 +328,18 @@ test("DRAM guard accepts the documented LocalService files and checks both roles
 
 test("DRAM preflight rejects ambiguous, disk-backed, unknown and missing LocalService files", (t) => {
   const { dir, run } = environment(t);
-  const [check] = render(dir, presetFor("dram", true)).pdLaunch.preflight;
+  const rendered = render(dir, presetFor("dram", true));
+  const [check] = rendered.pdLaunch.preflight;
   assert.equal(check.paths.length, 1, "the shared P/D config is checked once");
   const [file] = check.paths;
   assert.equal(path.dirname(file), dir);
   assert.equal(fs.existsSync(file), false);
-  const missing = run(check.command);
-  assert.equal(missing.status, 1, missing.stderr);
+  for (const command of [check.command, rendered.prefill.command, rendered.decode.command]) {
+    const missing = run(command);
+    assert.equal(missing.status, 1, missing.stderr);
+    assert.doesNotMatch(missing.stdout, /worker-started/);
+    assert.equal(fs.existsSync(file), false);
+  }
   for (const text of ["", storage + "=false", "ock.mmc.meta_service_url=tcp://localhost:5000",
     step5 + storage + "=true", step5 + storage + "=off", glm + "\n" + storage + "=false",
     step5 + storage.toUpperCase() + "=true", step5 + "UBSIO.STANDALONE.FORCE_NEW_DISK=true",
