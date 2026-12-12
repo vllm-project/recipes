@@ -1,7 +1,7 @@
 import { layerwisePush, poolConnector, reservePoolConnector } from "./ascend-pool-connectors.js";
 import { ASCEND_HOST_MOUNTS, ascendDockerFlags } from "./ascend-docker.js";
 import { isEnvPassthrough } from "./env-format.js";
-import { createMemcacheConfig, memoryConfigCheck, checkMemcacheEndpoints } from "./ascend-memcache-config.js";
+import { createMemcacheConfig, memoryConfigCheck, newDramCheck, checkMemcacheEndpoints } from "./ascend-memcache-config.js";
 import { supportsDcpSize } from "./context-parallel.js";
 // A process starts one command in a prepared container. Multiple commands
 // can participate in one model-parallel group or serve separate DP ranks.
@@ -102,8 +102,9 @@ function normalizeHostRefs(value, host, preset) {
       const lane = preset.roles[(bracedRole || role).toLowerCase()];
       const target = unique(lane.processes.map((i) => i.host))[Number(bracedRank || rank) - 1];
       if (!target) fail("unknown role host variable " + full);
-      return "$" + poolHostVariable(target);
-    }).replace(/\$\{HOST_IP\}|\$HOST_IP\b/g, "$" + poolHostVariable(host));
+      return bracedRole ? "${" + poolHostVariable(target) + "}" : "$" + poolHostVariable(target);
+    }).replace(/\$\{HOST_IP\}|\$HOST_IP\b/g, (ref) =>
+      ref === "$HOST_IP" ? "$" + poolHostVariable(host) : "${" + poolHostVariable(host) + "}");
 }
 
 // Check the authored layout and the merged worker commands against the role's
@@ -162,13 +163,14 @@ function topologyOf(preset, architecture) {
   return Object.fromEntries(roles.map((role) => [role, { ...poolRoleMeta(preset, role), architecture }]));
 }
 
-// Steps that run before any worker: one container per host, the pool's
-// configuration files and the pool service. A preset declares them; the
-// renderer turns each into a copyable command.
+// A file can serve a whole role or just one host in a distributed role.
 function configHosts(preset, entry) {
-  return entry.roles
+  const hosts = entry.roles
     ? unique(entry.roles.flatMap((role) => (preset.roles?.[role]?.processes || []).map((worker) => worker.host)))
     : preset.pd_launch.hosts;
+  if (entry.host == null) return hosts;
+  if (!hosts.includes(entry.host)) fail("pool_config." + entry.id + " host does not serve its selected roles");
+  return [entry.host];
 }
 
 function configPathVariable(path) {
@@ -213,6 +215,7 @@ function validatePoolSteps(preset, backend) {
     }
   }
   for (const entry of pool_config) {
+    configHosts(preset, entry);
     if (entry.memcache_template !== undefined) {
       if (backend !== "memcache" || !["mmc-local.conf", "mmc-meta.conf", false].includes(entry.memcache_template) || !isText(entry.text))
         fail("pool_config." + entry.id + " needs a Memcache template choice and INI text");
@@ -220,6 +223,7 @@ function validatePoolSteps(preset, backend) {
     }
     if (!isText(entry.path) || ![...requiredVariables(entry.path)].length) fail("pool_config." + entry.id + " needs a path that names its environment variable");
     if ((entry.content != null) === (entry.text != null)) fail("pool_config." + entry.id + " needs exactly one of content or text");
+    if (entry.text != null && !isText(entry.text)) fail("pool_config." + entry.id + " needs nonempty text");
   }
   for (const entry of pool_service) {
     if (!hosts.includes(entry.host)) fail("pool_service." + entry.id + " needs a declared host");
@@ -254,10 +258,12 @@ function memcacheOverrides(entry) {
 
 function memcacheTemplateCommand(entry, vars, path, storage) {
   const overrides = memcacheOverrides(entry);
-  const args = [...overrides].map(([key, value]) => template(key + "=" + value, vars, true));
+  const args = entry.memcache_template
+    ? [entry.memcache_template, ...[...overrides].map(([key, value]) => template(key + "=" + value, vars, true))]
+    : entry.text.trimEnd().split(/\r?\n/).map((line) => template(line, vars, true));
   return [
     ...(overrides.has("ubsio.standalone.force_new_disk") ? ["# Complete first-time SSD initialization in the model tutorial before starting workers."] : []),
-    "python3 - " + [path, entry.memcache_template || "-", ...args].join(" \\\n  ") + " <<'PY'", createMemcacheConfig(storage), "PY"];
+    "python3 - " + [path, ...args].join(" \\\n  ") + " <<'PY'", createMemcacheConfig(storage, entry.memcache_template), "PY"];
 }
 
 // Authored commands retain their quoting and shell syntax. Pass site values as
@@ -272,17 +278,20 @@ function bindShellCommand(command, vars) {
 // References in serialized JSON occur inside strings. Encode each replacement
 // for JSON separately from quoting it for the shell. Values from the invoking
 // shell are only known at runtime, so pass them to its JSON encoder as argv.
-function jsonConfigWriter(body, vars, path) {
-  const args = [];
-  const format = body.replaceAll("%", "%%").replace(reference, (ref, ...match) => {
+function renderJsonConfig(body, vars, args) {
+  const escape = (text) => args ? text.replaceAll("%", "%%") : text;
+  return escape(body).replace(reference, (ref, ...match) => {
     const { plain, name = plain } = match.at(-1);
-    if (Object.hasOwn(vars, name)) {
-      const encoded = JSON.stringify(template(ref, vars)).slice(1, -1);
-      return encoded.replaceAll("%", "%%");
-    }
+    if (Object.hasOwn(vars, name)) return escape(JSON.stringify(template(ref, vars)).slice(1, -1));
+    if (!args) return ref;
     args.push(template(ref, vars, true));
     return "%s";
   });
+}
+
+function jsonConfigWriter(body, vars, path) {
+  const args = [];
+  const format = renderJsonConfig(body, vars, args);
   // A serialized JSON string contains no literal newline, so its data cannot
   // terminate this quoted heredoc. Only runtime replacements need an encoder.
   const writer = args.length ? "python3 -c 'import json, sys\n"
@@ -858,10 +867,10 @@ export function renderAscendPoolLaunch({ preset, pdNodes, poolInputs = {}, build
     return names.filter((name) => defaults.has(name) && !Object.hasOwn(vars, name))
       .map((name) => "export " + name + '="${' + name + ":-" + defaults.get(name) + '}"');
   }
-  const workers = [], pendingChecks = new Map(layout.hosts.map((host) => [host, new Map()]));
+  const workers = [], localFiles = new Map(layout.hosts.map((host) => [host, new Map()]));
   function addLocalFile(host, path, storage = "ssd") {
     collectSiteFields(host, [path]);
-    const files = pendingChecks.get(host);
+    const files = localFiles.get(host);
     const destination = template(path, hostBindings.get(host), true);
     if (files.has(destination) && files.get(destination).storage !== storage) fail("conflicting Memcache storage modes on " + host + " at " + destination);
     files.set(destination, { path, storage });
@@ -901,8 +910,9 @@ export function renderAscendPoolLaunch({ preset, pdNodes, poolInputs = {}, build
   for (const service of layout.pool_service || []) {
     if (!service.memcache_config) continue;
     const config = layout.pool_config.find((file) => file.id === service.memcache_config);
-    providers.set(service.id, config.path);
-    addLocalFile(service.host, config.path, service.memcache_storage);
+    const path = normalize(config.path, service.host);
+    providers.set(service.id, path);
+    addLocalFile(service.host, path, service.memcache_storage);
   }
   // Steps before the workers. Unbound `$VAR` references stay in the command
   // for the Endpoints panel or the pasting shell to supply.
@@ -933,17 +943,21 @@ export function renderAscendPoolLaunch({ preset, pdNodes, poolInputs = {}, build
   const newDram = poolMode === "new" && layout.memcache_storage === "dram" &&
     !layout.pool_service?.some((service) => service.memcache_storage === "ssd");
   const hostFiles = new Map(layout.hosts.map((host) => [host, new Map()]));
-  for (const entry of poolMode === "existing" ? [] : layout.pool_config || []) {
-    const targets = configHosts(preset, entry);
-    const body = entry.text != null ? entry.text.trimEnd() : JSON.stringify(entry.content, null, 2);
-    const variable = configPathVariable(entry.path);
-    for (const host of targets) {
+  for (const file of poolMode === "existing" ? [] : layout.pool_config || []) {
+    const raw = file.text != null ? file.text.trimEnd().replaceAll("\r\n", "\n") : JSON.stringify(file.content, null, 2);
+    for (const host of configHosts(preset, file)) {
+      const body = normalize(raw, host);
+      const entry = { ...file, path: normalize(file.path, host), ...(file.text != null && { text: body }) };
+      const variable = configPathVariable(entry.path);
       collectSiteFields(host, [entry.path, body]);
       const vars = hostBindings.get(host);
       const path = template(entry.path, vars);
       const files = hostFiles.get(host);
       const target = template(entry.path, vars, true);
-      const contents = template(body, vars);
+      const format = entry.content != null ? "json" : entry.memcache_template !== undefined ? "ini" : "text";
+      const contents = format === "json" ? renderJsonConfig(body, vars) : template(body, vars);
+      if (format === "ini" && (contents.includes("\r") || contents.split("\n").length !== body.split("\n").length))
+        fail("pool_config." + entry.id + " requires single-line INI values");
       const previous = files.get(target);
       if (previous) {
         if (previous.contents !== contents || previous.source !== entry.memcache_template || previous.fallback !== entry.default)
@@ -951,22 +965,23 @@ export function renderAscendPoolLaunch({ preset, pdNodes, poolInputs = {}, build
         continue;
       }
       files.set(target, { contents, source: entry.memcache_template, fallback: entry.default });
-      // Only the exact file prepared on this host can skip the worker check.
-      const pending = pendingChecks.get(host);
-      const storage = newDram && entry.memcache_template !== "mmc-meta.conf" ? pending.get(target)?.storage : undefined;
-      if (storage) pending.delete(target);
+      const storage = newDram ? localFiles.get(host).get(target)?.storage : undefined;
       steps.config.push({ id: entry.id, label: entry.label || entry.id, host, hosts: [host], path, note: entry.note || "",
+        format, file_content: contents, ...(entry.memcache_template && { memcache_template: entry.memcache_template }),
+        ...(variable && entry.default && !Object.hasOwn(vars, variable) && { default_path: entry.default }),
         command: poolConfigCommand(entry, body, vars, target, variable, storage, pathDefaultExports(host, [entry.path, body])) });
     }
   }
   const preflight = [], hostChecks = new Map();
-  for (const [host, files] of pendingChecks) {
+  for (const [host, files] of localFiles) {
     if (!files.size) continue;
     const vars = hostBindings.get(host);
     const checks = [];
     for (const tier of ["client", "dram", "ssd"]) {
       const paths = [...files.values()].filter((file) => file.storage === tier).map((file) => file.path);
-      if (paths.length) checks.push(makeCheck(paths, vars, tier));
+      if (newDram) {
+        for (const path of paths) checks.push(newDramCheck(template(path, vars, true), tier === "client"));
+      } else if (paths.length) checks.push(makeCheck(paths, vars, tier));
     }
     hostChecks.set(host, checks.join("\n"));
     const paths = [...files.values()].map((file) => file.path);
@@ -989,7 +1004,7 @@ export function renderAscendPoolLaunch({ preset, pdNodes, poolInputs = {}, build
     return { id: entry.id, label: entry.label || entry.id, host: entry.host, description, note: entry.note || "", command: lines.join("\n") };
   });
   if (poolMode === "existing") {
-    for (const [host, files] of pendingChecks) {
+    for (const [host, files] of localFiles) {
       if (!files.size) continue;
       const vars = hostBindings.get(host);
       for (const [index, { path: file, storage }] of [...files.values()].entries()) {
@@ -1017,13 +1032,25 @@ export function renderAscendPoolLaunch({ preset, pdNodes, poolInputs = {}, build
         const usesStore = storeWorkers.has(worker.id);
         const workerUnset = usesStore ? storeUnset : unset;
         if (workerUnset.length) lines.push("unset " + workerUnset.join(" "));
-        const checkedPaths = usesStore ? [...pendingChecks.get(host).values()].map((file) => file.path) : [];
+        const checkedPaths = usesStore ? [...localFiles.get(host).values()].map((file) => file.path) : [];
         lines.push(...pathDefaultExports(host, [...Object.values(worker.env), ...checkedPaths]));
+        if (usesStore && backend === "memcache") {
+          // Check all host files before an export can change a sibling's path.
+          // Resolve our path in that same environment, independent of YAML order.
+          const path = worker.env[configPath];
+          for (const name of requiredVariables(path)) {
+            const value = worker.env[name];
+            if (value != null && !isEnvPassthrough(name, value) && !Object.hasOwn(vars, name))
+              fail(worker.id + ": set " + name + " as a host input, not a worker override of a Memcache config path");
+          }
+          if (!newDram) lines.push(hostChecks.get(host));
+          lines.push(poolEnvExport(configPath, path, vars));
+          if (newDram) lines.push(newDramCheck('"$MMC_LOCAL_CONFIG_PATH"', layout.memcache_client_only));
+        }
         for (const [key, value] of Object.entries(worker.env)) {
           env[key] = template(value, vars);
-          lines.push(poolEnvExport(key, value, vars));
+          if (key !== "MMC_LOCAL_CONFIG_PATH" || backend !== "memcache") lines.push(poolEnvExport(key, value, vars));
         }
-        if (usesStore && hostChecks.has(host)) lines.push(hostChecks.get(host));
         if (usesStore && backend === "mooncake")
           lines.push('test -r "$MOONCAKE_CONFIG_PATH" || { echo "Cannot read $MOONCAKE_CONFIG_PATH" >&2; exit 1; }');
         const preflight_command = lines.join("\n");

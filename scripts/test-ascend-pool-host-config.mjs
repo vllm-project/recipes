@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { copySelectionMarkdown, selectionMarkdown, selectionUrls } from "../src/lib/recipe-markdown.js";
 import { resolveSelection } from "../src/lib/recipe-render.js";
+import { poolConfigView } from "../src/lib/pool-stage-view.js";
 import { loadStrategies } from "../src/lib/strategies.js";
 import { loadTaxonomy } from "../src/lib/taxonomy.js";
 import { memcachePdPreset, poolRecipe } from "./fixtures/ascend-pool.mjs";
@@ -69,12 +70,50 @@ async function verifyCopies(t, { recipe, resolved, options }) {
   assert.deepEqual(await Response.json(resolved.rendering.pd_launch).json(), resolved.rendering.pd_launch);
   const markdown = selectionMarkdown(recipe, resolved, options);
   assert.equal(await copySelectionMarkdown(recipe, resolved, options), markdown);
-  for (const { host, label, command } of resolved.rendering.pd_launch.steps.config) {
-    const heading = "### Pool config: " + label + " on " + host + "\n";
+  for (const step of resolved.rendering.pd_launch.steps.config) {
+    const heading = "### Pool config: " + step.label + " on " + step.host + "\n";
     const section = markdown.split(heading)[1]?.split("\n### ")[0];
-    assert.ok(section?.includes("```bash\n" + command + "\n```"), heading);
+    const view = poolConfigView(step);
+    assert.equal(view.text, step.file_content ?? step.command);
+    assert.ok(section?.includes(view.description), heading);
+    assert.ok(section.includes("```" + view.language + "\n" + view.text + "\n```"), heading);
+    if (step.memcache_template) {
+      assert.match(view.description, /Overrides only/);
+      assert.ok(view.description.includes(step.memcache_template));
+      assert.ok(section.includes(step.command));
+    } else if (step.file_content != null) {
+      assert.doesNotMatch(section, /python3|<<'PY'|set -eu/);
+    } else {
+      assert.equal(view.language, "bash");
+      assert.equal(view.helper, undefined);
+    }
   }
 }
+
+test("host-specific files, helpers and workers resolve role and local host aliases identically", async (t) => {
+  const preset = qwenA2();
+  const path = "$MEMCACHE_CONFIG_DIR/${HOST_IP}_local.conf";
+  for (const lane of Object.values(preset.roles)) lane.env.MMC_LOCAL_CONFIG_PATH = path;
+  preset.pd_launch.pool_config = ["p", "d"].map((host) => ({
+    id: host + "-file", host, path, memcache_template: false,
+    text: "# " + host + "\nock.mmc.meta_service_url=tcp://$PREFILL_NODE_1:5000\nubsio.standalone.force_new_disk=false",
+  }));
+  const inputs = { pool_mode: "new", MEMCACHE_CONFIG_DIR: "/config", HOST_P: "192.0.2.1", HOST_D: "192.0.2.2" };
+  const selection = resolve(preset, inputs);
+  const { rendering } = selection.resolved;
+  const files = rendering.pd_launch.steps.config;
+  assert.equal(files.length, 2);
+  for (const [index, role] of ["prefill", "decode"].entries()) {
+    const file = files[index];
+    assert.equal(file.path, "/config/192.0.2." + (index + 1) + "_local.conf");
+    assert.equal(rendering[role].processes[0].env.MMC_LOCAL_CONFIG_PATH, file.path);
+    assert.ok(file.file_content.startsWith("# " + file.host + "\n"));
+    assert.ok(file.file_content.includes("tcp://192.0.2.1:5000"));
+    assert.ok(file.command.includes("192.0.2.1"));
+    assert.doesNotMatch(file.command, /PREFILL_NODE_1|HOST_IP/);
+  }
+  await verifyCopies(t, selection);
+});
 
 test("Qwen A2 binds each host's local INI to its worker, disk and container", async (t) => {
   const preset = qwenA2();
@@ -90,6 +129,9 @@ test("Qwen A2 binds each host's local INI to its worker, disk and container", as
     const disk = poolInputs["hosts." + host + ".SSD_DEVICE_PATH"];
     const dir = poolInputs["hosts." + host + ".MEMCACHE_CONFIG_DIR"];
     assert.equal(config.path, dir + "/mmc-local.conf");
+    assert.equal(config.format, "ini");
+    assert.equal(config.memcache_template, "mmc-local.conf");
+    assert.ok(config.file_content.includes("ubsio.disk.path = " + disk));
     assert.equal(rendering[role].processes[0].env.MMC_LOCAL_CONFIG_PATH, config.path);
     assert.ok(config.command.includes(config.path));
     assert.ok(config.command.includes(disk));
@@ -119,6 +161,8 @@ test("MiniMax renders both Decode files using their own paths and shares only th
     assert.equal(config.path, "/mount/" + config.host + "/mooncake.json");
     assert.equal(worker.env.MOONCAKE_CONFIG_PATH, config.path);
     assert.ok(config.command.includes("cat > " + config.path + " <<'JSON'"));
+    assert.equal(config.format, "json");
+    assert.deepEqual(JSON.parse(config.file_content), { master_server_address: "192.0.2.100:50088", preferred_segment: config.id === "decode" });
     assert.match(config.command, /"master_server_address": "192\.0\.2\.100:50088"/);
     assert.ok(config.command.includes('"preferred_segment": ' + (config.id === "decode")));
   }
@@ -151,11 +195,17 @@ test("operating points select the same provider storage in the Builder rendering
   await verifyCopies(t, dramSelection);
   await verifyCopies(t, resolve(preset, { ...poolInputs, pool_mode: "existing" }));
   const dramMarkdown = selectionMarkdown(dramSelection.recipe, dramSelection.resolved, dramSelection.options);
-  assert.deepEqual(dram.preflight, []);
+  assert.deepEqual(dram.preflight.map((check) => check.host), ["p", "d"]);
+  for (const step of dram.steps.config) {
+    assert.equal(step.format, "ini");
+    assert.equal(step.file_content, step.id === "provider" ? provider.text : client.text);
+    assert.doesNotMatch(step.command, /MEMCACHE_TEMPLATE_DIR|find_spec/);
+  }
   for (const role of ["prefill", "decode"]) {
     const [worker] = dramSelection.resolved.rendering[role].processes;
     assert.equal(worker.env.MMC_LOCAL_CONFIG_PATH, "/cfg/" + worker.host + "/mmc-local.conf");
-    assert.doesNotMatch(worker.command, /python3|storage\.enabled|mmc-local-standalone/);
+    assert.doesNotMatch(worker.command, /python3|mmc-local-standalone/);
+    assert.match(worker.command, /< "\$MMC_LOCAL_CONFIG_PATH"/);
     assert.ok(dramMarkdown.includes(worker.command));
   }
   for (const host of dram.steps.container.hosts) assert.doesNotMatch(host.command, /ssd-[pd]/);

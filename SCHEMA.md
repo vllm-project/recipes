@@ -867,12 +867,18 @@ existing defaults.
   approved LocalService file is checked read-only, including the explicit `ubsio.standalone.force_new_disk=false`
   requirement for SSD reuse. Pool Service checks the MetaService and ConfigStore addresses read from those files.
   Use `container.reuse_host_prep` for read-only checks of the approved directory and devices on the host.
-- To offer `pool_mode=new`, give every `pool_config` entry a `memcache_template` of `mmc-meta.conf` or
-  `mmc-local.conf` and list only the INI overrides as `text`. Pool Config loads the complete template from the
-  installed `memcache_hybrid/config` directory (or the operator's `MEMCACHE_TEMPLATE_DIR`), updates those keys,
-  and creates a fresh file at `path`. When the tutorial specifies the complete INI, use
-  `memcache_template: false` with all its settings in `text`. Both forms preserve existing files. Link first-time SSD provisioning in the
-  model tutorial. The selected mode applies to the page, Copy page and its Markdown and JSON links.
+- To offer `pool_mode=new`, choose how **each** Memcache file is supplied.
+  - For a complete INI from the model tutorial, set `memcache_template: false`
+    and put the file in `text: |`. Keep the tutorial's key order, comments,
+    spacing and model-specific settings. Use unique `key=value` entries.
+  - If the tutorial edits a file shipped in the image, set `memcache_template`
+    to `mmc-meta.conf` or `mmc-local.conf`. Put only the overrides in `text`.
+    The optional shell command reads the template from `memcache_hybrid/config`
+    or `MEMCACHE_TEMPLATE_DIR` and preserves unrelated keys in the new file.
+    The destination filename can differ from the template name.
+  - Both shell commands refuse to replace an existing file. If any file
+    omits `memcache_template`, the preset retains its existing-pool flow.
+    Link first-time SSD provisioning in the model tutorial.
 - `pd_launch.hosts` lists the physical host IDs. A host may serve both roles.
   `proxy.host` selects the host that runs the proxy. `proxy.bind` selects its
   listening interface, e.g. `$HOST_P0` for host ID `p0`, and defaults to
@@ -929,11 +935,12 @@ existing defaults.
   library path, use `${VAR:+:${VAR}}` or `${VAR:+:$VAR}`. To prepend it
   before another directory, use `${VAR:+$VAR:}`. These forms also work under
   `set -u`. Paths entered in the builder are treated as literal values.
-- Memcache defaults to `pd_launch.memcache_storage: ssd`. When creating a DRAM
-  pool, Pool Config validates each host's merged LocalService settings before
-  writing the file. Prefill and Decode then use `MMC_LOCAL_CONFIG_PATH` directly.
-  Use the same path in both steps. For existing pools, files outside Pool Config
-  and all SSD files, Recipes checks the host's files again at worker startup.
+- Memcache defaults to `pd_launch.memcache_storage: ssd`. The optional
+  file creation command checks new DRAM LocalService settings before writing.
+  Because files can be copied by hand or prepared in another shell, a new
+  DRAM worker also checks the actual file at `MMC_LOCAL_CONFIG_PATH` before
+  startup. Standalone providers check their own files. Existing pools and
+  SSD deployments check every local file before starting a Store worker.
   Each SSD configuration must contain exactly one explicit
   `ubsio.standalone.force_new_disk=false`. Choose `dram` only for memory-only
   engine LocalService configurations. Its check only requires
@@ -974,12 +981,26 @@ proxy steps are shown.
   read (`$MOONCAKE_CONFIG_PATH` or `${MEMCACHE_CONFIG_DIR}/mmc-meta.conf`),
   and either `content` (JSON) or `text` (verbatim, or key/value overrides when
   `memcache_template` is set). `roles` limits the file to
-  the hosts of those roles. Each selected host gets its own command using its
+  the hosts of those roles. Use `host` to select a single physical host,
+  such as one of two Decode hosts. When specifying both, the host must
+  serve a selected role. Paths and contents resolve `$HOST_IP` and role
+  references such as `$PREFILL_NODE_1` like worker settings.
+  Each selected host gets its own file and command using its
   local path and values. Co-located roles can share a file when their
   configurations agree. `default` supplies a `:-` default when the path is
   a single variable; workers on the same hosts then export that default too.
-  Any other variable that is still unset stops the step instead of writing an
-  empty address into the file.
+  Give each host a single source for its paths. For instance, set
+  `MMC_LOCAL_CONFIG_PATH: ${MEMCACHE_CONFIG_DIR}/mmc-local.conf` on the
+  worker and use the same path for its file. Supply `MEMCACHE_CONFIG_DIR`
+  via the host input or the shell. Redefining that variable in the worker
+  can point the service at a different file and is rejected for unbound paths.
+- Pool Config and its Copy button show the file or labeled template overrides.
+  Use `content` for Mooncake JSON to keep nested values and types. Fill in
+  placeholders before saving files by hand. The shell helper requires any
+  missing values at runtime. Markdown uses the same file text. In JSON,
+  `pd_launch.steps.config[]` supplies `file_content`, `format`, optional
+  `default_path` and the source template name for overrides. The executable
+  `command` remains available. Existing-pool checks only expose commands.
 - `pd_launch.pool_service` lists the pool's own processes in startup order. Each entry runs
   `command` on one declared `host`. Use `ready_when` to show the expected readiness signal.
   For a standalone Memcache LocalService, set `memcache_config` to the ID of a pool configuration on that host

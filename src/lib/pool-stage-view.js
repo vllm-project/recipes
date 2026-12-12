@@ -1,5 +1,24 @@
 import { poolHttpPorts } from "./ascend-pool-launch.js";
 
+// One text for the visible block, its Copy button and the Markdown fence.
+// An image template is available only on the target host.
+export function poolConfigView(step) {
+  const target = step.path + (step.default_path ? " (default " + step.default_path + ")" : "") +
+    " in the container on " + step.host;
+  if (step.file_content == null) return {
+    text: step.command, language: "bash", description: "Check existing " + target + " without modifying it.",
+  };
+  const action = step.memcache_template
+    ? "Overrides only. Copy the image's " + step.memcache_template + " to " + target + " and update these keys."
+    : "Save as a new file at " + target + ".";
+  const placeholders = /\$[A-Za-z_{]/.test(step.file_content) ? "Replace placeholders before saving." : "";
+  return {
+    text: step.file_content, language: step.format,
+    description: [action, placeholders, step.note].filter(Boolean).join(" "),
+    helper: step.memcache_template ? "Create from the image template" : "Create file from the shell",
+  };
+}
+
 export function poolProcessDescription(worker) {
   const parts = ["NPU " + worker.devices.join(", "), "DP start " + worker.dp_start, "local DP " + worker.local_dp];
   if (worker.group) parts.push(worker.group + " node rank " + worker.node_rank);
