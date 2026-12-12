@@ -1312,6 +1312,19 @@ const ASCEND_HOST_MOUNTS = [
   "/usr/local/bin/npu-smi:/usr/local/bin/npu-smi",
 ];
 
+const HCU_HOST_MOUNTS = [
+  "/opt/hyhal:/opt/hyhal:ro",
+  "/usr/local/hyhal:/usr/local/hyhal:ro",
+];
+
+function hcuDockerArgv() {
+  return [
+    "--device=/dev/kfd", "--device=/dev/dri", "--group-add", "video",
+    "--cap-add=SYS_PTRACE",
+    ...HCU_HOST_MOUNTS.flatMap((mount) => ["-v", mount]),
+  ];
+}
+
 // Ascend has no `--gpus`-style flag: each NPU is its own `/dev/davinci<N>`
 // node, and `davinci_manager` plus `hisi_hdc` carry device management and the
 // host-device channel.
@@ -1465,12 +1478,13 @@ export function computeDockerMeta(recipe, variant, hwProfile, hwId = null, taxon
   const isIntel = hwProfile?.generation === "cpu" || isXpu || hwProfile?.brand === "Intel";
   const isNpu = hwProfile?.generation === "npu";
   const isPpu = hwProfile?.generation === "ppu";
+  const isHcu = hwProfile?.brand === "Hygon";
   const isApple = hwProfile?.brand === "Apple";
   const npuDeviceCount = isNpu ? hwProfile?.gpu_count ?? 1 : 0;
   // Ascend deliberately has no `brandKey` of its own: vLLM publishes no NPU
   // image, so every Ascend recipe pins one through `hardware_overrides`, which
   // the hardware image selection resolves before the brand defaults are consulted.
-  const brandKey = isApple ? "apple" : isPpu ? "ppu" : isTpu ? "tpu" : isAmd ? "amd" : isIntel ? "intel" : "nvidia";
+  const brandKey = isApple ? "apple" : isHcu ? "hygon" : isPpu ? "ppu" : isTpu ? "tpu" : isAmd ? "amd" : isIntel ? "intel" : "nvidia";
   // Exact variant+hardware image overrides win over variant-wide and
   // model-wide images (for example, an MI355X-only ROCm nightly).
   const { exact, general: generation } = hardwareOverrideEntries(variant?.hardware_overrides, hwProfile, hwId);
@@ -1486,6 +1500,8 @@ export function computeDockerMeta(recipe, variant, hwProfile, hwId = null, taxon
   const cmdPrefix = typeof exactCmdPrefix === "string" && exactCmdPrefix.trim()
     ? exactCmdPrefix.trim()
     : null;
+  const entrypoint = exact?.docker_entrypoint ?? generation?.docker_entrypoint ?? null;
+  const dockerRun = { ...generation?.docker_run, ...exact?.docker_run };
   const shmSize = hwId
     ? variant?.hardware_overrides?.[hwId]?.docker_shm_size || null
     : null;
@@ -1494,7 +1510,7 @@ export function computeDockerMeta(recipe, variant, hwProfile, hwId = null, taxon
   let cudaMap = null;
 
   function applyOverride(override) {
-    if (isPpu || !override || pinned || cudaMap) return;
+    if (isPpu || isHcu || !override || pinned || cudaMap) return;
     if (typeof override === "string") {
       if (brandKey === "nvidia") pinned = override;
       return;
@@ -1518,7 +1534,7 @@ export function computeDockerMeta(recipe, variant, hwProfile, hwId = null, taxon
 
   const dockerEnabled = isDockerEnabled(recipe, variant, hwProfile)
     && hardwareInstall(recipe, variant, hwProfile, hwId)?.docker !== false
-    && (!isPpu || !!pinned);
+    && (!(isPpu || isHcu) || !!pinned);
 
   // Intel XPU ships in a dedicated image, not the CPU one. Otherwise, with a
   // CUDA map, `image` defaults to the cu130 (upstream baseline) pick so
@@ -1529,6 +1545,8 @@ export function computeDockerMeta(recipe, variant, hwProfile, hwId = null, taxon
     : pinned || (cudaMap ? cudaMap.cu130 || cudaMap.cu129 : null) || DEFAULT_IMAGE[brandKey];
   const gpuFlags = isApple || isPpu ? "" : isTpu
     ? "--privileged --network host \\\n  -v /dev/shm:/dev/shm"
+    : isHcu
+      ? hcuDockerArgv().join(" ")
     : isAmd
       ? "--device=/dev/kfd --device=/dev/dri \\\n  --security-opt seccomp=unconfined --group-add video"
     : isXpu
@@ -1551,11 +1569,14 @@ export function computeDockerMeta(recipe, variant, hwProfile, hwId = null, taxon
     isIntel,
     isNpu,
     isPpu,
+    isHcu,
     npuDeviceCount,
     pinned,
     cudaMap,
     nightlyRequired,
     cmdPrefix,
+    entrypoint,
+    dockerRun,
     shmSize,
     ipc: isNpu ? variant?.hardware_overrides?.[hwId]?.docker_ipc : undefined,
   };
@@ -1578,6 +1599,7 @@ function dockerWorkerFlags(meta, flags) {
 // stay consistent.
 function dockerGpuArgv(meta) {
   if (meta.isPpu || meta.brandKey === "apple") return [];
+  if (meta.isHcu) return hcuDockerArgv();
   if (meta.isTpu) return ["--privileged", "--network", "host", "-v", "/dev/shm:/dev/shm"];
   if (meta.isAmd) {
     return [
@@ -1648,11 +1670,12 @@ function servedPort(tokens, fallback = 8000) {
 // `extraFlags` are runtime flags a component needs on top of the GPU ones
 // (a PD KV connector's RDMA device and locked-memory limit).
 export function buildDockerRun(options) {
-  const { command, env, image, gpuFlags, port = null, isNpu = false, isPpu = false, cmdPrefix = null, setupCommand = null, hostNetwork = false, shmSize = "16g", cacheMount = "~/.cache/huggingface:/root/.cache/huggingface" } = options;
+  const { command, env, image, gpuFlags, port = null, isNpu = false, isPpu = false, isHcu = false, cmdPrefix = null, entrypoint = null, setupCommand = null, hostNetwork = false, shmSize = "16g", cacheMount = "~/.cache/huggingface:/root/.cache/huggingface" } = options;
   const extraFlags = dockerWorkerFlags(options, options.extraFlags || []);
   const envFlags = Object.entries(env || {})
     .map(([k, v]) => isEnvPassthrough(k, v) ? `-e ${k}` : `-e ${k}=${v}`)
     .join(" \\\n  ");
+  const dockerRun = options.dockerRun || {};
   const modelId = command.match(/^vllm serve (\S+)/)?.[1] || "MODEL";
   const localMount = localModelMount(modelId);
   const mountFlags = [...localMount, ...configPathMounts(env)]
@@ -1671,18 +1694,22 @@ export function buildDockerRun(options) {
   // Ascend uses host networking and an explicit shm size; `-p` is a no-op
   // under `--net=host` and hid the required `--shm-size` on 950PR.
   const pubPort = port ?? servedPort(serveBody.split(/\s+/));
-  const runtimeFlags = isPpu
+  const runtimeFlags = isHcu
+    ? "--network host --ipc host --privileged --init --ulimit stack=-1:-1 --ulimit memlock=-1:-1 --security-opt seccomp=unconfined"
+    : isPpu
     ? "--network host --ipc host --privileged --init --ulimit memlock=-1:-1 --security-opt seccomp=unconfined"
     : isNpu
     ? `--privileged --net=host ${options.ipc === "host" ? "--ipc=host" : `--shm-size=${shmSize || "16g"}`}`
     : `--privileged --ipc=host ${hostNetwork ? "--network host" : `-p ${pubPort}:${pubPort}`}`;
   const gpuPrefix = gpuFlags ? ` ${gpuFlags} \\\n  ` : " ";
-  const base = `${prereq}docker run${gpuPrefix}${runtimeFlags} \\${extraFlags.length ? `\n  ${extraFlags.join(" ")} \\` : ""}
+  const containerFlags = dockerRun.detach ? " -d" : "";
+  const base = `${prereq}docker run${containerFlags}${gpuPrefix}${runtimeFlags} \\${extraFlags.length ? `\n  ${extraFlags.join(" ")} \\` : ""}
   -v ${cacheMount} \\${mountFlags ? `\n  ${mountFlags} \\` : ""}${envFlags ? `\n  ${envFlags} \\` : ""}`;
   const setup = setupCommand
     ? `--entrypoint /bin/sh ${image} -c ${shellQuote(`${setupCommand} && exec vllm serve "$@"`)} vllm-grpc ${modelId}`
     : null;
-  const cmdHead = setup || (cmdPrefix ? `${image} \\\n  ${cmdPrefix} ${modelId}` : `${image} ${modelId}`);
+  const imageHead = `${entrypoint ? `--entrypoint ${shellQuote(entrypoint)} ` : ""}${image}`;
+  const cmdHead = setup || (cmdPrefix ? `${imageHead} \\\n  ${cmdPrefix} ${modelId}` : `${imageHead} ${modelId}`);
   return `${base}
   ${cmdHead}${serveBody ? ` \\\n  ${serveBody}` : ""}`;
 }
@@ -1699,23 +1726,28 @@ export function buildDockerArgv({ argv, env, meta, port = null, hostNetwork = fa
   // `vllm serve <model> <...flags>` → CMD becomes `<model> <...flags>` since
   // the image's entrypoint is already `vllm serve`.
   const cmdArgs = argv[0] === "vllm" && argv[1] === "serve" ? argv.slice(2) : argv;
+  const dockerRun = meta.dockerRun || {};
   const mountFlags = [];
   for (const m of [...localModelMount(cmdArgs[0]), ...configPathMounts(env)]) {
     mountFlags.push("-v", m);
   }
-  const runtimeFlags = meta.isPpu
+  const runtimeFlags = meta.isHcu
+    ? ["--network", "host", "--ipc", "host", "--privileged", "--init", "--ulimit", "stack=-1:-1", "--ulimit", "memlock=-1:-1", "--security-opt", "seccomp=unconfined"]
+    : meta.isPpu
     ? ["--network", "host", "--ipc", "host", "--privileged", "--init", "--ulimit", "memlock=-1:-1", "--security-opt", "seccomp=unconfined"]
     : meta.isNpu
     ? ["--privileged", "--net=host", ...(meta.ipc === "host" ? ["--ipc=host"] : ["--shm-size", meta.shmSize || "16g"])]
     : ["--privileged", "--ipc=host", ...(hostNetwork ? ["--network", "host"] : ["-p", `${pubPort}:${pubPort}`])];
   const base = [
     "docker", "run",
+    ...(dockerRun.detach ? ["-d"] : []),
     ...dockerGpuArgv(meta),
     ...runtimeFlags,
     ...dockerWorkerFlags(meta, extraFlags),
     "-v", meta.cacheMount || "~/.cache/huggingface:/root/.cache/huggingface",
     ...mountFlags,
     ...envFlags,
+    ...(meta.entrypoint ? ["--entrypoint", meta.entrypoint] : []),
   ];
   return [
     ...base,

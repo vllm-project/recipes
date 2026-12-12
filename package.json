@@ -15,6 +15,7 @@
     "test:pd-connectors": "node --test scripts/test-pd-connectors.mjs",
     "test:pcp": "node --test scripts/test-pcp-native.mjs scripts/test-pcp-native-pd.mjs scripts/test-pcp-ascend-pd.mjs scripts/test-dcp-selector.mjs",
     "test:ppu-platform": "node --test scripts/test-ppu-platform.mjs",
+    "test:hcu-platform": "node --test scripts/test-hcu-platform.mjs",
     "validate": "node --experimental-vm-modules hooks/validate.mjs",
     "test:overlay": "node --test scripts/test-overlay.mjs",
     "test:schema": "node --test scripts/test-schema.mjs scripts/test-recipe-lint.mjs",
