@@ -4,9 +4,9 @@
       "repo": "vllm-project/vllm",
       "ref": "main",
       "path": "recipes",
-      "sha": "0a48cf7b82702a4393a705f8d42a1d9ae7b5eb93",
-      "tree_sha": "0ec2e81f96e7b57f73ac3218567d2cecf28e1719",
-      "resolved_at": "2026-12-10T19:40:17.735Z"
+      "sha": "9514440d4bf4d21cc298be91c129a650a9f0bb80",
+      "tree_sha": "0857ddc208e0ac743d82bcb2053d0560e65e3236",
+      "resolved_at": "2026-12-12T01:09:50.617Z"
     },
     "vllm-omni": {
       "repo": "vllm-project/vllm-omni",
