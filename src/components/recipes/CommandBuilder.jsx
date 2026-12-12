@@ -4710,6 +4710,7 @@ function PdClusterBlock({ result, verifyCmd, benchCmd, statusHeader, onRankChang
   const containerHosts = useMemo(() => (attachPoolContainers(layout, dockerMeta, dockerMetaForDevices)?.steps?.container?.hosts || [])
     .filter((host) => host.command), [layout, dockerMeta]);
   const poolConfig = layout?.steps?.config || [];
+  const poolWarning = poolConfig.find((step) => step.warning)?.warning;
   const poolService = (layout?.steps?.service || []).filter((step) => step.command);
   const [containerHostId, setContainerHostId] = useState("");
   const [configId, setConfigId] = useState("");
@@ -4825,6 +4826,11 @@ function PdClusterBlock({ result, verifyCmd, benchCmd, statusHeader, onRankChang
       {active.isRouter && active.install && (
         <div className="px-4 pt-3 text-[11px] text-[var(--command-fg)]/50 font-mono leading-snug">
           # Install: {active.install}
+        </div>
+      )}
+      {poolWarning && !active.isRouter && (
+        <div role="note" className="mx-4 mt-3 rounded-md border border-amber-400/50 bg-amber-400/10 px-3 py-2 text-xs font-medium text-[var(--command-fg)]">
+          {poolWarning}
         </div>
       )}
       {active.description && (

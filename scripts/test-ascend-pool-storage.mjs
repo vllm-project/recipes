@@ -146,9 +146,15 @@ test("new Memcache configs preserve the image template and never replace a perso
   fs.mkdirSync(templates);
   const contents = `# packaged default\nanother.setting = keep\n${force} = true\n`;
   fs.writeFileSync(path.join(templates, "mmc-local.conf"), contents);
-  const { pdLaunch } = render(dir, withPoolSteps(), { pool_mode: "new", SSD_DEVICE_PATH: "/dev/sample" });
-  const command = pdLaunch.steps.config[0].command;
+  const preset = withPoolSteps();
+  preset.pd_launch.pool_config[1].text = storage + "=true\nubsio.disk.path=/dev/simulated-d";
+  const { pdLaunch } = render(dir, preset, { pool_mode: "new", SSD_DEVICE_PATH: "/dev/sample" });
+  const [{ command }, inherited] = pdLaunch.steps.config;
   const env = { MEMCACHE_TEMPLATE_DIR: templates, MSYS2_ARG_CONV_EXCL: "*" };
+  assert.doesNotMatch(inherited.file_content, /force_new_disk/);
+  assert.match(inherited.warning, /WARNING.*force_new_disk/);
+  assert.equal(run(inherited.command, env).status, 0);
+  assert.ok(fs.readFileSync(inherited.path, "utf8").includes(force + " = true"));
   const first = run(command, env);
   assert.equal(first.status, 0, first.stderr);
   const target = path.join(dir, "mmc-local-p.conf");
@@ -161,6 +167,89 @@ test("new Memcache configs preserve the image template and never replace a perso
   assert.notEqual(run(command, env).status, 0);
   assert.equal(fs.readFileSync(target, "utf8"), "existing approved file");
   assert.match(pdLaunch.steps.service[0].command, /start-meta-service/);
+});
+
+test("new SSD workers use the overlay's initialization policy and their own readable INI", (t) => {
+  const { dir, run } = environment(t);
+  const preset = withPoolSteps();
+  for (const config of preset.pd_launch.pool_config) {
+    config.text = storage + "=true\n" + force + " = " + (config.id === "p") + "\nubsio.disk.path=/dev/simulated-" + config.id;
+  }
+  const fresh = render(dir, preset, { pool_mode: "new" });
+  const template = dir + "/mmc-local.conf";
+  fs.writeFileSync(template, force + " = false\n");
+  for (const [role, policy] of [["prefill", "true"], ["decode", "false"]]) {
+    const worker = fresh[role];
+    const file = worker.processes[0].env.MMC_LOCAL_CONFIG_PATH;
+    const config = fresh.pdLaunch.steps.config.find((step) => step.path === file);
+    assert.ok(config.file_content.includes(force + " = " + policy));
+    assert.doesNotMatch(config.command, /Complete first-time SSD initialization/);
+    assert.doesNotMatch(worker.command, /python3|requires exactly one explicit/);
+    const missing = run(worker.command);
+    assert.notEqual(missing.status, 0);
+    assert.doesNotMatch(missing.stdout, /worker-started/);
+    const made = run(config.command, { MEMCACHE_TEMPLATE_DIR: dir, MSYS2_ARG_CONV_EXCL: "*" });
+    assert.equal(made.status, 0, made.stderr);
+    const prepared = fs.readFileSync(file, "utf8");
+    assert.ok(prepared.includes(force + " = " + policy));
+    const launched = run(worker.command);
+    assert.equal(launched.status, 0, launched.stderr);
+    assert.match(launched.stdout, /worker-started/);
+    assert.equal(fs.readFileSync(file, "utf8"), prepared);
+  }
+  assert.equal(fs.readFileSync(template, "utf8"), force + " = false\n");
+});
+
+test("Qwen A2 selects SSD initialization per host, including late shell values", (t) => {
+  const { dir, run } = environment(t);
+  const preset = withPoolSteps();
+  const variable = "MEMCACHE_FORCE_NEW_DISK";
+  const text = storage + "=true\n" + force + " = ${MEMCACHE_FORCE_NEW_DISK}";
+  preset.pd_launch.pool_config[0] = { ...preset.pd_launch.pool_config[0], memcache_template: false, text };
+  const inputs = { pool_mode: "new" };
+  const [file] = render(dir, preset, inputs).pdLaunch.steps.config;
+  assert.equal(file.file_content, text);
+  assert.match(file.warning, /clears.*SSD/);
+  for (const value of ["", "unknown", "true; echo unsafe"]) {
+    assert.notEqual(run(file.command, { [variable]: value }).status, 0);
+    assert.equal(fs.existsSync(file.path), false);
+    if (value) assert.throws(() => render(dir, preset, { ...inputs, ["hosts.pd0." + variable]: value }),
+      /MEMCACHE_FORCE_NEW_DISK.*true or false/);
+  }
+  assert.equal(run(file.command, { [variable]: "false" }).status, 0);
+  assert.ok(fs.readFileSync(file.path, "utf8").includes(force + " = false"));
+  const bound = render(dir + "/bound", preset, { ...inputs, ["hosts.pd0." + variable]: "true" });
+  const [config] = bound.pdLaunch.steps.config;
+  assert.ok(config.file_content.includes(force + " = true"));
+  assert.equal(run(config.command, { [variable]: "false" }).status, 0);
+  assert.equal(fs.readFileSync(config.path, "utf8"), config.file_content + "\n");
+  const reused = render(dir, preset, { pool_mode: "existing" }).pdLaunch;
+  assert.ok(!reused.inputs.some((field) => field.variable === variable));
+});
+
+test("a new pool still guards SSD worker files omitted from Pool Config", (t) => {
+  const { dir, run } = environment(t);
+  const preset = withPoolSteps();
+  preset.pd_launch.pool_config.pop();
+  const fresh = render(dir, preset, { pool_mode: "new" });
+  assert.equal(fresh.pdLaunch.pool_mode, "new");
+  const file = fresh.decode.processes[0].env.MMC_LOCAL_CONFIG_PATH;
+  fs.writeFileSync(file, force + "=true\n");
+  const blocked = run(fresh.decode.command);
+  assert.notEqual(blocked.status, 0);
+  assert.match(blocked.stderr, /force_new_disk/);
+  assert.doesNotMatch(blocked.stdout, /worker-started/);
+  assert.equal(fs.readFileSync(file, "utf8"), force + "=true\n");
+  fs.writeFileSync(file, force + "=false\n");
+  assert.match(run(fresh.decode.command).stdout, /worker-started/);
+});
+
+test("new SSD initialization overrides reject duplicate keys and invalid literal values", () => {
+  for (const value of ["unknown", "false\n" + force + "=true", "true\n" + force.toUpperCase() + "=false"]) {
+    const preset = withPoolSteps();
+    preset.pd_launch.pool_config[0].text = force + "=" + value;
+    assert.throws(() => render("/site", preset, { pool_mode: "new" }), /force_new_disk|unique INI/);
+  }
 });
 
 test("complete Memcache INIs preserve overlay comments, formatting and custom keys without interpreting site input", (t) => {
@@ -258,7 +347,7 @@ test("Memcache worker env cannot redirect a checked config directory in either e
 test("existing Memcache checks the approved worker files and probes their actual endpoints", async (t) => {
   const { dir, run } = environment(t);
   const preset = withPoolSteps();
-  const { pdLaunch, decode } = render(dir, preset);
+  const { pdLaunch, prefill, decode } = render(dir, preset);
   assert.equal(pdLaunch.pool_mode, "existing");
   assert.doesNotMatch(JSON.stringify(pdLaunch), /start-meta-service|mkdir -p/);
   assert.match(pdLaunch.steps.container.hosts[0].host_prep, /^test -d/m);
@@ -273,12 +362,18 @@ test("existing Memcache checks the approved worker files and probes their actual
   fs.writeFileSync(p, safe);
   const [checkP, checkD] = pdLaunch.steps.config;
   assert.equal(run(checkP.command).status, 0);
-  for (const setting of [force + " = true", "", force + " = unknown", force + " = false"]) {
+  const safeSetting = force + " = false";
+  for (const setting of [force + " = true", "", force + " = unknown", safeSetting + "\n" + safeSetting, safeSetting]) {
     const approved = endpoints + setting + "\n";
     fs.writeFileSync(d, approved);
-    const shouldPass = setting.endsWith("false");
+    const shouldPass = setting === safeSetting;
+    // P and D share the host. A copied worker must guard both files without a prior Config step.
+    for (const worker of [prefill, decode]) {
+      const result = run(worker.command);
+      assert.equal(result.status === 0, shouldPass, result.stderr);
+      assert.equal(result.stdout.includes("worker-started"), shouldPass);
+    }
     assert.equal(run(checkD.command).status === 0, shouldPass);
-    assert.equal(run(decode.processes[0].preflight_command).status === 0, shouldPass);
     assert.equal(fs.readFileSync(d, "utf8"), approved);
     assert.equal(fs.readFileSync(p, "utf8"), safe);
   }
@@ -315,7 +410,7 @@ test("standalone providers and 0 GB clients use separate files and storage check
       ready_when: providerReady, command: 'echo "provider-started $MMC_LOCAL_CONFIG_PATH"' });
   }
   const clientText = step5.replace("device_urma", "device_sdma").replace("64GB", "0GB") + "ock.mmc.local_service.max.dram.size=1024GB\n";
-  const providerText = clientText.replace("0GB", "200GB") + storage + "=true\n" + force + "=false";
+  const providerText = clientText.replace("0GB", "200GB") + storage + "=true\n" + force + "=true";
   Object.assign(preset.pd_launch, { hosts: ["p", "d"], proxy: { host: "p" }, pool_service: services, memcache_client_only: true,
     pool_config: [
       { id: "client", path: "$MEMCACHE_CONFIG_DIR/" + client, memcache_template: false, text: clientText },
@@ -347,6 +442,9 @@ test("standalone providers and 0 GB clients use separate files and storage check
   const { pdLaunch: fresh, decode: freshDecode } = render(dir, preset,
     { ...inputs, pool_mode: "new", MMC_LOCAL_CONFIG_PATH: "/different/client.conf" });
   assert.equal(fresh.pool_mode, "new");
+  const missing = run(fresh.steps.service[0].command);
+  assert.notEqual(missing.status, 0);
+  assert.doesNotMatch(missing.stdout, /provider-started/);
   for (const step of fresh.steps.config) {
     const made = run(step.command);
     assert.equal(made.status, 0, made.stderr);
@@ -355,10 +453,15 @@ test("standalone providers and 0 GB clients use separate files and storage check
   for (const service of fresh.steps.service) {
     assert.ok(service.description.includes(providerReady));
     assert.ok(service.command.includes(providerReady));
+    assert.doesNotMatch(service.command, /requires exactly one explicit/);
+    const file = dir + "/" + service.host + "/" + provider;
+    assert.equal(fs.readFileSync(file, "utf8"), providerText + "\n");
     const started = run(service.command);
     assert.equal(started.status, 0, started.stderr);
-    assert.ok(started.stdout.includes("provider-started " + dir + "/" + service.host + "/" + provider));
+    assert.ok(started.stdout.includes("provider-started " + file));
   }
+  assert.doesNotMatch(freshDecode.command, /python3|mmc-local-standalone/);
+  assert.match(run(freshDecode.command).stdout, /worker-started/);
   const existing = render(dir, preset, inputs);
   assert.equal(existing.pdLaunch.pool_mode, "existing");
   for (const { host, paths } of existing.pdLaunch.preflight) {
@@ -368,6 +471,8 @@ test("standalone providers and 0 GB clients use separate files and storage check
     for (const file of paths) assert.ok(check.command.includes(path.basename(file)));
     assert.ok(check.description.includes(providerReady));
     assert.doesNotMatch(check.command, /provider-started/);
+    // Supply separate, approved reuse settings in place of the new-pool example.
+    fs.writeFileSync(paths[1], providerText.replace(force + "=true", force + "=false") + "\n");
   }
   const dProvider = dir + "/d/" + provider, dClient = dir + "/d/" + client;
   const approved = fs.readFileSync(dProvider, "utf8"), clientBytes = fs.readFileSync(dClient, "utf8");
@@ -378,7 +483,7 @@ test("standalone providers and 0 GB clients use separate files and storage check
     const invalid = approved.replace(force + "=false", value ? force + " = " + value : "");
     assert.notEqual(invalid, approved);
     fs.writeFileSync(dProvider, invalid);
-    for (const command of [existing.decode.command, configCheck.command, fresh.steps.service[1].command, freshDecode.command]) {
+    for (const command of [existing.decode.command, configCheck.command]) {
       const result = run(command);
       assert.notEqual(result.status, 0);
       assert.ok(result.stderr.includes(provider));
@@ -544,7 +649,7 @@ test("DRAM workers load their host's prepared config directly and check it when 
     for (const command of [check.command, configStep.command, result[role].command]) {
       const stopped = run(command);
       assert.equal(stopped.status, 1, stopped.stderr);
-      assert.ok(stopped.stderr.includes(own));
+      assert.ok(stopped.stderr.replaceAll(path.sep, "/").includes(own));
       assert.doesNotMatch(stopped.stdout, /worker-started/);
       assert.equal(fs.readFileSync(own, "utf8"), enabled);
       assert.deepEqual(fs.readFileSync(other), otherBytes);

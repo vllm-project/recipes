@@ -35,7 +35,7 @@ function qwenA2() {
       { id: "meta", roles: ["prefill"], path: "${MEMCACHE_CONFIG_DIR}/mmc-meta.conf", memcache_template: "mmc-meta.conf",
         text: "ock.mmc.meta_service_url = tcp://${HOST_P}:5000" },
       { id: "local", path: "${MEMCACHE_CONFIG_DIR}/mmc-local.conf", memcache_template: "mmc-local.conf",
-        text: "ock.mmc.meta_service_url = tcp://${HOST_P}:5000\nubsio.disk.path = ${SSD_DEVICE_PATH}\nubsio.standalone.force_new_disk = false" },
+        text: "ock.mmc.meta_service_url = tcp://${HOST_P}:5000\nubsio.disk.path = ${SSD_DEVICE_PATH}\nubsio.standalone.force_new_disk = true" },
     ],
     pool_service: [{ id: "meta-service", host: "p", command: "start-meta" }],
   });
@@ -76,6 +76,10 @@ async function verifyCopies(t, { recipe, resolved, options }) {
     const view = poolConfigView(step);
     assert.equal(view.text, step.file_content ?? step.command);
     assert.ok(section?.includes(view.description), heading);
+    if (step.warning) {
+      assert.ok(section.includes(step.warning), heading);
+      assert.ok(section.indexOf(step.warning) < section.indexOf(view.text), heading);
+    }
     assert.ok(section.includes("```" + view.language + "\n" + view.text + "\n```"), heading);
     if (step.memcache_template) {
       assert.match(view.description, /Overrides only/);
@@ -124,6 +128,7 @@ test("Qwen A2 binds each host's local INI to its worker, disk and container", as
   const { rendering } = selection.resolved;
   const { steps } = rendering.pd_launch;
   assert.deepEqual(steps.config.map(({ id, host }) => [id, host]), [["meta", "p"], ["local", "p"], ["local", "d"]]);
+  assert.equal(steps.config[0].warning, undefined);
   for (const [host, role] of [["p", "prefill"], ["d", "decode"]]) {
     const config = steps.config.find((step) => step.id === "local" && step.host === host);
     const disk = poolInputs["hosts." + host + ".SSD_DEVICE_PATH"];
@@ -132,6 +137,9 @@ test("Qwen A2 binds each host's local INI to its worker, disk and container", as
     assert.equal(config.format, "ini");
     assert.equal(config.memcache_template, "mmc-local.conf");
     assert.ok(config.file_content.includes("ubsio.disk.path = " + disk));
+    assert.match(config.file_content, /^ubsio\.standalone\.force_new_disk = true$/m);
+    assert.match(config.warning, /WARNING.*force_new_disk/);
+    assert.match(rendering[role].command, /# WARNING/);
     assert.equal(rendering[role].processes[0].env.MMC_LOCAL_CONFIG_PATH, config.path);
     assert.ok(config.command.includes(config.path));
     assert.ok(config.command.includes(disk));
@@ -162,6 +170,7 @@ test("MiniMax renders both Decode files using their own paths and shares only th
     assert.equal(worker.env.MOONCAKE_CONFIG_PATH, config.path);
     assert.ok(config.command.includes("cat > " + config.path + " <<'JSON'"));
     assert.equal(config.format, "json");
+    assert.equal(config.warning, undefined);
     assert.deepEqual(JSON.parse(config.file_content), { master_server_address: "192.0.2.100:50088", preferred_segment: config.id === "decode" });
     assert.match(config.command, /"master_server_address": "192\.0\.2\.100:50088"/);
     assert.ok(config.command.includes('"preferred_segment": ' + (config.id === "decode")));
@@ -185,7 +194,7 @@ test("operating points select the same provider storage in the Builder rendering
   layout.pool_service = services;
   preset.points = { dram: { label: "DRAM", default: true },
     ssd: { label: "DRAM + SSD", pd_launch: { container: { devices }, pool_config: [client,
-      { ...provider, text: provider.text + "\nubsio.disk.path=$SSD_DEVICE_PATH\nubsio.standalone.force_new_disk=false" }],
+      { ...provider, text: provider.text + "\nubsio.disk.path=$SSD_DEVICE_PATH\nubsio.standalone.force_new_disk=true" }],
       pool_service: services.map((service) => ({ ...service, memcache_storage: "ssd" })) } } };
   const poolInputs = { pool_mode: "new", "hosts.p.MEMCACHE_CONFIG_DIR": "/cfg/p", "hosts.d.MEMCACHE_CONFIG_DIR": "/cfg/d",
     "hosts.p.SSD_DEVICE_PATH": "/dev/ssd-p", "hosts.d.SSD_DEVICE_PATH": "/dev/ssd-d" };
@@ -198,6 +207,7 @@ test("operating points select the same provider storage in the Builder rendering
   assert.deepEqual(dram.preflight.map((check) => check.host), ["p", "d"]);
   for (const step of dram.steps.config) {
     assert.equal(step.format, "ini");
+    assert.equal(step.warning, undefined);
     assert.equal(step.file_content, step.id === "provider" ? provider.text : client.text);
     assert.doesNotMatch(step.command, /MEMCACHE_TEMPLATE_DIR|find_spec/);
   }
@@ -221,9 +231,14 @@ test("operating points select the same provider storage in the Builder rendering
   for (const service of steps.service) {
     const host = service.host;
     assert.ok(steps.container.hosts.find((step) => step.host === host).command.includes("--device /dev/ssd-" + host));
-    assert.ok(steps.config.find((step) => step.host === host && step.id === "provider").command.includes("/dev/ssd-" + host));
+    const config = steps.config.find((step) => step.host === host && step.id === "provider");
+    assert.ok(config.command.includes("/dev/ssd-" + host));
+    assert.match(config.file_content, /^ubsio\.standalone\.force_new_disk=true$/m);
+    assert.match(config.warning, /WARNING.*force_new_disk/);
+    assert.equal(steps.config.find((step) => step.host === host && step.id === "local").warning, undefined);
+    assert.match(service.command, /# WARNING/);
     assert.ok(service.command.includes("/cfg/" + host + "/mmc-local-standalone.conf"));
-    assert.match(service.command, /requires exactly one explicit/);
+    assert.doesNotMatch(service.command, /requires exactly one explicit/);
     assert.ok(markdown.includes(service.description));
     assert.ok(markdown.includes(service.command));
   }

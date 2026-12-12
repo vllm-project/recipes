@@ -878,7 +878,14 @@ existing defaults.
     The destination filename can differ from the template name.
   - Both shell commands refuse to replace an existing file. If any file
     omits `memcache_template`, the preset retains its existing-pool flow.
-    Link first-time SSD provisioning in the model tutorial.
+  - For a new SSD LocalService, follow the model tutorial. Set
+    `ubsio.standalone.force_new_disk` to `true`, `false` or a single site
+    variable such as `${MEMCACHE_FORCE_NEW_DISK}`. Omitting it preserves
+    the image template or SDK default. **With `true` (the v0.34.0rc SDK
+    default), every LocalService start clears the configured SSDs.**
+    Use dedicated cache devices and link the model's provisioning instructions.
+    Pool Config exposes a separate `warning` in JSON and displays it above
+    the file. Copying an INI keeps the original file contents.
 - `pd_launch.hosts` lists the physical host IDs. A host may serve both roles.
   `proxy.host` selects the host that runs the proxy. `proxy.bind` selects its
   listening interface, e.g. `$HOST_P0` for host ID `p0`, and defaults to
@@ -939,9 +946,12 @@ existing defaults.
   file creation command checks new DRAM LocalService settings before writing.
   Because files can be copied by hand or prepared in another shell, a new
   DRAM worker also checks the actual file at `MMC_LOCAL_CONFIG_PATH` before
-  startup. Standalone providers check their own files. Existing pools and
-  SSD deployments check every local file before starting a Store worker.
-  Each SSD configuration must contain exactly one explicit
+  startup. A new SSD worker or standalone provider reads its own file
+  from Pool Config on the same host. A missing or empty file stops startup.
+  An SSD path without a matching LocalService step retains the reuse check.
+  In existing mode, each Store worker checks every local file on its host,
+  including standalone providers, even when the user copies that worker
+  command alone. Each reused SSD file must contain exactly one explicit
   `ubsio.standalone.force_new_disk=false`. Choose `dram` only for memory-only
   engine LocalService configurations. Its check only requires
   `ock.mmc.local_service.storage.enabled` to be absent (the SDK defaults it

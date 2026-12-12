@@ -173,9 +173,9 @@ function configHosts(preset, entry) {
   return [entry.host];
 }
 
-function configPathVariable(path) {
-  const [name] = requiredVariables(path);
-  return isEnvPassthrough(name, path.trim()) ? name : undefined;
+function singleVariable(value) {
+  const [name] = requiredVariables(value);
+  return name && isEnvPassthrough(name, value.trim()) ? name : undefined;
 }
 
 function poolEnvExport(name, value, bindings) {
@@ -243,26 +243,38 @@ function commentLines(note) {
   return text ? text.split("\n").map((line) => "# " + line) : [];
 }
 
+const diskPolicyKey = "ubsio.standalone.force_new_disk";
+
 function memcacheOverrides(entry) {
   const overrides = new Map();
   for (const line of entry.text.split("\n")) {
     if (!line.trim() || /^[ \t]*[#;]/.test(line)) continue;
     const match = /^([\w.-]+)\s*=\s*(.*?)\s*$/.exec(line.trim());
     if (!match || overrides.has(match[1])) fail("pool_config." + entry.id + " needs unique INI key=value overrides");
-    if (match[1].toLowerCase() === "ubsio.standalone.force_new_disk" && match[2] !== "false")
-      fail("pool_config." + entry.id + " must leave SSD initialization to the model tutorial");
-    overrides.set(match[1], match[2]);
+    const [, key, value] = match;
+    if (key.toLowerCase() === diskPolicyKey) {
+      if (key !== diskPolicyKey) fail("pool_config." + entry.id + " must spell " + diskPolicyKey + " in lowercase");
+      if (!["true", "false"].includes(value) && !singleVariable(value))
+        fail("pool_config." + entry.id + " needs true, false or a site variable for " + diskPolicyKey);
+    }
+    overrides.set(key, value);
   }
   return overrides;
 }
 
 function memcacheTemplateCommand(entry, vars, path, storage) {
   const overrides = memcacheOverrides(entry);
+  const policy = overrides.get(diskPolicyKey);
+  const variable = policy && singleVariable(policy);
+  if (variable && Object.hasOwn(vars, variable) && !["true", "false"].includes(vars[variable]))
+    fail("set " + variable + " to true or false for " + entry.id);
   const args = entry.memcache_template
     ? [entry.memcache_template, ...[...overrides].map(([key, value]) => template(key + "=" + value, vars, true))]
     : entry.text.trimEnd().split(/\r?\n/).map((line) => template(line, vars, true));
   return [
-    ...(overrides.has("ubsio.standalone.force_new_disk") ? ["# Complete first-time SSD initialization in the model tutorial before starting workers."] : []),
+    ...(variable && !Object.hasOwn(vars, variable) ? [
+      "case " + template(policy, vars, true) + " in true|false) ;; *) echo 'Set " + diskPolicyKey + " to true or false' >&2; exit 1 ;; esac",
+    ] : []),
     "python3 - " + [path, ...args].join(" \\\n  ") + " <<'PY'", createMemcacheConfig(storage, entry.memcache_template), "PY"];
 }
 
@@ -304,7 +316,7 @@ function poolConfigCommand(entry, body, vars, path, pathVariable, storage, defau
   const bound = (name) => Object.hasOwn(vars, name);
   const required = unique([...requiredVariables(entry.path), ...requiredVariables(body)]);
   return [
-    ...commentLines(entry.note), "set -eu",
+    ...commentLines(entry.warning), ...commentLines(entry.note), "set -eu",
     ...defaults,
     ...(pathVariable && !entry.default && !bound(pathVariable)
       ? [': "${' + pathVariable + ':?Export this path or set it in the Endpoints panel before pasting}"'] : []),
@@ -649,9 +661,24 @@ function workerLaunchCommand(argv, bindings) {
   return "exec " + lines.join(" \\\n  ");
 }
 
+const ssdWarning = "WARNING — With force_new_disk=true (the SDK default), LocalService clears the configured SSDs on every start. " +
+  "Use dedicated cache devices and new config paths. Stop if file creation fails.";
+
+function newLocalCheck(file, bindings = null) {
+  // A worker or provider has already exported its path. A host preflight
+  // instead resolves each declared path in the caller's environment.
+  const source = bindings ? file.path : "$MMC_LOCAL_CONFIG_PATH";
+  const path = bindings ? template(source, bindings, true) : '"$MMC_LOCAL_CONFIG_PATH"';
+  if (file.storage !== "ssd") return newDramCheck(path, file.storage === "client");
+  // A preset can prepare only MetaService or a subset of the hosts.
+  if (!file.prepared) return makeCheck([source], bindings || {}, "ssd");
+  return "# " + ssdWarning + "\ntest -f " + path + " && test -r " + path + " && test -s " + path +
+    ' || { echo "Expected a readable LocalService config at" ' + path + ' >&2; exit 1; }';
+}
+
 const ssdGuard = `import re, sys
 from pathlib import Path
-key = "ubsio.standalone.force_new_disk"
+key = "${diskPolicyKey}"
 setting = re.compile(r"\\s*" + re.escape(key) + r"(?=[\\s:=]|$)", re.IGNORECASE)
 safe = re.compile(r"\\s*" + re.escape(key) + r"\\s*=\\s*false\\s*")
 for filename in dict.fromkeys(sys.argv[1:]):
@@ -850,7 +877,7 @@ export function renderAscendPoolLaunch({ preset, pdNodes, poolInputs = {}, build
   }
   const configDefaults = new Map(layout.hosts.map((host) => [host, new Map()]));
   for (const entry of layout.pool_config || []) {
-    const name = configPathVariable(entry.path);
+    const name = singleVariable(entry.path);
     if (!name || !entry.default) continue;
     for (const host of configHosts(preset, entry)) {
       const defaults = configDefaults.get(host);
@@ -938,17 +965,14 @@ export function renderAscendPoolLaunch({ preset, pdNodes, poolInputs = {}, build
       }) };
   }
   steps.config = [];
-  // A DRAM client can still use a standalone SSD provider. Keep that pool's
-  // checks at startup, including the client's zero-capacity requirement.
-  const newDram = poolMode === "new" && layout.memcache_storage === "dram" &&
-    !layout.pool_service?.some((service) => service.memcache_storage === "ssd");
+  const newPool = poolMode === "new";
   const hostFiles = new Map(layout.hosts.map((host) => [host, new Map()]));
   for (const file of poolMode === "existing" ? [] : layout.pool_config || []) {
     const raw = file.text != null ? file.text.trimEnd().replaceAll("\r\n", "\n") : JSON.stringify(file.content, null, 2);
     for (const host of configHosts(preset, file)) {
       const body = normalize(raw, host);
       const entry = { ...file, path: normalize(file.path, host), ...(file.text != null && { text: body }) };
-      const variable = configPathVariable(entry.path);
+      const variable = singleVariable(entry.path);
       collectSiteFields(host, [entry.path, body]);
       const vars = hostBindings.get(host);
       const path = template(entry.path, vars);
@@ -965,8 +989,14 @@ export function renderAscendPoolLaunch({ preset, pdNodes, poolInputs = {}, build
         continue;
       }
       files.set(target, { contents, source: entry.memcache_template, fallback: entry.default });
-      const storage = newDram ? localFiles.get(host).get(target)?.storage : undefined;
+      const local = localFiles.get(host).get(target);
+      if (newPool && local && entry.memcache_template !== "mmc-meta.conf") {
+        local.prepared = true;
+        if (local.storage === "ssd") entry.warning = ssdWarning;
+      }
+      const storage = local?.prepared && local.storage !== "ssd" ? local.storage : undefined;
       steps.config.push({ id: entry.id, label: entry.label || entry.id, host, hosts: [host], path, note: entry.note || "",
+        ...(entry.warning && { warning: entry.warning }),
         format, file_content: contents, ...(entry.memcache_template && { memcache_template: entry.memcache_template }),
         ...(variable && entry.default && !Object.hasOwn(vars, variable) && { default_path: entry.default }),
         command: poolConfigCommand(entry, body, vars, target, variable, storage, pathDefaultExports(host, [entry.path, body])) });
@@ -977,11 +1007,13 @@ export function renderAscendPoolLaunch({ preset, pdNodes, poolInputs = {}, build
     if (!files.size) continue;
     const vars = hostBindings.get(host);
     const checks = [];
-    for (const tier of ["client", "dram", "ssd"]) {
-      const paths = [...files.values()].filter((file) => file.storage === tier).map((file) => file.path);
-      if (newDram) {
-        for (const path of paths) checks.push(newDramCheck(template(path, vars, true), tier === "client"));
-      } else if (paths.length) checks.push(makeCheck(paths, vars, tier));
+    if (newPool) {
+      for (const file of files.values()) checks.push(newLocalCheck(file, vars));
+    } else {
+      for (const tier of ["client", "dram", "ssd"]) {
+        const paths = [...files.values()].filter((file) => file.storage === tier).map((file) => file.path);
+        if (paths.length) checks.push(makeCheck(paths, vars, tier));
+      }
     }
     hostChecks.set(host, checks.join("\n"));
     const paths = [...files.values()].map((file) => file.path);
@@ -995,8 +1027,9 @@ export function renderAscendPoolLaunch({ preset, pdNodes, poolInputs = {}, build
     const description = [entry.description, entry.ready_when].filter(Boolean).join(" ");
     const lines = [...commentLines(entry.note), ...commentLines(entry.ready_when), ...pathDefaultExports(entry.host, [config || "", entry.command])];
     if (config) {
-      lines.push("set -eu", "export MMC_LOCAL_CONFIG_PATH=" + template(config, vars, true),
-        makeCheck(["$MMC_LOCAL_CONFIG_PATH"], {}, entry.memcache_storage));
+      const target = template(config, vars, true);
+      lines.push("set -eu", "export MMC_LOCAL_CONFIG_PATH=" + target,
+        newLocalCheck(localFiles.get(entry.host).get(target)));
     }
     const commandVars = { ...vars };
     if (config) delete commandVars.MMC_LOCAL_CONFIG_PATH;
@@ -1043,9 +1076,9 @@ export function renderAscendPoolLaunch({ preset, pdNodes, poolInputs = {}, build
             if (value != null && !isEnvPassthrough(name, value) && !Object.hasOwn(vars, name))
               fail(worker.id + ": set " + name + " as a host input, not a worker override of a Memcache config path");
           }
-          if (!newDram) lines.push(hostChecks.get(host));
+          if (!newPool) lines.push(hostChecks.get(host));
           lines.push(poolEnvExport(configPath, path, vars));
-          if (newDram) lines.push(newDramCheck('"$MMC_LOCAL_CONFIG_PATH"', layout.memcache_client_only));
+          if (newPool) lines.push(newLocalCheck(localFiles.get(host).get(template(path, vars, true))));
         }
         for (const [key, value] of Object.entries(worker.env)) {
           env[key] = template(value, vars);
