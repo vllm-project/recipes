@@ -50,6 +50,14 @@ function migrate(recipe) {
       ]),
     ].filter((k) => taxonomy.hardware_profiles[k]));
     for (const hw of ids) {
+      // A recipe may already carry a `default: true` preset for this hardware
+      // and strategy (MiniMax-M3.1-Flash got `mi355x_pd_nvfp4_moe` from vllm on
+      // 2026-12-04). There is nothing to migrate there: a second default would
+      // make both renders pick one of the two arbitrarily, and folding the
+      // block into that preset would let its own args/env outrank the lane's.
+      // The block stays where it is, which is exactly what the comparison sees.
+      const alreadyMigrated = Object.values(out.presets || {}).some((p) => p.hardware === hw && (p.strategy ?? s) === s && p.default === true);
+      if (alreadyMigrated) continue;
       const p = { label: `${hw} ${s}`, hardware: hw, strategy: s, default: true };
       const ho = so.hardware_overrides?.[hw];
       if (ho?.extra_args) p.args = ho.extra_args;
