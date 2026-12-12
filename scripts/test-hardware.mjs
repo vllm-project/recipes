@@ -16,6 +16,7 @@ import {
   isFeatureSupportedOnHardware,
   isModeSupported,
   isPipInstallAvailable,
+  acceleratorUnit,
   isPrecisionCompatible,
   multiNodeFloor,
   hardwareOverrideEntries,
@@ -453,3 +454,28 @@ test("the schema rejects override keys synthesis would ignore", () => {
   }
 });
 
+test("every hardware profile has the expected accelerator unit", () => {
+  const expectedUnits = {
+    ada: "GPU",
+    amd: "GPU",
+    ampere: "GPU",
+    blackwell: "GPU",
+    cpu: "CPU",
+    hopper: "GPU",
+    metal: "GPU",
+    npu: "NPU",
+    ppu: "PPU",
+    rubin: "GPU",
+    tpu: "TPU",
+    xpu: "GPU",
+  };
+  for (const [id, profile] of Object.entries(profiles)) {
+    const { generation } = profile;
+    assert.ok(Object.hasOwn(expectedUnits, generation), `Missing expected unit for ${id} (${generation})`);
+    assert.equal(acceleratorUnit(profile), expectedUnits[generation], `${id} (${generation})`);
+  }
+});
+
+test("accelerator unit defaults to GPU without a generation", () => {
+  assert.equal(acceleratorUnit({}), "GPU");
+});

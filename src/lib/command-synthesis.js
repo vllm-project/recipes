@@ -801,6 +801,19 @@ export function isPrecisionCompatible(profile, variant) {
   return matchesConstraint(profile, constraint);
 }
 
+const ACCELERATOR_UNIT_BY_GENERATION = Object.freeze({
+  cpu: "CPU",
+  npu: "NPU",
+  tpu: "TPU",
+  ppu: "PPU",
+});
+
+/** Unit for a hardware profile's memory and device-count labels. */
+export function acceleratorUnit(profile) {
+  const generation = String(profile?.generation || "").toLowerCase();
+  return ACCELERATOR_UNIT_BY_GENERATION[generation] || "GPU";
+}
+
 /**
  * Recipe-level hardware opt-out: author marked `meta.hardware.<id>: unsupported`
  * because the model is known not to run on that GPU. Absence = silent default
