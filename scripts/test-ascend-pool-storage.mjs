@@ -162,6 +162,45 @@ test("new Memcache configs preserve the image template and never replace a perso
   assert.match(pdLaunch.steps.service[0].command, /start-meta-service/);
 });
 
+test("Pool Config rejects unsafe DRAM template settings before publishing a LocalService file", (t) => {
+  const { dir, run } = environment(t);
+  const preset = presetFor("dram", true);
+  const source = dir + "/image/mmc-local.conf";
+  fs.mkdirSync(path.dirname(source));
+  preset.pd_launch.pool_config = [{ id: "local", path: "$MEMCACHE_CONFIG_DIR/mmc-local.conf",
+    memcache_template: "mmc-local.conf", text: "ock.mmc.log_level = info" }];
+  for (const [clientOnly, contents] of [[false, step5 + storage + "=true\n"], [true, step5]]) {
+    preset.pd_launch.memcache_client_only = clientOnly;
+    fs.writeFileSync(source, contents);
+    const [step] = render(dir, preset, { pool_mode: "new" }).pdLaunch.steps.config;
+    const rejected = run(step.command, { MEMCACHE_TEMPLATE_DIR: path.dirname(source) });
+    assert.notEqual(rejected.status, 0);
+    assert.match(rejected.stderr, clientOnly ? /dram\.size/ : /storage\.enabled/);
+    assert.equal(fs.existsSync(step.path), false);
+    assert.equal(fs.readFileSync(source, "utf8"), contents);
+  }
+});
+
+test("new DRAM workers still need a path and check files not prepared on their host", (t) => {
+  const { dir, run } = environment(t);
+  const preset = presetFor("dram", true);
+  preset.roles.prefill.processes[0].host = "p";
+  preset.roles.decode.processes[0].host = "d";
+  for (const role of Object.values(preset.roles)) role.env.MMC_LOCAL_CONFIG_PATH = "$MMC_LOCAL_CONFIG_PATH";
+  Object.assign(preset.pd_launch, { hosts: ["p", "d"], proxy: { host: "p" },
+    pool_config: [{ id: "local", roles: ["prefill"], path: "$MMC_LOCAL_CONFIG_PATH", memcache_template: false, text: step5 }] });
+  const fresh = render(dir, preset, { HOST_P: "127.0.0.1", HOST_D: "127.0.0.2", pool_mode: "new" });
+  assert.deepEqual(fresh.pdLaunch.preflight.map(({ host }) => host), ["d"]);
+  assert.doesNotMatch(fresh.prefill.command, /python3/);
+  assert.notEqual(run("unset MMC_LOCAL_CONFIG_PATH\n" + fresh.prefill.command).status, 0);
+  const file = dir + "/mmc-local.conf";
+  fs.writeFileSync(file, step5 + storage + "=true\n");
+  const refused = run(fresh.decode.command, { MMC_LOCAL_CONFIG_PATH: file });
+  assert.notEqual(refused.status, 0);
+  assert.match(refused.stderr, /storage\.enabled/);
+  assert.doesNotMatch(refused.stdout, /worker-started/);
+});
+
 test("existing Memcache checks the approved worker files and probes their actual endpoints", async (t) => {
   const { dir, run } = environment(t);
   const preset = withPoolSteps();
@@ -228,7 +267,16 @@ test("standalone providers and 0 GB clients use separate files and storage check
       { id: "client", path: "$MEMCACHE_CONFIG_DIR/" + client, memcache_template: false, text: clientText },
       { id: "provider", path: "$MEMCACHE_CONFIG_DIR/" + provider, memcache_template: false, text: providerText },
     ] });
-  const fresh = render(dir, preset, { ...inputs, pool_mode: "new", MMC_LOCAL_CONFIG_PATH: "/different/client.conf" }).pdLaunch;
+  const dram = structuredClone(preset);
+  for (const service of dram.pd_launch.pool_service) service.memcache_storage = "dram";
+  dram.pd_launch.pool_config[1].text = clientText.replace("0GB", "200GB") + storage + "=false";
+  const memoryPool = render(dir, dram, { ...inputs, pool_mode: "new" });
+  for (const worker of [memoryPool.prefill, memoryPool.decode]) {
+    assert.doesNotMatch(worker.command, /python3|mmc-local-standalone\.conf/);
+    assert.ok(worker.command.includes("mmc-local.conf"));
+  }
+  const { pdLaunch: fresh, decode: freshDecode } = render(dir, preset,
+    { ...inputs, pool_mode: "new", MMC_LOCAL_CONFIG_PATH: "/different/client.conf" });
   assert.equal(fresh.pool_mode, "new");
   for (const step of fresh.steps.config) {
     const made = run(step.command);
@@ -260,7 +308,7 @@ test("standalone providers and 0 GB clients use separate files and storage check
   for (const value of ["true", "unknown", "", "false\n" + force + "=true"]) {
     const invalid = approved.replace(force + " = false", value ? force + " = " + value : "");
     fs.writeFileSync(dProvider, invalid);
-    for (const command of [existing.decode.command, configCheck.command, fresh.steps.service[1].command]) {
+    for (const command of [existing.decode.command, configCheck.command, fresh.steps.service[1].command, freshDecode.command]) {
       const result = run(command);
       assert.notEqual(result.status, 0);
       assert.ok(result.stderr.includes(provider));
@@ -273,6 +321,7 @@ test("standalone providers and 0 GB clients use separate files and storage check
   fs.writeFileSync(dProvider, approved);
   fs.writeFileSync(dClient, clientBytes.replace("dram.size = 0GB", "dram.size = 200GB"));
   assert.notEqual(run(existing.decode.command).status, 0, "embedded clients cannot reserve the provider's capacity");
+  assert.notEqual(run(freshDecode.command).status, 0, "SSD pools still check the embedded client at startup");
   fs.writeFileSync(dClient, clientBytes + "ock.mmc.local_service.hbm.size=1GB\n");
   assert.notEqual(run(existing.decode.command).status, 0);
   for (const zero of ["0", "0GB", "0.0GB"]) {
@@ -372,7 +421,7 @@ test("DRAM preflight checks only the storage mode and leaves other LocalService 
   }
 });
 
-test("DRAM mode checks each host's actual config without changing it or borrowing the other host's path", (t) => {
+test("DRAM workers load their host's prepared config directly and check it when reusing the pool", (t) => {
   const { dir, run } = environment(t);
   const preset = presetFor("dram", true);
   preset.roles.prefill.processes[0].host = "p";
@@ -385,6 +434,23 @@ test("DRAM mode checks each host's actual config without changing it or borrowin
     fs.mkdirSync(dir + "/" + host);
     inputs["hosts." + host + ".address"] = "127.0.0.1";
     inputs["hosts." + host + ".MEMCACHE_CONFIG_DIR"] = dir + "/" + host;
+  }
+  const fresh = render(dir, preset, { ...inputs, pool_mode: "new" });
+  assert.equal(fresh.pdLaunch.pool_mode, "new");
+  fs.writeFileSync(path.join(dir, "vllm"), '#!/bin/sh\necho "worker-started $MMC_LOCAL_CONFIG_PATH"\ncat "$MMC_LOCAL_CONFIG_PATH"\n');
+  for (const [role, host] of [["prefill", "p"], ["decode", "d"]]) {
+    const file = dir + "/" + host + "/mmc-local.conf";
+    const config = fresh.pdLaunch.steps.config.find((step) => step.host === host);
+    assert.equal(config.path, file);
+    const prepared = run(config.command);
+    assert.equal(prepared.status, 0, prepared.stderr);
+    const bytes = fs.readFileSync(file, "utf8");
+    const command = fresh[role].command;
+    assert.doesNotMatch(command, /python3|storage\.enabled/);
+    const launched = run(command, { MMC_LOCAL_CONFIG_PATH: "/unrelated.conf" });
+    assert.equal(launched.status, 0, launched.stderr);
+    assert.equal(launched.stdout, "worker-started " + file + "\n" + bytes);
+    assert.equal(fs.readFileSync(file, "utf8"), bytes);
   }
   const result = render(dir, preset, inputs);
   assert.equal(result.pdLaunch.pool_mode, "existing");

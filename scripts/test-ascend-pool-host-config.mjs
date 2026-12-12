@@ -66,6 +66,7 @@ function minimax950DT() {
 
 async function verifyCopies(t, { recipe, resolved, options }) {
   t.mock.method(globalThis, "fetch", async () => Response.json({ guide: recipe.guide }));
+  assert.deepEqual(await Response.json(resolved.rendering.pd_launch).json(), resolved.rendering.pd_launch);
   const markdown = selectionMarkdown(recipe, resolved, options);
   assert.equal(await copySelectionMarkdown(recipe, resolved, options), markdown);
   for (const { host, label, command } of resolved.rendering.pd_launch.steps.config) {
@@ -148,7 +149,15 @@ test("operating points select the same provider storage in the Builder rendering
   const dram = dramSelection.resolved.rendering.pd_launch;
   assert.equal(dram.pool_mode, "new");
   await verifyCopies(t, dramSelection);
+  await verifyCopies(t, resolve(preset, { ...poolInputs, pool_mode: "existing" }));
   const dramMarkdown = selectionMarkdown(dramSelection.recipe, dramSelection.resolved, dramSelection.options);
+  assert.deepEqual(dram.preflight, []);
+  for (const role of ["prefill", "decode"]) {
+    const [worker] = dramSelection.resolved.rendering[role].processes;
+    assert.equal(worker.env.MMC_LOCAL_CONFIG_PATH, "/cfg/" + worker.host + "/mmc-local.conf");
+    assert.doesNotMatch(worker.command, /python3|storage\.enabled|mmc-local-standalone/);
+    assert.ok(dramMarkdown.includes(worker.command));
+  }
   for (const host of dram.steps.container.hosts) assert.doesNotMatch(host.command, /ssd-[pd]/);
   for (const service of dram.steps.service) {
     assert.match(service.command, /storage.enabled/);
