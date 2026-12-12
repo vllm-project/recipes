@@ -23,6 +23,8 @@ import {
   multiNodeUnavailable,
   pdPoolModes,
   pdPcpDeployment,
+  pdLayoutRouters,
+  fixedPdRoleMode,
   resolveModeKey,
   resolveFrontend,
   hubPipInstall,
@@ -173,15 +175,16 @@ export function pickPdNodes(hwProfile, variant, baseRecipe, strategies, hwId, pr
   const roles = ["prefill", "decode"];
   const hasDevices = roles.some((r) => eff?.roles?.[r]?.devices != null);
   const usesPcp = pdRoleValue(recipe, "prefill", "pcp", hwProfile, hwId) > 1;
+  const usesExplicitDp = roles.some((r) => fixedPdRoleMode(recipe, r, hwProfile, hwId));
   const declared = Object.fromEntries(roles.map((r) => [r,
-    usesPcp || hasDevices || pdRoleValue(recipe, r, "pp", hwProfile, hwId) != null ? pdRoleNodes(recipe, r, hwProfile, hwId) : undefined,
+    usesPcp || hasDevices || usesExplicitDp || pdRoleValue(recipe, r, "pp", hwProfile, hwId) != null ? pdRoleNodes(recipe, r, hwProfile, hwId) : undefined,
   ]));
   const presetSizesPools = roles.some((r) => eff?.roles?.[r]?.nodes != null);
   const sizesPools = roles.some((r) => declared[r] != null);
-  if (!usesPcp && !hasDevices && !sizesPools && !presetSizesPools && pdFitsSingleNode(hwProfile, variant, hwId)) return null;
+  if (!usesPcp && !hasDevices && !usesExplicitDp && !sizesPools && !presetSizesPools && pdFitsSingleNode(hwProfile, variant, hwId)) return null;
   const nodeVram = typeof hwProfile?.vram_gb === "number" ? hwProfile.vram_gb : 0;
   const modelVram = variantVramMinimumGb(variant, hwId);
-  if (!usesPcp && !hasDevices && !sizesPools && (nodeVram <= 0 || modelVram <= 0)) return null;
+  if (!usesPcp && !hasDevices && !usesExplicitDp && !sizesPools && (nodeVram <= 0 || modelVram <= 0)) return null;
   const nodesPerRole = nodeVram > 0 && modelVram > 0 ? Math.ceil(modelVram / nodeVram) : 1;
   if (nodesPerRole > 4 && roles.some((r) => declared[r] == null)) return "skip";
   const floored = (role) => {
@@ -263,10 +266,13 @@ export function renderCommand(recipe, variantKey, strategy, hwId, nodeCount, fea
   };
   let result;
   try {
-    const selected = selectPdDecode(pdNodes, !strict && opts.decodeOptions, synthesize);
+    const selected = selectPdDecode(pdNodes, !strict && opts.decodeOptions, synthesize,
+      (role) => !strict && linked.has(`${role}_nodes`));
     result = selected.result;
     pdNodes = selected.pools;
-    if (selected.reason) Object.assign(applied, { pdNodes, decodeModeReason: selected.reason });
+    if (selected.reason || Object.keys(selected.restored).length) {
+      Object.assign(applied, { pdNodes, decodeModeReason: selected.reason, restoredNodes: selected.restored });
+    }
   } catch (e) {
     return failed(e);
   }
@@ -314,6 +320,7 @@ export function renderCommand(recipe, variantKey, strategy, hwId, nodeCount, fea
     checkpoint_url: link?.href,
     ...(hubInstall ? { hub_install: hubInstall } : {}),
     ...(result.pcp > 1 && { tp: result.tp, pcp: result.pcp }),
+    ...(result.instanceTopology && { instance_topology: result.instanceTopology }),
     node_count: applied.nodeCount,
     deploy_type: result.deployType,
     // The tuned preset baked into this rendering (its default for this
@@ -328,15 +335,16 @@ export function renderCommand(recipe, variantKey, strategy, hwId, nodeCount, fea
     ...(clients ? { clients } : {}),
   };
   if (result.deployType === "multi_node") {
-    const head = dockerize(result.headCommand, result.headArgv, env, dockerMeta);
-    const worker = dockerize(result.workerCommand, result.workerArgv, env, dockerMeta);
+    const docker = result.instanceTopology ? { host_network: true } : null;
+    const head = dockerize(result.headCommand, result.headArgv, env, dockerMeta, null, docker);
+    const worker = dockerize(result.workerCommand, result.workerArgv, env, dockerMeta, null, docker);
     // `worker_*` (singular) is rank 1; the plural arrays hold EVERY follower
     // rank (1..node_count-1) — a 4-node cluster needs three different worker
     // commands, so an agent must not replay rank 1 on every node.
     const workerCommands = result.workerCommands || [result.workerCommand];
     const workerArgvs = result.workerArgvs || [result.workerArgv];
     const workerDockers = workerCommands.map((cmd, i) =>
-      dockerize(cmd, workerArgvs[i], env, dockerMeta)
+      dockerize(cmd, workerArgvs[i], env, dockerMeta, null, docker)
     );
     return {
       ...base,
@@ -358,7 +366,7 @@ export function renderCommand(recipe, variantKey, strategy, hwId, nodeCount, fea
     const docker = result.kvConnector?.docker;
     const renderNode = (role, node) => {
       const { command, argv, env } = node;
-      const port = result.prefill.devices || result.decode.devices ? null : (role === "prefill" ? 8001 : 8002);
+      const port = docker?.host_network || result.prefill.devices || result.decode.devices ? null : (role === "prefill" ? 8001 : 8002);
       return { command, argv, env, ...dockerize(command, argv, env, dockerMetaForDevices(dockerMeta, node.devices), port, docker) };
     };
     const renderRole = (role) => {
@@ -376,7 +384,8 @@ export function renderCommand(recipe, variantKey, strategy, hwId, nodeCount, fea
         })[role];
         return { node_rank: rank, ...renderNode(role, node) };
       });
-      return { ...meta, ...renderNode(role, current), node_commands };
+      return { ...meta, ...(current.instanceTopology && { instance_topology: current.instanceTopology }),
+        ...renderNode(role, current), node_commands };
     };
     let prefill, decode;
     try {
@@ -407,6 +416,7 @@ export function renderCommand(recipe, variantKey, strategy, hwId, nodeCount, fea
     };
   }
   if (result.deployType === "kv_store_lb") {
+    const docker = result.instanceTopology && result.nodeCount > 1 ? { host_network: true } : null;
     // Instance env lives on result.vllm (not result.env). `instances` is how
     // many engines sit behind the router; `node_count` is nodes PER INSTANCE
     // (worker command present when an instance spans >1 node). Mooncake
@@ -414,12 +424,12 @@ export function renderCommand(recipe, variantKey, strategy, hwId, nodeCount, fea
     // (the alternatives key) and `serving_strategy` the parallelism layout
     // each instance actually runs.
     const vllmDocker = result.vllm?.command && result.vllm?.argv
-      ? dockerize(result.vllm.command, result.vllm.argv, result.vllm.env || {}, dockerMeta)
+      ? dockerize(result.vllm.command, result.vllm.argv, result.vllm.env || {}, dockerMeta, null, docker)
       : {};
     // Worker gets the same docker wrap as the head — mirrors the multi_node
     // branch's head/worker docker pair.
     const vllmWorkerDocker = result.vllm?.workerCommand && result.vllm?.workerArgv
-      ? dockerize(result.vllm.workerCommand, result.vllm.workerArgv, result.vllm.env || {}, dockerMeta)
+      ? dockerize(result.vllm.workerCommand, result.vllm.workerArgv, result.vllm.env || {}, dockerMeta, null, docker)
       : {};
     // Per-rank follower commands for instances spanning >1 node (same
     // singular-is-rank-1 / plural-is-every-rank convention as multi_node).
@@ -427,7 +437,7 @@ export function renderCommand(recipe, variantKey, strategy, hwId, nodeCount, fea
     const vllmWorkerArgvs = result.vllm?.workerArgvs || null;
     const vllmWorkerDockers = vllmWorkerCommands
       ? vllmWorkerCommands.map((cmd, i) =>
-          dockerize(cmd, vllmWorkerArgvs?.[i], result.vllm.env || {}, dockerMeta))
+          dockerize(cmd, vllmWorkerArgvs?.[i], result.vllm.env || {}, dockerMeta, null, docker))
       : null;
     return {
       ...base,
@@ -779,7 +789,9 @@ export function resolveSelection(recipe, query, strategies, taxonomy) {
   let pdNodes = null;
   let sharedNode = false;
   let selectedDeviceRoles;
+  let fixedRoleModes;
   let pcpDeployment = null;
+  let layoutRouters;
   let decodeOptions;
   if (strategy === "pd_cluster") {
     const pdPresetKey = resolvePresetKey(recipe, hwId, strategy, presetPick ?? null, variantKey);
@@ -789,6 +801,8 @@ export function resolveSelection(recipe, query, strategies, taxonomy) {
     selectedDeviceRoles = ["prefill", "decode"].filter((r) => eff?.roles?.[r]?.devices != null);
     if (sharedNode) nodeCount = 1;
     pcpDeployment = pdPcpDeployment(pdRecipe, hwProfile, hwId, eff?.select);
+    layoutRouters = pdLayoutRouters(pdRecipe, hwProfile, hwId, eff?.select, pcpDeployment);
+    fixedRoleModes = Object.fromEntries(["prefill", "decode"].map((r) => [r, fixedPdRoleMode(pdRecipe, r, hwProfile, hwId)]));
     const poolModes = pdPoolModes(recipe);
     const role = (r) => {
       const devices = eff?.roles?.[r]?.devices;
@@ -798,12 +812,13 @@ export function resolveSelection(recipe, query, strategies, taxonomy) {
       const reqPar = get(`${r}_mode`);
       const par0 = reqPar && poolModes.includes(reqPar) ? reqPar : (poolModes.includes(defPar) ? defPar : poolModes[0]);
       const fallback = (sharedNode || selectedDeviceRoles.length) && available.includes(defPar) ? defPar : (available[0] || "tp");
-      const parallelism = (r === "prefill" && pcpDeployment?.prefillMode) || (available.includes(par0) ? par0 : fallback);
+      const parallelism = fixedRoleModes[r] || (r === "prefill" && pcpDeployment?.prefillMode)
+        || (available.includes(par0) ? par0 : fallback);
       const reqNodes = parseIntParam(get(`${r}_nodes`));
       const nodes0 = reqNodes > 0 ? reqNodes : pdPoolDefaultNodes(pdRecipe, r, hwProfile, hwId, variant, devices);
       const nodesFor = (mode) => sharedNode ? 1 : Math.max(nodes0, nodesForStrategy(recipe, mode, devicesPerNode, hwId));
       if (r === "decode" && pcpDeployment?.router === "ascend") {
-        decodeOptions = { modes: available, defaultMode: defPar, nodesFor };
+        decodeOptions = { modes: fixedRoleModes.decode ? [fixedRoleModes.decode] : available, defaultMode: defPar, nodesFor };
       }
       const rank = parseIntParam(get(`${r}_rank`));
       return { nodes: nodesFor(parallelism), rank: !sharedNode && rank != null && rank >= 0 ? rank : 0, parallelism };
@@ -841,7 +856,7 @@ export function resolveSelection(recipe, query, strategies, taxonomy) {
       advancedArgs: advanced.flatMap((id) => advancedById[id].args || []),
       kvInstances: { count: kvInstances >= 1 && kvInstances <= 16 ? kvInstances : undefined, current: Math.max(0, parseIntParam(get("kv_instance")) ?? 0) },
       frontend,
-      pdRouter: pcpDeployment?.router ?? pdRouter,
+      pdRouter: layoutRouters && !layoutRouters.includes(pdRouter) ? layoutRouters[0] : pdRouter,
       pdTransport: recipe.model?.smg_grpc && get("pd_transport") === "grpc" ? "grpc" : "http",
       dcp: dcp >= 1 ? dcp : null,
       pdConnector: pcpDeployment?.connector ?? pdConnector,
@@ -852,7 +867,11 @@ export function resolveSelection(recipe, query, strategies, taxonomy) {
   );
   if (applied.pdNodes) {
     pdNodes = applied.pdNodes;
-    note("decode_mode", get("decode_mode"), pdNodes.decode.parallelism, applied.decodeModeReason);
+    if (applied.decodeModeReason) note("decode_mode", get("decode_mode"), pdNodes.decode.parallelism, applied.decodeModeReason);
+    for (const role of Object.keys(applied.restoredNodes)) {
+      note(`${role}_nodes`, get(`${role}_nodes`), pdNodes[role].nodes, "incompatible with the declared parallel layout");
+      note(`${role}_rank`, get(`${role}_rank`), pdNodes[role].rank, "outside the restored node count");
+    }
   }
   if (sharedNode) {
     const reason = "the preset places both pools on one shared node";
@@ -867,21 +886,28 @@ export function resolveSelection(recipe, query, strategies, taxonomy) {
   } else if (pcpDeployment) {
     note("prefill_mode", get("prefill_mode"), pdNodes.prefill.parallelism, "not supported by the selected Prefill layout");
     for (const role of ["prefill", "decode"]) {
-      note(`${role}_nodes`, get(`${role}_nodes`), pdNodes[role].nodes, "outside the dedicated pool layout");
+      if (!applied.restoredNodes?.[role]) note(`${role}_nodes`, get(`${role}_nodes`), pdNodes[role].nodes, "outside the dedicated pool layout");
     }
   } else {
     for (const role of selectedDeviceRoles ?? []) {
-      note(`${role}_nodes`, get(`${role}_nodes`), pdNodes[role].nodes, "the selected devices per node must cover the pool's GPU minimum");
-      note(`${role}_mode`, get(`${role}_mode`), pdNodes[role].parallelism, "not supported by the selected devices per node");
+      if (!applied.restoredNodes?.[role]) note(`${role}_nodes`, get(`${role}_nodes`), pdNodes[role].nodes, "the selected devices per node must cover the pool's GPU minimum");
+      if (!fixedRoleModes?.[role]) note(`${role}_mode`, get(`${role}_mode`), pdNodes[role].parallelism, "not supported by the selected devices per node");
+    }
+  }
+  if (!sharedNode && fixedRoleModes) {
+    for (const role of ["prefill", "decode"]) {
+      if (!fixedRoleModes[role] || (role === "prefill" && pcpDeployment)) continue;
+      note(`${role}_mode`, get(`${role}_mode`), fixedRoleModes[role], "fixed by the selected DP topology");
     }
   }
   note("kv_offload", kvReq || applied.unavailableKvOffload, applied.kvOffload || "off", pcpDeployment
-    ? (pcpDeployment.router === "ascend" ? "not yet validated with Ascend PCP and direct Mooncake transfer" : "not yet validated with native PCP and NIXL")
+    ? (pcpDeployment.router === "ascend" ? "unavailable with the preset's Ascend PCP transfer configuration" : "not yet validated with native PCP and NIXL")
     : "not available for this hardware and strategy");
   note("frontend", get("frontend"), applied.frontend ?? frontend, "not supported by this recipe or variant");
   if (strategy === "pd_cluster" && rendering) note("pd_router", get("pd_router"), applied.pdRouter,
     rendering.router_unavailable_reason || (pcpDeployment
-      ? "incompatible with the selected PCP deployment" : "not available for this hardware or configuration"));
+      ? "incompatible with the selected PCP deployment" : layoutRouters && !layoutRouters.includes(pdRouter)
+        ? "incompatible with the selected DP topology" : "not available for this hardware or configuration"));
   if (pcpDeployment) {
     note("pd_connector", get("pd_connector"), applied.pdConnector, "incompatible with the selected PCP deployment");
   } else if (get("pd_connector") === "mooncake_ascend") {

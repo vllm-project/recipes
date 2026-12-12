@@ -70,6 +70,25 @@ test("Ascend PD URL overrides cannot bypass preset declarations or misreport the
     ascendPdPools(), null, "ascend_pd", undefined, true), /PD decode:.*--kv-transfer-config/);
 });
 
+test("a four-axis preset exports the same ranks in static JSON, shared links and Markdown", () => {
+  const recipe = ascendPdRecipe();
+  const hardware = "ascend_950dt";
+  const strategy = "multi_node_dep";
+  recipe.presets = { four_axes: {
+    label: "Two replicas on four nodes", hardware, strategy, dp: 2, pp: 2, pcp: 2, tp: 2,
+    select: { nodes: 4 },
+  } };
+  const page = "https://example.org/test/Ascend-PD";
+  const query = new URLSearchParams({ hardware, strategy, nodes: "4", preset: "four_axes", features: "none" });
+  const resolved = resolveSelection(recipe, query, strategies, taxonomy);
+  const expected = renderCommand(recipe, "default", strategy, hardware, 4, [], strategies, taxonomy, null, null, "four_axes", undefined, true);
+  assert.deepEqual(resolved.rendering, expected);
+  assert.equal(expected.instance_topology.nodesPerReplica, 2);
+  const md = selectionMarkdown(recipe, resolved, { strategies, taxonomy, urls: { page, json: page + ".json" } });
+  assert.ok(md.includes("DP=2 · PP=2 · PCP=2 · TP=2"));
+  for (const command of [expected.head_command, ...expected.worker_commands]) assert.ok(md.includes(command));
+});
+
 test("a shared PD point locks old node and rank links to the topology published by the static API", () => {
   const recipe = ascendPdRecipe();
   const hw = "ascend_950dt";

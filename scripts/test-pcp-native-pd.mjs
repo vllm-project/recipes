@@ -42,6 +42,93 @@ function cliOptions(argv) {
   return options;
 }
 
+test("explicit DP on either role restricts router picks while strict rendering checks authored routers", () => {
+  for (const [role, dp] of [["prefill", 2], ["decode", 1]]) {
+    const r = recipe();
+    const preset = r.presets[key];
+    preset.hardware = "h100";
+    preset.roles = { prefill: { nodes: 1, parallelism: "tp" }, decode: { nodes: 1, parallelism: "tp" } };
+    preset.points = { structured: { roles: { [role]: { dp, parallelism: dp > 1 ? "dep" : "tp", tp: 2 } } } };
+    const query = new URLSearchParams({ hardware: "h100", strategy: "pd_cluster", preset: key, point: "structured" });
+    const expected = resolveSelection(r, query, strategies, taxonomy).rendering;
+    assert.equal(expected[role].instance_topology.dp, dp);
+    for (const router of ["smg", "dynamo"]) {
+      query.set("pd_router", router);
+      const { rendering, selection } = resolveSelection(r, query, strategies, taxonomy);
+      assert.deepEqual(rendering, expected);
+      assert.deepEqual(selection.adjusted, [{
+        param: "pd_router", requested: router, used: "vllm", reason: "incompatible with the selected DP topology",
+      }]);
+      preset.select = { pd_router: router };
+      assert.throws(() => renderCommand(r, "default", "pd_cluster", "h100", 2, [], strategies, taxonomy,
+        null, null, key, "structured", true), /Structured DP requires the Ascend or vLLM Router/);
+      delete preset.select;
+    }
+  }
+});
+
+test("an explicit DP preset on Huawei recovers its Ascend router for incompatible shared links", () => {
+  const r = recipe();
+  r.meta = { hardware: { ascend_950dt: "supported" } };
+  const preset = r.presets[key];
+  preset.hardware = "ascend_950dt";
+  preset.select = { pd_router: "ascend", pd_connector: "mooncake_ascend" };
+  preset.roles = { prefill: { nodes: 1, parallelism: "tp", dp: 1, tp: 2 }, decode: { nodes: 1, parallelism: "tp" } };
+  const query = new URLSearchParams({ hardware: preset.hardware, strategy: "pd_cluster", preset: key });
+  const expected = resolveSelection(r, query, strategies, taxonomy).rendering;
+  assert.equal(expected.pd_router, "ascend");
+  query.set("pd_router", "dynamo");
+  const { rendering, selection } = resolveSelection(r, query, strategies, taxonomy);
+  assert.deepEqual(rendering, expected);
+  assert.deepEqual(selection.adjusted, [{
+    param: "pd_router", requested: "dynamo", used: "ascend", reason: "incompatible with the selected DP topology",
+  }]);
+  query.set("pd_router", "vllm");
+  assert.equal(resolveSelection(r, query, strategies, taxonomy).rendering.pd_router, "vllm");
+});
+
+test("native structured PD uses the topology to select internal and external HTTP endpoints", () => {
+  const r = recipe();
+  const { prefill } = r.presets[key].roles;
+  Object.assign(prefill, { nodes: 2, parallelism: "dep", dp: 2, pp: 2, pcp: 1, tp: 2, args: ["--port", "7200"] });
+  for (const lb of ["internal", "external"]) {
+    prefill.data_parallel_lb = lb;
+    const { prefill: rendered, router } = render(r);
+    assert.equal(rendered.instance_topology.dp, 2);
+    assert.equal(rendered.instance_topology.pp, 2);
+    assert.equal(value(rendered.argv, "--data-parallel-size"), "2");
+    assert.equal(value(rendered.argv, "--data-parallel-size-local"), "1");
+    assert.equal(rendered.node_commands[1].argv.includes("--headless"), lb === "internal");
+    assert.match(router.command, /--prefill http:\/\/\$PREFILL_NODE_1:7200/);
+    assert.equal(router.command.includes("--prefill http://$PREFILL_NODE_2:7200"), lb === "external");
+  }
+});
+
+test("both structured NIXL pools use the host network and keep their custom ports in Docker", () => {
+  const r = recipe();
+  const { prefill, decode } = r.presets[key].roles;
+  Object.assign(prefill, { nodes: 1, parallelism: "dep", dp: 2, pp: 2, pcp: 1, tp: 1,
+    data_parallel_lb: "external", args: ["--port", "7320"] });
+  decode.args = ["--port", "7400"];
+  const result = render(r);
+  assert.match(result.router.command, /\$PREFILL_NODE_1:7320/);
+  assert.match(result.router.command, /\$PREFILL_NODE_1:7321/);
+  assert.match(result.router.command, /\$DECODE_NODE_1:7400/);
+  for (const [role, port] of [[result.prefill, "7320"], [result.decode, "7400"]]) {
+    for (const node of [role, ...role.node_commands]) {
+      assert.equal(value(node.docker_argv, "--network"), "host");
+      assert.ok(!node.docker_argv.includes("-p"));
+      assert.deepEqual(node.docker_argv.slice(2 - node.argv.length), node.argv.slice(2));
+      assert.equal(value(node.docker_argv, "--port"), port);
+      assert.match(node.docker_command, /--network host/);
+      assert.match(node.docker_command, new RegExp(`--port ${port}\\b`));
+      assert.doesNotMatch(node.docker_command, / -p \d/);
+    }
+  }
+  decode.args = ["--port=7410"];
+  assert.match(render(r).router.command, /\$DECODE_NODE_1:7410/);
+});
+
 test("native NIXL uses one ordinary vLLM engine for the Mistral GB300 PCP+DCP Prefill layout", () => {
   const r = recipe();
   const structured = render(r);
