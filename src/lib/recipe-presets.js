@@ -56,9 +56,23 @@
 // topology together with its flags.
 
 import { envToExports } from "./env-format.js";
+import { isAscendPoolOption, validateAscendPoolLaunch, validateSingleEnginePool } from "./ascend-pool-launch.js";
+export { isAscendPoolOption } from "./ascend-pool-launch.js";
 
 export const BASELINE = "baseline";
 const ROLES = ["prefill", "decode"];
+
+// Pool processes own the physical host and mask. A role-level mask or
+// shared_node would introduce a second allocation for the same processes.
+export function validatePoolPreset(preset, hardware, architecture) {
+  if (preset.shared_node) throw new RangeError("shared_node cannot allocate devices for a pd_launch preset");
+  for (const role of ROLES) {
+    if (preset.roles?.[role]?.devices !== undefined) {
+      throw new RangeError(`roles.${role}.devices conflicts with pd_launch; set devices on its processes`);
+    }
+  }
+  validateAscendPoolLaunch(preset, hardware, architecture);
+}
 
 const presetApplies = (p, hwId, strategyName, variantKey) =>
   p?.hardware === hwId
@@ -73,6 +87,31 @@ export function matchingPresets(recipe, hwId, strategyName, variantKey) {
     ...all.filter(([, p]) => p.strategy),
     ...all.filter(([, p]) => !p.strategy),
   ].map(([key, p]) => ({ key, ...p }));
+}
+
+export function matchingPoolPresets(recipe, hwId, strategyName, variantKey, backend) {
+  return matchingPresets(recipe, hwId, strategyName, variantKey)
+    .filter((p) => (p.pd_launch || p.single_engine_pool) && isAscendPoolOption(p.select?.kv_offload)
+      && recipe.kv_offload_support?.[p.select.kv_offload] !== "unsupported"
+      && (!backend || backend === p.select.kv_offload));
+}
+
+// The active strategy pill can be clicked again while a pool is selected.
+// An explicit preset on the same strategy still changes the deployment.
+export function strategySelectionUpdate(recipe, activeStrategy, activePool, strategy, preset) {
+  if (activePool && strategy === activeStrategy && !preset) return null;
+  const backend = recipe.presets?.[preset]?.select?.kv_offload;
+  const update = { strategy, preset, point: "" };
+  if (activePool || isAscendPoolOption(backend)) update.kv_offload = backend || "";
+  return update;
+}
+
+// Preserve an explicitly chosen matching preset. An ambiguous backend on its
+// own needs a preset pick; YAML insertion order must not decide the deployment.
+export function poolPresetForSelection(recipe, hwId, strategyName, variantKey, backend, presetPick) {
+  const options = matchingPoolPresets(recipe, hwId, strategyName, variantKey, backend);
+  if (presetPick && options.some((p) => p.key === presetPick)) return presetPick;
+  return options.length === 1 ? options[0].key : null;
 }
 
 /**
@@ -124,7 +163,7 @@ function mergeDelta(a = {}, b = {}) {
   if (env) out.env = env;
   if (remove) out.remove_args = remove;
   if (json) out.json_args = json;
-  for (const k of ["nodes", "parallelism", "tp", "pp", "pcp", "data_parallel_lb", "devices"]) if (b[k] !== undefined) out[k] = b[k];
+  for (const k of ["nodes", "parallelism", "tp", "pp", "pcp", "dcp", "data_parallel_lb", "devices"]) if (b[k] !== undefined) out[k] = b[k];
   return out;
 }
 
@@ -135,6 +174,7 @@ export function effectivePreset(preset, pointKey, inheritedRoleMode, hardwareDev
   const pt = key ? preset.points[key] : null;
   if (!pt) return preset;
   const out = { ...mergeDelta(preset, pt), point: key };
+  if (preset.pd_launch && pt.pd_launch) out.pd_launch = deepMerge(preset.pd_launch, pt.pd_launch);
   if (pt.router_port !== undefined) out.router_port = pt.router_port;
   if (pt.shared_node !== undefined) out.shared_node = pt.shared_node;
   const changesSharing = Boolean(out.shared_node) !== Boolean(preset.shared_node);
@@ -447,6 +487,21 @@ export function validatePresets(recipe, taxonomy, strategyIds, kvStoreIds = [], 
       if (!recipe.variants?.[v]) errors.push(`${where}.variants: no variant "${v}"`);
     }
     const isPd = p.strategy === "pd_cluster";
+    if (p.single_engine_pool) {
+      try { validateSingleEnginePool(p, taxonomy?.hardware_profiles?.[p.hardware]); }
+      catch (error) { errors.push(`${where}: ${error.message}`); }
+    } else if (p.pd_launch || isAscendPoolOption(p.select?.kv_offload)) {
+      if (!isPd || taxonomy?.hardware_profiles?.[p.hardware]?.brand !== "Huawei"
+          || p.select?.pd_router !== "ascend" || p.select?.pd_connector !== "mooncake_ascend"
+          || !isAscendPoolOption(p.select?.kv_offload) || !p.pd_launch) {
+        errors.push(`${where}: pd_launch requires a Huawei pd_cluster preset, Ascend router, Mooncake PD connector and an Ascend Store backend`);
+      }
+      if (p.default || !p.variants?.length) errors.push(`${where}: fixed pool layouts must be opt-in and name the qualified variants`);
+      if (p.pd_launch) {
+        try { validatePoolPreset(p, taxonomy?.hardware_profiles?.[p.hardware], recipe.model?.architecture); }
+        catch (error) { errors.push(`${where}.pd_launch: ${error.message}`); }
+      }
+    }
     if (p.roles && !isPd) errors.push(`${where}.roles: only a pd_cluster preset has roles`);
     if (p.data_parallel_lb !== undefined && !["multi_node_tp_dp", "multi_node_dep"].includes(p.strategy)) {
       errors.push(`${where}.data_parallel_lb: specify a multi_node_tp_dp or multi_node_dep strategy`);
@@ -457,6 +512,7 @@ export function validatePresets(recipe, taxonomy, strategyIds, kvStoreIds = [], 
       else seenDefault.set(slot, key);
     }
     const checkDelta = (d, at) => {
+      if ((d.processes || d.rank_arg) && !p.pd_launch) errors.push(`${at}: processes and rank_arg require pd_launch`);
       if (recipe.model?.install?.docker === false && presetImage(d?.image)?.vllm) {
         errors.push(`${at}.image: cannot pin a vLLM image when model.install.docker is false`);
       }
@@ -527,7 +583,9 @@ export function validatePresets(recipe, taxonomy, strategyIds, kvStoreIds = [], 
       for (const [role, d] of Object.entries(delta.roles || {})) {
         const rolePath = `${at}.roles.${role}`;
         checkDelta(d, rolePath);
+        if (delta !== p && (d.processes || d.rank_arg)) errors.push(`${rolePath}: define the launch processes and rank mode on the preset`);
         if (d?.pcp > 1 && role !== "prefill") errors.push(`${rolePath}.pcp: only the prefill pool sets pcp`);
+        if (d?.dcp !== undefined && !p.pd_launch) errors.push(`${rolePath}.dcp: requires a pd_launch preset`);
         if (d?.devices === undefined) continue;
         if (delta.shared_node ?? p.shared_node) {
           errors.push(`${rolePath}.devices: shared_node assigns this role's devices automatically`);
@@ -567,6 +625,16 @@ export function validatePresets(recipe, taxonomy, strategyIds, kvStoreIds = [], 
     if (points.filter((pt) => pt.default).length > 1) errors.push(`${where}.points: more than one default point`);
     for (const pt of points) {
       const at = `${where}.points.${pt.key}`;
+      if (isAscendPoolOption(pt.select?.kv_offload) && !p.pd_launch && !p.single_engine_pool) errors.push(`${at}: select the Ascend pool on the preset`);
+      if (pt.pd_launch && !p.pd_launch) errors.push(`${at}.pd_launch requires a pd_launch preset`);
+      if (p.pd_launch || p.single_engine_pool) {
+        const active = effectivePreset(p, pt.key, undefined, gpus);
+        if (active.select?.kv_offload !== p.select?.kv_offload) errors.push(`${at}: a pool point must keep its preset backend`);
+        try {
+          if (p.single_engine_pool) validateSingleEnginePool(active, taxonomy?.hardware_profiles?.[p.hardware]);
+          else validatePoolPreset(active, taxonomy?.hardware_profiles?.[p.hardware], recipe.model?.architecture);
+        } catch (error) { errors.push(`${at}: ${error.message}`); }
+      }
       if (pt.roles && !isPd) errors.push(`${at}.roles: only a pd_cluster preset has roles`);
       checkDelta(pt, at);
       checkCompanions(pt, at);

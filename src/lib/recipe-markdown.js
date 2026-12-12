@@ -7,6 +7,7 @@ import { maxVersion, hardwareInstall, hwPipOverride, isFeatureSupportedOnHardwar
 import { whenMatches } from "./recipe-context.js";
 import { SELECTION_PARAMS, defaultFeaturesFor, synthesizeInstall } from "./recipe-render.js";
 import { envToExports } from "./env-format.js";
+import { poolConfigView, poolProcessDescription, poolLaunchGroups } from "./pool-stage-view.js";
 
 const fence = (code, lang = "bash") => {
   const ticks = /```/.test(code) ? "````" : "```";
@@ -59,6 +60,39 @@ function serveSection(r) {
     return out;
   }
   if (r.deploy_type === "pd_cluster") {
+    if (r.pd_launch) {
+      const { container, config = [], service = [] } = r.pd_launch.steps || {};
+      const containers = (container?.hosts || []).filter((host) => host.command);
+      if (r.pd_launch.pool_mode) out.push(r.pd_launch.pool_mode === "new"
+        ? "Prepare the configuration files for the selected Memcache deployment."
+        : "Connect to the existing Memcache pool using its approved LocalService files and running endpoints.", "");
+      out.push(containers.length
+        ? "Start one container on each host. The remaining steps run inside those containers, in a separate shell for each process."
+        : "Use a separate shell for each process in the prepared containers.");
+      for (const host of containers) out.push("", `### Container on ${host.host} (on the host)`, "", fence(host.command));
+      for (const step of config) {
+        const view = poolConfigView(step);
+        out.push("", `### Pool config: ${step.label} on ${step.host}`, "",
+          ...(step.warning ? [`**${step.warning}**`, ""] : []),
+          view.description, "", fence(view.text, view.language));
+        if (step.memcache_template) out.push("", `<details><summary>${view.helper} (optional)</summary>`,
+          "", fence(step.command), "", "</details>");
+      }
+      for (const step of service) out.push("", `### ${step.label} on ${step.host}`, "",
+        ...(step.description ? [step.description, ""] : []), fence(step.command));
+      for (const { processes, hint, waits } of poolLaunchGroups(r.pd_launch, r.prefill, r.decode, r.router)) {
+        for (const p of processes) {
+          const label = p.role === "proxy" ? (r.router.label || "Router")
+            : (p.role === "prefill" ? "Prefill" : "Decode") + (p.id === p.host ? "" : " · " + p.id);
+          out.push("", `### ${label} on ${p.host}`, "");
+          if (p === processes[0] && hint) out.push(hint, "");
+          if (p.devices) out.push(poolProcessDescription(p), "");
+          out.push(fence(p.command));
+        }
+        for (const wait of waits) out.push("", wait);
+      }
+      return out;
+    }
     const mc = r.mooncake;
     out.push(`Disaggregated prefill/decode${r.pd_connector ? ` (KV transfer: \`${r.pd_connector}\`)` : ""}. ${mc || r.infra ? "Start in this order" : "Start both pools, then the router"}.`);
     if (r.shared_node) out.push("", "Run Prefill and Decode in separate shells on the same host, `$PD_WORKER_HOST`.");
@@ -122,7 +156,7 @@ function serveSection(r) {
     if (r.router?.command && (r.instances ?? 1) > 1) out.push("", `### ${step++}. Router`, "", fence(r.router.command));
     return out;
   }
-  out.push(fence([envExports(r.env), r.setup, r.command].filter(Boolean).join("\n")));
+  out.push(fence(r.single_engine_pool ? r.command : [envExports(r.env), r.setup, r.command].filter(Boolean).join("\n")));
   for (const c of r.companions || []) {
     out.push("", `### ${c.label}${c.after ? " (start after vLLM)" : ""}`, "");
     if (c.description) out.push(c.description, "");
@@ -255,6 +289,11 @@ function presetOptions(recipe, strategies) {
 
 function pdOptions(recipe, resolved, strategies) {
   if (!resolved.options.strategies.includes("pd_cluster")) return [];
+  if (resolved.rendering?.pd_launch) return [
+    "- This pool preset fixes the physical hosts, devices, role sizes, Ascend proxy, and transfer connector.",
+    ...(resolved.rendering.pd_launch.can_create_pool ? ["- `pool_mode=existing` checks an existing Memcache pool. `pool_mode=new` prepares fresh configurations for the selected deployment."] : []),
+    "- `prefill_rank` and `decode_rank` select the displayed role node. `node_commands[]` includes all hosts and their processes.",
+  ];
   const pd = strategies.pd_cluster;
   const routers = ["vllm", ...["dynamo", "smg", "ascend"].filter((key) => pd?.[key])];
   const values = (keys) => keys.map((key) => `\`${key}\``).join(", ");
@@ -314,6 +353,8 @@ function presetSection(recipe, rendering, strategies, origin) {
 // resolved: resolveSelection's result; urls: { page, md, json } (absolute).
 export function selectionMarkdown(recipe, resolved, { strategies, taxonomy, urls }) {
   const { rendering, options, selection } = resolved;
+  const pool = rendering?.pd_launch || rendering?.single_engine_pool;
+  const poolSetupUrl = pool?.setup_url || taxonomy.kv_offload?.[rendering?.kv_offload]?.docs_url;
   const hardwareProfiles = taxonomy.hardware_profiles || {};
   const origin = new URL(urls.page).origin;
   const defaultFeatures = defaultFeaturesFor(recipe, selection.hardware, selection.variant);
@@ -347,7 +388,11 @@ export function selectionMarkdown(recipe, resolved, { strategies, taxonomy, urls
     "",
     "## Install",
     "",
-    ...installSection(recipe, resolved, taxonomy),
+    ...(pool ? [rendering.pd_launch?.steps?.container?.hosts?.some((host) => host.command)
+      ? "Start the container on each host as shown under Serve, then continue with the pool configuration and service."
+      : "Run the serve command in the prepared container" + (rendering.docker_image ? " using `" + rendering.docker_image + "`" : "") + ".",
+      ...(poolSetupUrl ? ["", "[Pool setup guide](<" + poolSetupUrl + ">)"] : []), ""] :
+      installSection(recipe, resolved, taxonomy)),
     "## Serve",
     "",
   ].filter((l) => l !== null);
@@ -362,7 +407,7 @@ export function selectionMarkdown(recipe, resolved, { strategies, taxonomy, urls
       lines.push(
         "## Verify", "", fence(rendering.clients.verify_command), "",
         "## Benchmark", "", fence(rendering.clients.benchmark_command), "",
-        "These clients use the default target for this deployment. Host and port saved in the interactive page's Endpoints controls are local to that browser and are not carried by shared Markdown/JSON links.", "",
+        rendering.pd_launch ? "Run these clients on the proxy host (" + rendering.router.host + ") or bind its address in the interactive page for a remote client." : "These clients use the default target for this deployment. Host and port saved in the interactive page's Endpoints controls are local to that browser and are not carried by shared Markdown/JSON links.", "",
       );
     }
   }
@@ -394,6 +439,27 @@ export function selectionMarkdown(recipe, resolved, { strategies, taxonomy, urls
     );
   }
   return lines.join("\n");
+}
+
+export function recipeAgentPrompt({ hfId, summary, markdownUrl, pooled }) {
+  const steps = pooled
+    ? 'Fetch the recipe. Follow the steps under "Serve" in order, using the host or container specified for each step.'
+    : 'Fetch it, check that the GPUs here match that configuration, then run the commands under "Install" and "Serve".';
+  return [
+    `Deploy ${hfId} with vLLM${pooled ? "" : " on this machine"}, following this recipe${summary ? ` (rendered for ${summary})` : ""}:`,
+    markdownUrl,
+    "",
+    `${steps} If the hardware differs, change the URL's query string (the recipe lists the options under "Other configurations") and fetch it again.`,
+  ].join("\n");
+}
+
+// The builder omits the guide from its initial payload. Fetch it only on copy,
+// keeping site-specific inputs in the locally resolved commands.
+export async function copySelectionMarkdown(recipe, resolved, options) {
+  const response = await fetch(`/${recipe.hf_id}.json`);
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  const { guide } = await response.json();
+  return selectionMarkdown({ ...recipe, guide }, resolved, options);
 }
 
 // The `.md` / `.json` twin of a page URL: same path + extension, same query

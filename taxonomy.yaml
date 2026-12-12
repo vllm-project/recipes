@@ -946,3 +946,21 @@ kv_offload:
           UMBP_DRAM_CAPACITY=${UMBP_DRAM_CAPACITY:-$((512 * 1024**3))} \
           UMBP_DRAM_USE_HUGEPAGES=0 \
           "$MORI_DIR/umbp_standalone_server" unix:///dev/shm/umbp/standalone.grpc.sock
+  ascend_store_mooncake:
+    display_name: "Ascend Store · Mooncake"
+    label: "Ascend Store · Mooncake"
+    description: "Reuse a prepared Mooncake KV pool with the model's qualified Ascend serving configuration."
+    brands: [Huawei]
+    strategies: [single_node_tp, single_node_tep, single_node_dep, pd_cluster]
+    requires_pool_preset: true
+    pd: { roles: [prefill, decode] }
+    docs_url: "https://docs.vllm.ai/projects/ascend/en/v0.32.0rc/user_guide/feature_guide/kv_cache_pool_ascend_store.html#scenario-1-mooncake-backend"
+  ascend_store_memcache:
+    display_name: "Ascend Store · Memcache"
+    label: "Ascend Store · Memcache"
+    description: "Reuse a prepared Memcache KV pool with the model's qualified Ascend serving configuration."
+    brands: [Huawei]
+    strategies: [single_node_tp, single_node_tep, single_node_dep, pd_cluster]
+    requires_pool_preset: true
+    pd: { roles: [prefill, decode] }
+    docs_url: "https://docs.vllm.ai/projects/ascend/en/v0.32.0rc/user_guide/feature_guide/kv_cache_pool_ascend_store.html#scenario-2-memcache-backend"

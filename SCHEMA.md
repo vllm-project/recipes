@@ -828,6 +828,216 @@ Changing the number of devices rederives TP/TEP unless the point supplies
 `shared_node: true` drops inherited lists and uses the shared-node halves.
 Specify device IDs only on dedicated presets or points.
 
+### Ascend Store pool launches
+
+For a single engine on one Huawei host, add `single_engine_pool` to the
+model's hardware- and variant-specific serving preset. Select its backend in
+the existing **KV Offload** row. The normal single-node TP, TEP or DEP
+strategy supplies the parallelism. For example:
+
+```yaml
+strategy: single_node_tp
+select: {kv_offload: ascend_store_memcache}
+env:
+  MMC_LOCAL_CONFIG_PATH: ${MMC_LOCAL_CONFIG_PATH}
+single_engine_pool:
+  memcache_storage: dram
+  extra_config: {lookup_rpc_port: '1', use_layerwise: false}
+```
+
+This produces one `vllm serve` command with an `AscendStoreConnector` and
+`kv_role: kv_both`. The renderer sets the connector backend from the
+selection. For `ascend_store_mooncake`, supply `MOONCAKE_CONFIG_PATH`.
+For Memcache, omitting `memcache_storage` selects the strict SSD reuse
+check described below. Use `single_engine_pool.setup_url` to link the
+model's storage preparation instructions. In the JSON rendering, `command`
+and `argv` include the startup check. `single_engine_pool.serve_argv` holds
+the engine arguments for inspection.
+
+For an existing pool, an opt-in Huawei `pd_cluster` preset can declare a fixed
+process layout. Set `select.pd_router: ascend`, `select.pd_connector: mooncake_ascend`
+and `select.kv_offload` to `ascend_store_mooncake` or `ascend_store_memcache`.
+Name the qualified hardware and variants. Selecting the backend in KV Offload
+chooses the applicable preset. Ordinary PD and other hardware retain their
+existing defaults.
+
+- Use `pd_launch.setup_url` to link to the model tutorial's pool prerequisites.
+  The KV Offload row and Markdown use the backend's `docs_url` when the preset omits this link.
+- A Memcache preset with preparation steps defaults to `pool_mode=existing`. Each Store worker's
+  approved LocalService file is checked read-only, including the explicit `ubsio.standalone.force_new_disk=false`
+  requirement for SSD reuse. Pool Service checks the MetaService and ConfigStore addresses read from those files.
+  Use `container.reuse_host_prep` for read-only checks of the approved directory and devices on the host.
+- To offer `pool_mode=new`, choose how **each** Memcache file is supplied.
+  - For a complete INI from the model tutorial, set `memcache_template: false`
+    and put the file in `text: |`. Keep the tutorial's key order, comments,
+    spacing and model-specific settings. Use unique `key=value` entries.
+  - If the tutorial edits a file shipped in the image, set `memcache_template`
+    to `mmc-meta.conf` or `mmc-local.conf`. Put only the overrides in `text`.
+    The optional shell command reads the template from `memcache_hybrid/config`
+    or `MEMCACHE_TEMPLATE_DIR` and preserves unrelated keys in the new file.
+    The destination filename can differ from the template name.
+  - Both shell commands refuse to replace an existing file. If any file
+    omits `memcache_template`, the preset retains its existing-pool flow.
+  - For a new SSD LocalService, follow the model tutorial. Set
+    `ubsio.standalone.force_new_disk` to `true`, `false` or a single site
+    variable such as `${MEMCACHE_FORCE_NEW_DISK}`. Omitting it preserves
+    the image template or SDK default. **With `true` (the v0.34.0rc SDK
+    default), every LocalService start clears the configured SSDs.**
+    Use dedicated cache devices and link the model's provisioning instructions.
+    Pool Config exposes a separate `warning` in JSON and displays it above
+    the file. Copying an INI keeps the original file contents.
+- `pd_launch.hosts` lists the physical host IDs. A host may serve both roles.
+  `proxy.host` selects the host that runs the proxy. `proxy.bind` selects its
+  listening interface, e.g. `$HOST_P0` for host ID `p0`, and defaults to
+  `0.0.0.0`. `router_port` sets its HTTP port and `proxy.args` accepts
+  `--workers` and `--max-retries` for the standard proxy. With
+  MooncakeConnectorV2 live layerwise push, `proxy.mode: layerwise` selects the
+  Decode-first proxy. Set `proxy.bind` to an address reachable from Decode for
+  its callback. This proxy supports `--max-retries` and runs a single worker.
+  A layerwise **Store** alone does not change the proxy. An optional `model_path` points to mounted
+  weights. Otherwise each role uses the variant's checkpoint. Use `unset_env`
+  to clear inherited environment variables.
+- In each role, set `tp`, optional `pp` and `dcp`, and one `processes` entry
+  per launch command. For example, Prefill processes `p0` through `p7` in a
+  single DP8 service share one DP address and use `dp_start` 0 through 7.
+  A pooled preset supports one service per role. A second independent service
+  needs its own engine ID and rank space outside this process list.
+  Prefill can also set `pcp`. With PCP1, DCP must divide TP. With PCP greater
+  than one, DCP can be 1, PCP, or TP × PCP.
+  DCP reuses those ranks and does not increase the number of devices. Each entry
+  has a unique `id`, a `host`, visible `devices`, `dp_start` and `local_dp`.
+  To share a physical host, assign P and D processes to the same host ID.
+  With `pd_launch`, specify devices on processes and omit `shared_node`.
+- Use the same `group` across members of a multi-host model-parallel replica.
+  Assign `node_rank` from zero, with the group's master on rank zero and
+  `headless: true` on its followers. Group members share a DP range and have
+  equal device counts. Their combined device count is TP × PP × PCP × local DP.
+  A pooled role can span hosts as one model-parallel group with DP1. Use role `rank_arg: rank`
+  for individually launched external DP ranks or `rank_arg: start_rank`
+  for a process serving a slice of a distributed DP group.
+  Use `data_parallel_lb: internal` for a DP head with headless DP peers.
+- Each serving process declares its `http_port`. A native multi-port external
+  DP process additionally declares `http_ports`, one consecutive port per local
+  rank starting at `http_port`. Assign all local devices to that process.
+  Ascend v0.34.0rc1 includes the supervisor patch that assigns
+  TP × PP × PCP devices to each child, including Prefill with PCP greater than one.
+  Use an image carrying that patch for multi-port PCP launches.
+  Headless members may omit `http_port`.
+  Proxy registration and HTTP readiness use the advertised endpoints.
+- Role `args/env/json_args` carry model tuning. Processes can override role
+  arguments or environment variables with `args` or `env`. Supply the live
+  connector alone in `--kv-transfer-config` to compose it with the selected
+  Store, or provide the complete role-specific `MultiConnector` JSON to
+  preserve outer fields, ordered children and Store options. A complete tree
+  includes one live Mooncake V1, V2 or Hybrid connector. Include one
+  `AscendStoreConnector` on each worker that uses the selected pool. For a
+  Prefill-only pool, supply a complete Decode tree containing just the live
+  connector. At least one worker must use the Store. Additional children such
+  as `PreemptOffloadConnector` retain their order. Optional process `kv_port`
+  (transfer base) and `lookup_id` (Store IPC identifier) override the
+  corresponding fields. Preserve the tutorial's JSON types. Multiple ranks
+  can use the same transfer base when their actual listening ports differ.
+- Pool environment values can refer to shell variables. Use `${VAR:-}` to
+  substitute an empty string when a variable is unset. To append an inherited
+  library path, use `${VAR:+:${VAR}}` or `${VAR:+:$VAR}`. To prepend it
+  before another directory, use `${VAR:+$VAR:}`. These forms also work under
+  `set -u`. Paths entered in the builder are treated as literal values.
+- Memcache defaults to `pd_launch.memcache_storage: ssd`. The optional
+  file creation command checks new DRAM LocalService settings before writing.
+  Because files can be copied by hand or prepared in another shell, a new
+  DRAM worker also checks the actual file at `MMC_LOCAL_CONFIG_PATH` before
+  startup. A new SSD worker or standalone provider reads its own file
+  from Pool Config on the same host. A missing or empty file stops startup.
+  An SSD path without a matching LocalService step retains the reuse check.
+  In existing mode, each Store worker checks every local file on its host,
+  including standalone providers, even when the user copies that worker
+  command alone. Each reused SSD file must contain exactly one explicit
+  `ubsio.standalone.force_new_disk=false`. Choose `dram` only for memory-only
+  engine LocalService configurations. Its check only requires
+  `ock.mmc.local_service.storage.enabled` to be absent (the SDK defaults it
+  to `false`) or set to exactly one explicit `false`. Other settings are
+  parsed by the SDK, including fractional capacities such as `2.5GB` and
+  bare byte counts. Disabled SSD settings may remain in the official template,
+  including `force_new_disk=true`; they do not enable SSD storage. Recipes
+  does not rewrite these files during startup. A worker with
+  only the live connector starts without a Store file or storage check.
+- Optionally set `pd_launch.stages` when a model requires a particular
+  startup order. A `start` list names processes or `proxy`.
+  `wait: http_ready` specifies which serving processes need to be ready.
+  Use `wait: {http_ready: [d1, d2]}` for named services or
+  `wait: {process: d1, log_contains: "Started DP Coordinator process"}`
+  for a coordinator prerequisite. Processes in one `start` list share a
+  step number. The corresponding tabs offer only the hosts and processes
+  in that stage, with its readiness condition after the launch command.
+
+A preset can also declare the three steps that precede its workers. The page
+then numbers its tabs from left to right: Container, Pool Config, Pool
+Service, each worker group, and the proxy. Without them, only the worker and
+proxy steps are shown.
+
+- `pd_launch.container` starts one container on every host before anything
+  else. The command uses the preset image and the hardware's NPU flags; the
+  preset adds what pooling needs on top. `volumes` are extra `-v` mounts,
+  `devices` are extra `--device` mappings such as a dedicated SSD, and
+  `passthrough_env` passes `-e NAME` with the value from the host shell.
+  Hardware, pool and model-cache mounts share one destination map. Identical
+  mounts appear once. Conflicting sources or permissions for a destination
+  report the host and both declarations.
+  `shm_size` or `ipc: host` replaces the hardware default, and `host_prep`
+  runs on the host first, for example to create the SSD directory. `note`
+  renders as comment lines.
+- `pd_launch.pool_config` lists files to write inside the containers. Each
+  entry has an `id`, a `path` that names the environment variable the workers
+  read (`$MOONCAKE_CONFIG_PATH` or `${MEMCACHE_CONFIG_DIR}/mmc-meta.conf`),
+  and either `content` (JSON) or `text` (verbatim, or key/value overrides when
+  `memcache_template` is set). `roles` limits the file to
+  the hosts of those roles. Use `host` to select a single physical host,
+  such as one of two Decode hosts. When specifying both, the host must
+  serve a selected role. Paths and contents resolve `$HOST_IP` and role
+  references such as `$PREFILL_NODE_1` like worker settings.
+  Each selected host gets its own file and command using its
+  local path and values. Co-located roles can share a file when their
+  configurations agree. `default` supplies a `:-` default when the path is
+  a single variable; workers on the same hosts then export that default too.
+  Give each host a single source for its paths. For instance, set
+  `MMC_LOCAL_CONFIG_PATH: ${MEMCACHE_CONFIG_DIR}/mmc-local.conf` on the
+  worker and use the same path for its file. Supply `MEMCACHE_CONFIG_DIR`
+  via the host input or the shell. Redefining that variable in the worker
+  can point the service at a different file and is rejected for unbound paths.
+- Pool Config and its Copy button show the file or labeled template overrides.
+  Use `content` for Mooncake JSON to keep nested values and types. Fill in
+  placeholders before saving files by hand. The shell helper requires any
+  missing values at runtime. Markdown uses the same file text. In JSON,
+  `pd_launch.steps.config[]` supplies `file_content`, `format`, optional
+  `default_path` and the source template name for overrides. The executable
+  `command` remains available. Existing-pool checks only expose commands.
+- `pd_launch.pool_service` lists the pool's own processes in startup order. Each entry runs
+  `command` on one declared `host`. Use `ready_when` to show the expected readiness signal.
+  For a standalone Memcache LocalService, set `memcache_config` to the ID of a pool configuration on that host
+  and `memcache_storage` to `dram` or `ssd`. The command checks and exports that file as `MMC_LOCAL_CONFIG_PATH`.
+  The storage rules apply separately to the embedded client and each standalone provider on the same host.
+  Existing-pool checks include provider endpoints and readiness instructions.
+  Set `pd_launch.memcache_client_only: true` with `memcache_storage: dram` when embedded clients must contribute
+  zero capacity. This requires an explicit zero DRAM size (for example `0`, `0GB`, or `0.0GB`)
+  and, when present, zero HBM size. Limits such as
+  `max.dram.size` still allow the nonzero ceiling specified by the SDK.
+- An operating point can override `memcache_storage`, `container`, `pool_config`, or `pool_service` under its own
+  `pd_launch` to offer DRAM and SSD setups for the same topology. Container properties merge. Lists are replaced.
+
+Select the host, file, service or process when a step has several. Copy
+includes the environment, any required read-only configuration checks and the displayed
+command. Markdown and the JSON `pd_launch.steps` list the same commands.
+
+The JSON rendering includes `pd_launch` and per-role
+`node_commands[].processes[]`. Use a node's `command/argv` to start all its
+processes, or a process's `command/argv` to start one. `serve_argv` exposes
+the model arguments for inspection. Run the commands in the indicated existing
+containers. Site bindings entered in the builder stay out of shared URLs.
+
+Model-specific pool presets belong in the Ascend source's `recipes/overlays/`
+directory. Recipes loads them with its normal source lock. Run
+`pnpm test:ascend-pools` to check the launch renderer and exports.
+
 ### Router ports in PD presets
 
 Set `router_port` on a `pd_cluster` preset to choose its client-facing port

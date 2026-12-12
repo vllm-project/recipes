@@ -1,4 +1,8 @@
-import { applyPresetArgOps, effectivePreset, overrideCompanion, toggleOwnedFlags, matchingPresets, presetImage, presetPoints, resolvePresetKey, withPreset } from "./recipe-presets.js";
+import { ascendDockerArgv, ascendDockerFlags } from "./ascend-docker.js";
+import { reserveTransferPorts } from "./transfer-ports.js";
+import { supportsDcpSize } from "./context-parallel.js";
+import { poolProcessFlags, poolRoleMeta, renderAscendPoolLaunch, renderSingleEnginePool, singleEnginePoolConnector, validateSingleEnginePool, verifyPoolProcessFlags } from "./ascend-pool-launch.js";
+import { BASELINE, applyPresetArgOps, effectivePreset, overrideCompanion, toggleOwnedFlags, matchingPresets, presetImage, presetPoints, resolvePresetKey, validatePoolPreset, withPreset } from "./recipe-presets.js";
 import { isEnvPassthrough } from "./env-format.js";
 
 /**
@@ -253,7 +257,7 @@ function nativePcpArgs(args, declaredPcp, declaredTp, nodes, rank, devicesPerNod
   }
   if (pcp === 1) return out;
   const dcp = value("--decode-context-parallel-size");
-  if (dcp !== 1 && dcp !== pcp && dcp !== tp * pcp) {
+  if (!supportsDcpSize(tp, pcp, dcp)) {
     throw new RangeError(`PCP launch requires DCP 1, PCP (${pcp}) or TP × PCP (${tp * pcp}); got ${dcp}.`);
   }
   const dcpBackend = lastFlagValue(out, "--dcp-comm-backend");
@@ -634,55 +638,6 @@ function transferConnectorOf(args) {
   return transferConfigOf(args)?.kv_connector ?? null;
 }
 
-// Reserve deterministic local listeners from the final worker config. A custom
-// module takes precedence over the built-in connector with the same name.
-function reserveTransferPorts(config, role, meta, env, reserve) {
-  if (!config || config.kv_connector_module_path) return;
-  const { kv_connector: name, kv_role: kvRole, kv_connector_extra_config: extra } = config;
-  if (name === "MultiConnector") {
-    if (Array.isArray(extra?.connectors)) {
-      for (const child of extra.connectors) reserveTransferPorts(child, role, meta, env, reserve);
-    }
-    return;
-  }
-  if (name === "NixlConnector") {
-    reserve(`${role} NIXL side-channel`, Number(env.VLLM_NIXL_SIDE_CHANNEL_PORT ?? 5600), meta.dpSize);
-    return;
-  }
-  if (name === "MooncakeConnector") {
-    // Native vLLM starts one local bootstrap server on the sending side
-    // unless the recipe supplies a separately managed bootstrap endpoint.
-    if ((kvRole === "kv_producer" || kvRole === "kv_both") && extra?.bootstrap_server_address == null) {
-      reserve(`${role} Mooncake bootstrap`, Number(env.VLLM_MOONCAKE_BOOTSTRAP_PORT ?? 8998), 1);
-    }
-    return;
-  }
-
-  // Ascend pull serves producer metadata at kv_port + world size, one
-  // scheduler per DP rank. Layerwise push serves it on the consumer, which
-  // also binds a completion port for every worker. V1/Hybrid producers
-  // serve handshakes from their workers directly.
-  const push = name === "MooncakePushConnector" || (name === "MooncakeConnectorV2" && extra?.use_layerwise);
-  const pull = name === "MooncakePullConnector" || (name === "MooncakeConnectorV2" && !push);
-  // Ascend's base scheduler requires exactly one transfer direction; a
-  // MultiConnector child has its own KVTransferConfig, including its role.
-  if ((pull || push) && kvRole !== "kv_producer" && kvRole !== "kv_consumer") {
-    throw new RangeError(`PD shared_node: ${role} ${name} requires kv_role to be kv_producer or kv_consumer.`);
-  }
-  const pushConsumer = push && kvRole === "kv_consumer";
-  const workerListener = pushConsumer || (kvRole === "kv_producer" && (name === "MooncakeHybridConnector" || name === "MooncakeConnectorV1"));
-  const schedulerListener = pushConsumer || (pull && kvRole === "kv_producer");
-  if (!workerListener && !schedulerListener) return;
-
-  const base = Number(config.kv_port ?? 14579); // vLLM KVTransferConfig default
-  if (!Number.isInteger(base) || base < 1 || base > 65535) {
-    throw new RangeError(`PD shared_node: ${role} ${name} kv_port must be an integer in 1..65535.`);
-  }
-  const workers = meta.tp * meta.pp * meta.pcp * meta.dpSize;
-  if (workerListener) reserve(`${role} ${name} worker`, base, workers);
-  if (schedulerListener) reserve(`${role} ${name} scheduler`, base + workers, meta.dpSize);
-}
-
 export class IncompatibleDecodeTp extends RangeError {}
 
 // Check the actual transfer configs after all role/preset edits. Extra KV
@@ -921,14 +876,15 @@ export function isKvOffloadAllowedForStrategy(option, strategyName, strategy) {
 }
 
 /**
- * Recipe gate: fail-open (`unsupported` opts out) unless the option sets
- * `requires_opt_in` — then offered only when listed `verified` under
- * `kv_offload_support`.
+ * Recipe gate: a fixed pool requires its own qualified preset. Other
+ * opt-in options require a verified entry in kv_offload_support.
  */
 export function isKvOffloadSupportedForRecipe(option, optionKey, recipe) {
   if (!option) return false;
   const support = recipe?.kv_offload_support?.[optionKey];
   if (support === "unsupported") return false;
+  if (option.requires_pool_preset) return Object.values(recipe?.presets || {})
+    .some((p) => (p.pd_launch || p.single_engine_pool) && p.select?.kv_offload === optionKey);
   return option.requires_opt_in ? support === "verified" : true;
 }
 
@@ -1300,47 +1256,6 @@ export function pickDefaultHardware(hwProfiles, variant, recipe) {
 // Exact variant+hardware overrides may also set
 //   variants.<key>.hardware_overrides.<hw_id>.docker_image
 //
-// Host paths every Ascend container needs. `/usr/local/Ascend/driver` goes in
-// whole rather than as the `lib64` + `version.info` pair the older A2/A3
-// guides use: 950-class drivers keep the HCCL topology descriptors under
-// `driver/topo`, and without them `hcclCommInitRootInfoConfig` rejects the
-// communicator with EI0014 before the first forward pass.
-const ASCEND_HOST_MOUNTS = [
-  "/usr/local/Ascend/driver:/usr/local/Ascend/driver",
-  "/etc/ascend_install.info:/etc/ascend_install.info",
-  "/usr/local/dcmi:/usr/local/dcmi",
-  "/usr/local/bin/npu-smi:/usr/local/bin/npu-smi",
-];
-
-// Ascend has no `--gpus`-style flag: each NPU is its own `/dev/davinci<N>`
-// node, and `davinci_manager` plus `hisi_hdc` carry device management and the
-// host-device channel.
-function ascendDeviceNodes(deviceCount, ids = Array.from({ length: deviceCount }, (_, i) => i)) {
-  return [
-    ...ids.map((id) => `/dev/davinci${id}`),
-    "/dev/davinci_manager",
-    "/dev/hisi_hdc",
-  ];
-}
-
-// Four devices per line keeps a 16-NPU node readable without wrapping.
-function ascendDockerFlags(deviceCount, ids) {
-  const devices = ascendDeviceNodes(deviceCount, ids).map((node) => `--device ${node}`);
-  const lines = [];
-  for (let i = 0; i < devices.length; i += 4) {
-    lines.push(devices.slice(i, i + 4).join(" "));
-  }
-  lines.push(...ASCEND_HOST_MOUNTS.map((mount) => `-v ${mount}`));
-  return lines.join(" \\\n  ");
-}
-
-function ascendDockerArgv(deviceCount, ids) {
-  const argv = [];
-  for (const node of ascendDeviceNodes(deviceCount, ids)) argv.push("--device", node);
-  for (const mount of ASCEND_HOST_MOUNTS) argv.push("-v", mount);
-  return argv;
-}
-
 // vLLM's last CUDA 12.9 build is v0.32.0: from the 0.33.0 cycle on, release
 // images, nightly images (`cu129-nightly` stopped updating) and the nightly
 // wheel index (`/nightly/cu129`) are CUDA 13 (cu130) only.
@@ -2007,7 +1922,11 @@ function applyDcpSize(args, size, commBackend) {
 export function resolveCommand(...params) {
   const dcpOut = {};
   const [recipe, variantKey, strategyName, hwProfileId, , strategies, taxonomy] = params;
-  const presetKey = resolvePresetKey(recipe, hwProfileId, strategyName, params[17], variantKey);
+  const pick = resolvePresetKey(recipe, hwProfileId, strategyName, params[17], variantKey);
+  const candidate = recipe?.presets?.[pick];
+  const backend = candidate?.select?.kv_offload;
+  const presetKey = (candidate?.pd_launch || candidate?.single_engine_pool) && (params[11] !== backend || recipe.kv_offload_support?.[backend] === "unsupported")
+    ? BASELINE : pick;
   const raw = recipe?.presets?.[presetKey];
   const hwProfile = taxonomy?.hardware_profiles?.[hwProfileId];
   const inheritedRoleMode = (role) => pdRoleParallelism(recipe, strategies?.[strategyName], role,
@@ -2020,8 +1939,12 @@ export function resolveCommand(...params) {
       && inheritedRoleMode(role) === mode && (strategyNodes == null || strategyNodes === nodes);
   };
   const eff = raw ? effectivePreset(raw, params[18], inheritedRoleMode, hwProfile?.gpu_count) : null;
+  if ((raw?.pd_launch || raw?.single_engine_pool) && eff.select?.kv_offload !== backend) {
+    const layout = raw.pd_launch ? "pd_launch" : "single_engine_pool";
+    throw new RangeError(`${layout}: a pool point must keep its preset backend`);
+  }
   params[0] = withPreset(recipe, presetKey, hwProfileId, strategyName, { variantKey, effectivePreset: eff });
-  const result = resolveCommandImpl(dcpOut, ...params.slice(0, 17), params[19] ?? null, eff, inheritsStrategyTp);
+  const result = resolveCommandImpl(dcpOut, ...params.slice(0, 17), params[19] ?? null, eff, inheritsStrategyTp, params[20]);
   if (result && typeof result === "object" && !Array.isArray(result)) {
     if (result.deployType === "pd_cluster" && result.router && eff?.router_port !== undefined) {
       result.router.port = eff.router_port;
@@ -2054,7 +1977,7 @@ export function resolveCommand(...params) {
 
 // `dcpSize` is the user's Decode Context Parallelism pick: null follows the
 // recipe's own default, 1 forces DCP off, N > 1 selects that size.
-function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileId, enabledFeatures, strategies, taxonomy, advancedArgs = [], nodeCount = 1, pdNodes = null, featureModes = {}, kvOffload = null, kvInstances = null, frontend = undefined, pdRouter = null, pdTransport = "http", dcpSize = null, pdConnectorPick = null, preset = null, inheritsStrategyTp) {
+function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileId, enabledFeatures, strategies, taxonomy, advancedArgs = [], nodeCount = 1, pdNodes = null, featureModes = {}, kvOffload = null, kvInstances = null, frontend = undefined, pdRouter = null, pdTransport = "http", dcpSize = null, pdConnectorPick = null, preset = null, inheritsStrategyTp, poolInputs) {
   const presetSelect = preset?.select;
   const variant = recipe.variants?.[variantKey] || recipe.variants?.default || {};
   enabledFeatures = (enabledFeatures || []).filter((key) => isFeatureAllowedForVariant(variant, key));
@@ -2062,6 +1985,13 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
   const internalMultiNodeDp = nodeCount > 1 && preset?.strategy === strategyName
     && preset.data_parallel_lb === "internal" && ["multi_node_dep", "multi_node_tp_dp"].includes(strategyName);
   const hwProfile = taxonomy.hardware_profiles?.[hwProfileId] || {};
+  const poolLaunch = preset?.pd_launch && kvOffload === presetSelect?.kv_offload;
+  if (poolLaunch) validatePoolPreset(preset, hwProfile, recipe.model?.architecture);
+  const singlePool = preset?.single_engine_pool && kvOffload === presetSelect?.kv_offload;
+  if (singlePool) {
+    validateSingleEnginePool(preset, hwProfile);
+    frontend = "python";
+  }
   const gen = normalizeGeneration(hwProfile.generation || hwProfile.gpu_generation);
   const gpuCount = typeof hwProfile.gpu_count === "number" ? hwProfile.gpu_count : 1;
   const sharedNode = strategy.deploy_type === "pd_cluster" && preset?.shared_node === true;
@@ -2156,7 +2086,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
   const externalDp = strategy[routerKey]?.data_parallel_lb === "external";
   const prefillPcp = pdRoleValue(recipe, "prefill", "pcp", hwProfile, hwProfileId)
     ?? parallelSizeForHardware(strategy.prefill?.pcp, hwProfile, hwProfileId) ?? 1;
-  const pdHasPcp = strategy.deploy_type === "pd_cluster" && prefillPcp > 1;
+  const pdHasPcp = !poolLaunch && strategy.deploy_type === "pd_cluster" && prefillPcp > 1;
   const deployment = pdHasPcp && pdPcpDeployment(recipe, hwProfile, hwProfileId, presetSelect);
   const ascendPdPcp = deployment?.router === "ascend";
   const nativePdPcp = pdHasPcp && !ascendPdPcp;
@@ -2171,6 +2101,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
   // One pool topology drives the node command, router endpoints and connector
   // metadata. Presets mount their role TP/PP here, before any of those consume it.
   const roleMeta = (role) => {
+    if (poolLaunch) return poolRoleMeta(preset, role, pdNodes?.[role]?.rank);
     const raw = pdNodes?.[role];
     const selected = typeof raw === "number" ? { nodes: raw } : raw || {};
     const presetRole = preset?.roles?.[role];
@@ -2272,7 +2203,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
   // same way in both, then behind all four gates (strategy, recipe opt-in,
   // brand, install path) and shared by args/env/companion emission.
   const kvOptHw = resolveKvOffloadOption(taxonomy?.kv_offload?.[kvOffload], hwProfile, hwProfileId);
-  const kvOpt = kvOptHw
+  const kvOpt = kvOptHw && !kvOptHw.requires_pool_preset
     && isKvOffloadAllowedForStrategy(kvOptHw, strategyName, strategy)
     && isKvOffloadSupportedForRecipe(kvOptHw, kvOffload, recipe)
     && isKvOffloadBrandSupported(kvOptHw, hwProfile, hwProfileId)
@@ -2309,6 +2240,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
   // distinct per-role defaults, e.g. a DCP4 NIXL producer and DCP1 consumer.
   let dcpState;
   function getDcp() {
+    if (poolLaunch) return null;
     if (dcpState !== undefined) return dcpState;
     const sizes = dcpSizesFor(recipe, hwProfile, hwProfileId);
     if (!sizes.length) return (dcpState = null);
@@ -2323,11 +2255,12 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
       const tp = tps[i], pcp = pcps[i];
       if (ascendPdPcp && raws.some((args) => transferConnectorOf(args) === "MooncakeHybridConnector")) return false;
       if (matchTp && size !== tp) return false;
-      if (pcp === 1) return tp % size === 0;
+      if (!supportsDcpSize(tp, pcp, size)) return false;
+      if (pcp === 1) return true;
       const backend = lastFlagValue(raws[i], "--dcp-comm-backend") ?? recipe.decode_context_parallel.comm_backend;
       if ((nativePcp > 1 || nativePdPcp) && backend && backend !== "ag_rs") return false;
       if (nativePdPcp) return tp === 1 && size === pcp;
-      return size === pcp || size === tp * pcp;
+      return true;
     }
     const allowed = sizes.filter((n) => tps.every((_, i) => allowsDcp(n, i)));
     const defaults = raws.map((args, i) => {
@@ -2355,9 +2288,9 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
   // zero-based node index that feeds --node-rank (TP/TEP/PP) or the
   // --data-parallel-start-rank offset (DEP). Defaults to 1, the first follower,
   // so existing two-node callers are unchanged.
-  function buildArgsRaw(roleOverride, nodeRole, nodeRank = 1) {
+  function buildArgsRaw(roleOverride, nodeRole, nodeRank = 1, poolProcess) {
     const mpRank = nodeRole === "worker" ? Math.max(1, nodeRank) : 0;
-    const args = [];
+    let args = [];
 
     // Order:
     // 1. base_args         (trust-remote-code, required flags)
@@ -2394,7 +2327,8 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
         args.push(...strategyArgs);
       }
     } else if (roleOverride) {
-      if (strategy[roleOverride]?.vllm_args) args.push(...strategy[roleOverride].vllm_args);
+      const roleArgs = strategy[roleOverride]?.vllm_args;
+      if (roleArgs) args.push(...(poolProcess?.headless && poolProcess.http_port == null ? stripArgs(roleArgs, ["--port"]) : roleArgs));
       const transfer = pdConnector?.[roleOverride]?.config;
       if (transfer) args.push("--kv-transfer-config", JSON.stringify(transfer));
     }
@@ -2450,6 +2384,8 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
       args.push("--node-rank", String(mpRank));
       args.push("--master-addr", mpMasterAddr);
       if (mpRank > 0) args.push("--headless");
+    } else if (poolProcess) {
+      args.push(...poolProcessFlags(preset, roleOverride, poolProcess));
     } else if (strategy.deploy_type === "pd_cluster") {
       // PD splits inference across separate prefill and decode pools.
       //
@@ -2619,12 +2555,24 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
       const featArgs = featHo?.args ?? feat.args;
       if (featArgs) args.push(...featArgs);
     }
+    // A fixed pool layout can qualify a different scalar for an enabled
+    // feature (e.g. a parser or a per-role speculative configuration).
+    if (poolProcess) args.push(...(preset.args || []), ...(preset.roles[roleOverride].args || []), ...(poolProcess.args || []));
 
     // 8. Composing KV offload (taxonomy.kv_offload.<key>) — the option's
     //    --kv-transfer-config is appended last so it wins the last-wins
     //    dedupe over any earlier occurrence. `kvOpt` is pre-gated above.
     if (kvOpt && strategy.deploy_type !== "pd_cluster") {
       args.push(...(kvOpt.args || []));
+    }
+    if (singlePool) {
+      // Canonicalize aliases before the usual preset JSON edits and last-wins
+      // dedupe so a recipe's previous transfer config cannot survive beside it.
+      args = args.flatMap((arg) => {
+        const match = /^--kv[-_]transfer[-_]config(?:=(.*))?$/s.exec(arg);
+        return match ? (match[1] === undefined ? ["--kv-transfer-config"] : ["--kv-transfer-config", match[1]]) : [arg];
+      });
+      args.push("--kv-transfer-config", JSON.stringify(singleEnginePoolConnector(preset)));
     }
     // Mooncake composes the same way on any non-PD serving strategy: the
     // MooncakeStoreConnector config appends after the strategy/feature args
@@ -2654,6 +2602,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
     // Dynamo workers serve no HTTP of their own (the frontend does), so drop
     // flags like --port whichever layer emitted them.
     let out = dynamo?.remove_args?.length ? stripArgs(args, dynamo.remove_args) : args;
+    if (poolProcess) out = normalizePcpArgs(out, ascendPcpRoleFlags);
     // 9. The active preset's `remove_args` / `json_args` (recipe-presets.js),
     //    after every layer so they also reach feature and KV-offload flags
     //    (e.g. num_speculative_tokens inside --speculative-config).
@@ -2721,7 +2670,8 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
         throw new RangeError(`PD ${roleOverride}: --kv-transfer-config must contain a JSON object with a non-empty transfer kv_connector.`);
       }
     }
-    if (roleOverride && strategy.deploy_type === "pd_cluster"
+    if (poolProcess) verifyPoolProcessFlags(preset, roleOverride, poolProcess, parallelArgValues(out));
+    if (!poolProcess && roleOverride && strategy.deploy_type === "pd_cluster"
         && (assignedDevices || externalDp || nativePdPcp || preset?.roles?.[roleOverride]?.tp != null
           || pdRoleValue(recipe, roleOverride, "pp", hwProfile, hwProfileId) != null
           || pdRoleValue(recipe, roleOverride, "pcp", hwProfile, hwProfileId) != null)) {
@@ -2844,8 +2794,8 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
     }
 
     // Default visibility on dedicated nodes and in the legacy co-located
-    // layout. Assigned device lists are checked after the final env layer.
-    if (pool && !sharedNode) {
+    // layout. Explicit masks are applied after the final env layer.
+    if (pool && !sharedNode && !poolLaunch) {
       const { nodes: rolePoolNodes, devices } = pool;
       if (rolePoolNodes >= 1) {
         if (!devices) {
@@ -2951,7 +2901,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
     // `vllm serve` per node), so for a non-zero DEP rank point those values at
     // NODE_{rank+1} to match that physical node. TP followers run --headless
     // with no side channel, so their host stays pinned to the head (NODE_1).
-    if (strategy.deploy_type === "pd_cluster" && roleOverride) {
+    if (!poolLaunch && strategy.deploy_type === "pd_cluster" && roleOverride) {
       const raw = pdNodes ? pdNodes[roleOverride] : undefined;
       const pdRoleObj =
         typeof raw === "number" ? { nodes: raw }
@@ -2975,8 +2925,8 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
       }
     }
 
-    if (smgGrpc || ascend) {
-      // The SMG-compatible gRPC servicer only runs on the Python frontend.
+    if (smgGrpc || ascend || singlePool) {
+      // gRPC and the qualified Ascend pool launches use the Python frontend.
       env.VLLM_USE_RUST_FRONTEND = "0";
     } else {
       Object.assign(env, taxonomy.frontends?.[resolveFrontend(recipe, frontend, taxonomy, variant)]?.env);
@@ -3055,6 +3005,15 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
 
   const deployType = strategy.deploy_type || "single_node";
 
+  if (poolLaunch) {
+    if (!ascend || pdConnectorSel !== "mooncake_ascend")
+      throw new RangeError("pd_launch requires Ascend PD and the Mooncake transfer connector");
+    if (dcpSize != null && dcpSize !== poolRoleMeta(preset, "decode").dcp)
+      throw new RangeError("pd_launch: DCP conflicts with the fixed decode role");
+    return renderAscendPoolLaunch({ preset, pdNodes, poolInputs, architecture: recipe.model?.architecture, proxy: ascend, selectedConnector: pdConnectorSel,
+      build: (role, poolProcess) => ({ argv: formatArgv(buildArgsRaw(role, null, 0, poolProcess)), env: { ...buildEnv(role), ...poolProcess.env } }),
+    });
+  }
   if (deployType === "pd_cluster") {
     const pMeta = roleMeta("prefill");
     const dMeta = roleMeta("decode");
@@ -3551,9 +3510,8 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
   return {
     deployType,
     ...nativeTopology(singleArgs),
-    command: formatCommand(singleArgs),
-    argv: formatArgv(singleArgs),
-    env,
+    ...(singlePool ? renderSingleEnginePool(preset, formatArgv(singleArgs), env, poolInputs)
+      : { command: formatCommand(singleArgs), argv: formatArgv(singleArgs), env }),
     // Its last line ends with `&&`, so `<setup>` + newline + `<command>` stops
     // before vllm serve when the setup fails (e.g. setvars.sh finds fewer QAT
     // devices than TP_SIZE). kvOffloadOptionErrors keeps that line a command.

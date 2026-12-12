@@ -322,10 +322,69 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
       presets: (() => {
         const jsonArgs = keyed({ pattern: "^--" }, { type: "object" }, "edits to JSON-valued flags: keys to set, null deletes");
         const delta = { args: strings, env: envMap, remove_args: { type: "array", items: { type: "string", pattern: "^--" } }, json_args: jsonArgs };
+        const id = { type: "string", pattern: "^[a-z][a-z0-9_]*$" };
+        const ids = { type: "array", minItems: 1, uniqueItems: true, items: id };
+        const port = { type: "integer", minimum: 1, maximum: 65535 };
+        const poolProcess = obj({
+          id, host: id,
+          group: id, node_rank: { type: "integer", minimum: 0 }, headless: { type: "boolean" },
+          args: strings, env: envMap,
+          devices: { type: "array", minItems: 1, uniqueItems: true, items: { type: "integer", minimum: 0 } },
+          dp_start: { type: "integer", minimum: 0 }, local_dp: { type: "integer", minimum: 1 },
+          http_port: port, kv_port: { anyOf: [port, { type: "string", pattern: "^[0-9]{1,5}$" }] },
+          http_ports: { type: "array", minItems: 1, uniqueItems: true, items: port },
+          lookup_id: { anyOf: [{ type: "integer", minimum: 0 }, { type: "string", pattern: "^[A-Za-z0-9_.-]+$" }] },
+        }, { required: ["id", "host", "devices", "dp_start", "local_dp"] });
+        const stage = obj({
+          start: ids,
+          wait: { anyOf: [
+            { const: "http_ready" },
+            obj({ http_ready: ids }, { required: ["http_ready"] }),
+            obj({ process: id, log_contains: { type: "string", minLength: 1 } }, { required: ["process", "log_contains"] }),
+          ] },
+        });
+        // Pool step ids may contain hyphens; host ids may not.
+        const stepId = { type: "string", pattern: "^[a-z][a-z0-9_-]*$" };
+        const pdLaunch = obj({
+          hosts: ids,
+          setup_url: { type: "string", pattern: "^https://[^\\s<>]+$", description: "Pool prerequisites in the model's deployment guide" },
+          memcache_storage: { enum: ["ssd", "dram"] },
+          memcache_client_only: { type: "boolean", description: "Require zero capacity in embedded Memcache clients served by standalone providers" },
+          model_path: { type: "string", minLength: 1, description: "Prepared model location inside the serving container" },
+          unset_env: { type: "array", uniqueItems: true, items: { type: "string", pattern: "^[A-Za-z_][A-Za-z0-9_]*$" } },
+          container: obj({
+            host_prep: { type: "string", description: "Run on the host before docker run" },
+            reuse_host_prep: { type: "string", description: "Read-only host checks when connecting to an existing Memcache pool" },
+            note: { type: "string" },
+            name: { type: "string", minLength: 1 },
+            shm_size: { type: "string", pattern: "^[0-9]+[kKmMgG]?[bB]?$" },
+            ipc: { const: "host" },
+            volumes: { ...strings, description: "Extra -v mounts beyond the hardware defaults" },
+            devices: { ...strings, description: "Extra --device mappings, such as a dedicated SSD" },
+            passthrough_env: { type: "array", uniqueItems: true, items: { type: "string", pattern: "^[A-Za-z_][A-Za-z0-9_]*$" } },
+          }, { description: "One container per host before any other step" }),
+          pool_config: { type: "array", minItems: 1, items: obj({
+            id: stepId, label: { type: "string" },
+            roles: { type: "array", minItems: 1, uniqueItems: true, items: { enum: ["prefill", "decode"] } },
+            path: { type: "string", minLength: 1 }, default: { type: "string", minLength: 1 }, note: { type: "string" },
+            content: { type: ["object", "array"] }, text: { type: "string" },
+            memcache_template: { enum: ["mmc-meta.conf", "mmc-local.conf", false], description: "Image INI template to override, or false when text supplies the complete Memcache configuration" },
+          }, { required: ["id", "path"] }) },
+          pool_service: { type: "array", minItems: 1, items: obj({
+            id: stepId, label: { type: "string" }, host: id, description: { type: "string" }, note: { type: "string" },
+            command: { type: "string", minLength: 1 },
+            memcache_config: stepId, memcache_storage: { enum: ["dram", "ssd"] },
+            ready_when: { type: "string", minLength: 1 },
+          }, { required: ["id", "host", "command"] }) },
+          proxy: obj({ host: id, bind: { type: "string", minLength: 1 }, mode: { enum: ["standard", "layerwise"] }, args: strings }, { required: ["host"] }),
+          stages: { type: "array", minItems: 1, items: { ...stage, minProperties: 1 } },
+        }, { required: ["hosts", "proxy"] });
         const role = obj({ ...delta, nodes: { type: "integer", minimum: 1 }, parallelism: pdMode,
+          processes: { type: "array", minItems: 1, items: poolProcess }, rank_arg: { enum: ["rank", "start_rank"] },
           data_parallel_lb: pdDpLb,
           devices: { type: "array", minItems: 1, uniqueItems: true, items: { type: "integer", minimum: 0 } },
-          tp: { type: "integer", minimum: 1 }, pp: { type: "integer", minimum: 1 }, pcp: { type: "integer", minimum: 1 } });
+          tp: { type: "integer", minimum: 1 }, pp: { type: "integer", minimum: 1 }, pcp: { type: "integer", minimum: 1 },
+          dcp: { type: "integer", minimum: 1 } });
         const roles = obj({ prefill: role, decode: role });
         const select = obj({
           nodes: { type: "integer", minimum: 1 },
@@ -352,6 +411,8 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
           minProperties: 1,
         }, "single_node_* presets: replace a companion's command / description, or add env exports (null drops an inherited one)");
         const point = obj({
+          pd_launch: obj(Object.fromEntries(["memcache_storage", "container", "pool_config", "pool_service"]
+            .map((field) => [field, pdLaunch.properties[field]])), { minProperties: 1 }),
           shared_node: { type: "boolean" },
           router_port: routerPort,
           label: { type: "string" },
@@ -368,6 +429,13 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
         }, { required: ["label"] });
         return keyed({ pattern: "^[a-z0-9][a-z0-9_]*$" }, obj({
           label: { type: "string" },
+          pd_launch: pdLaunch,
+          single_engine_pool: obj({
+            setup_url: pdLaunch.properties.setup_url,
+            memcache_storage: pdLaunch.properties.memcache_storage,
+            extra_config: { type: "object", properties: { use_layerwise: { type: "boolean" } },
+              propertyNames: { not: { const: "backend" } } },
+          }),
           hardware: gpuId,
           strategy: strategyId,
           data_parallel_lb: { const: "internal" },
