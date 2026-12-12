@@ -2343,11 +2343,21 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
   }
   dcpOut.get = getDcp;
   function buildArgs(roleOverride, nodeRole, nodeRank = 1) {
-    const args = buildArgsRaw(roleOverride, nodeRole, nodeRank);
+    let args = buildArgsRaw(roleOverride, nodeRole, nodeRank);
     const dcp = getDcp();
-    if (!dcp) return args;
-    const size = dcp.selected ?? dcp.roleDefaults[roleOverride];
-    return applyDcpSize(args, size, recipe.decode_context_parallel.comm_backend);
+    if (dcp) {
+      const size = dcp.selected ?? dcp.roleDefaults[roleOverride];
+      args = applyDcpSize(args, size, recipe.decode_context_parallel.comm_backend);
+    }
+    const activeFrontend = (smgGrpc || ascend)
+      ? FALLBACK_FRONTEND
+      : resolveFrontend(recipe, frontend, taxonomy, variant);
+    if (activeFrontend === "rust") {
+      // The Rust frontend ignores --enable-auto-tool-choice (auto tool choice
+      // is already the default when tools are supplied) and emits a warning.
+      args = stripArgs(args, ["--enable-auto-tool-choice"]);
+    }
+    return args;
   }
 
   // Helper to merge args. `nodeRole` selects the multi-node shape ("head" =
