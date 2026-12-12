@@ -73,6 +73,7 @@ function serveSection(r) {
       for (const step of config) {
         const view = poolConfigView(step);
         out.push("", `### Pool config: ${step.label} on ${step.host}`, "",
+          ...(step.warning ? [`**${step.warning}**`, ""] : []),
           view.description, "", fence(view.text, view.language));
         if (step.memcache_template) out.push("", `<details><summary>${view.helper} (optional)</summary>`,
           "", fence(step.command), "", "</details>");
