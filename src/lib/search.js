@@ -22,6 +22,7 @@ const RECIPE_KEYS = [
       const synonyms = [
         ...(verified.some((k) => k === "trillium" || k === "ironwood") ? ["tpu"] : []),
         ...(verified.some((k) => k === "xeon6" || k === "xeon5") ? ["intel", "xeon", "cpu", "x86"] : []),
+        ...(verified.some((k) => k === "turin" || k === "venice") ? ["amd", "epyc", "zen", "cpu", "x86"] : []),
       ];
       return [...verified, ...synonyms].map(strip).join(" ");
     },
