@@ -1,6 +1,29 @@
 // These scripts run inside the selected image, where the SDK and site INIs live.
 // Paths and overrides are passed as argv, outside the quoted Python heredoc.
-export const createMemcacheConfig = String.raw`import os, re, sys, tempfile
+// Check the merged template before publishing a new DRAM file. Existing
+// pools use the same rules on the actual LocalService file at startup.
+export function memoryConfigCheck(storage) {
+  // max.dram.size is a ceiling, not the capacity contributed by a client.
+  const client = String.raw`    for kind in ("dram", "hbm"):
+        capacity = "ock.mmc.local_service." + kind + ".size"
+        entries = [line for line in lines if re.match(r"\s*" + re.escape(capacity) + r"(?=[\s:=]|$)", line, re.IGNORECASE)]
+        zero = r"\s*" + re.escape(capacity) + r"\s*=\s*0+(?:\.0+)?(?:B|KB|MB|GB|TB)?\s*"
+        if (kind == "dram" or entries) and (len(entries) != 1 or not re.fullmatch(zero, entries[0])):
+            sys.exit(f"{path}: a client-only LocalService requires zero {capacity}")
+`;
+  return String.raw`def check_memory_config(path, lines):
+    key = "ock.mmc.local_service.storage.enabled"
+    setting = re.compile(r"\s*" + re.escape(key) + r"(?=[\s:=]|$)", re.IGNORECASE)
+    safe = re.compile(r"\s*" + re.escape(key) + r"\s*=\s*false\s*")
+    entries = [line for line in lines if setting.match(line)]
+    if entries and (len(entries) != 1 or not safe.fullmatch(entries[0])):
+        sys.exit(f"{path}: DRAM-only mode requires '{key} = false' or its omission (SDK default)")
+` + (storage === "client" ? client : "");
+}
+
+export function createMemcacheConfig(storage) {
+  const validate = storage ? memoryConfigCheck(storage) + "check_memory_config(target, lines)\n" : "";
+  return String.raw`import os, re, sys, tempfile
 from importlib.util import find_spec
 from pathlib import Path
 
@@ -36,12 +59,13 @@ for i, line in enumerate(lines):
 if lines and not lines[-1].endswith("\n"):
     lines[-1] += "\n"
 lines.extend(f"{key} = {value}\n" for key, value in updates.items() if key not in seen)
-target.parent.mkdir(parents=True, exist_ok=True)
+${validate}target.parent.mkdir(parents=True, exist_ok=True)
 with tempfile.NamedTemporaryFile(mode="w", newline="", dir=target.parent) as ready:
     ready.writelines(lines)
     ready.flush()
     os.link(ready.name, target)  # publish only a complete file, never replace an existing one
 print(f"Created {target}")`;
+}
 
 export const checkMemcacheEndpoints = `import socket, sys
 from pathlib import Path

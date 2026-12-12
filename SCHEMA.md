@@ -929,9 +929,12 @@ existing defaults.
   library path, use `${VAR:+:${VAR}}` or `${VAR:+:$VAR}`. To prepend it
   before another directory, use `${VAR:+$VAR:}`. These forms also work under
   `set -u`. Paths entered in the builder are treated as literal values.
-- Memcache defaults to `pd_launch.memcache_storage: ssd`. Before starting a
-  Store worker, Recipes checks all LocalService files used by Store workers
-  on that host. Each SSD configuration must contain exactly one explicit
+- Memcache defaults to `pd_launch.memcache_storage: ssd`. When creating a DRAM
+  pool, Pool Config validates each host's merged LocalService settings before
+  writing the file. Prefill and Decode then use `MMC_LOCAL_CONFIG_PATH` directly.
+  Use the same path in both steps. For existing pools, files outside Pool Config
+  and all SSD files, Recipes checks the host's files again at worker startup.
+  Each SSD configuration must contain exactly one explicit
   `ubsio.standalone.force_new_disk=false`. Choose `dram` only for memory-only
   engine LocalService configurations. Its check only requires
   `ock.mmc.local_service.storage.enabled` to be absent (the SDK defaults it
@@ -981,8 +984,8 @@ proxy steps are shown.
   `command` on one declared `host`. Use `ready_when` to show the expected readiness signal.
   For a standalone Memcache LocalService, set `memcache_config` to the ID of a pool configuration on that host
   and `memcache_storage` to `dram` or `ssd`. The command checks and exports that file as `MMC_LOCAL_CONFIG_PATH`.
-  Worker preflight checks both the embedded client's file and every standalone provider file on the same host
-  using the storage tier of each service. Existing-pool checks include provider endpoints and readiness instructions.
+  The storage rules apply separately to the embedded client and each standalone provider on the same host.
+  Existing-pool checks include provider endpoints and readiness instructions.
   Set `pd_launch.memcache_client_only: true` with `memcache_storage: dram` when embedded clients must contribute
   zero capacity. This requires an explicit zero DRAM size (for example `0`, `0GB`, or `0.0GB`)
   and, when present, zero HBM size. Limits such as
@@ -991,7 +994,7 @@ proxy steps are shown.
   `pd_launch` to offer DRAM and SSD setups for the same topology. Container properties merge. Lists are replaced.
 
 Select the host, file, service or process when a step has several. Copy
-includes the environment, the read-only configuration check and the displayed
+includes the environment, any required read-only configuration checks and the displayed
 command. Markdown and the JSON `pd_launch.steps` list the same commands.
 
 The JSON rendering includes `pd_launch` and per-role

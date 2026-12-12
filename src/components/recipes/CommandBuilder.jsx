@@ -4232,9 +4232,9 @@ function CommandNote({ note }) {
   );
 }
 
-function PoolStartupCheck({ command }) {
+function PoolStartupCheck({ command, hasCheck = true }) {
   return <details className="px-4 pt-2 text-[11px] text-[var(--command-fg)]/70">
-    <summary className="cursor-pointer">Environment and read-only config check (included in Copy)</summary>
+    <summary className="cursor-pointer">Environment{hasCheck && " and read-only config check"} (included in Copy)</summary>
     <pre className="mt-2 overflow-x-auto font-mono"><ShellCode>{command}</ShellCode></pre>
   </details>;
 }
@@ -4929,7 +4929,9 @@ function PdClusterBlock({ result, verifyCmd, benchCmd, statusHeader, onRankChang
           <ShellCode>{prelude}</ShellCode>
         </pre>
       )}
-      {worker?.preflight_command && <PoolStartupCheck key={worker.id} command={worker.preflight_command} />}
+      {worker?.preflight_command && <PoolStartupCheck key={worker.id} command={worker.preflight_command}
+        hasCheck={!!worker.env.MOONCAKE_CONFIG_PATH || (!!worker.env.MMC_LOCAL_CONFIG_PATH &&
+          layout.preflight.some((check) => check.host === worker.host))} />}
       <CommandBody command={worker?.launch_command || worker?.command || active.command} />
       {!!active.waits?.length && (
         <div className="px-4 pb-3 text-[11px] text-[var(--command-fg)]/70 font-mono leading-snug">

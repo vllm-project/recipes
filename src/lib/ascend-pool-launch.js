@@ -1,7 +1,7 @@
 import { layerwisePush, poolConnector, reservePoolConnector } from "./ascend-pool-connectors.js";
 import { ASCEND_HOST_MOUNTS, ascendDockerFlags } from "./ascend-docker.js";
 import { isEnvPassthrough } from "./env-format.js";
-import { createMemcacheConfig, checkMemcacheEndpoints } from "./ascend-memcache-config.js";
+import { createMemcacheConfig, memoryConfigCheck, checkMemcacheEndpoints } from "./ascend-memcache-config.js";
 import { supportsDcpSize } from "./context-parallel.js";
 // A process starts one command in a prepared container. Multiple commands
 // can participate in one model-parallel group or serve separate DP ranks.
@@ -177,7 +177,10 @@ function configPathVariable(path) {
 }
 
 function poolEnvExport(name, value, bindings) {
-  if (isEnvPassthrough(name, value) && !Object.hasOwn(bindings, name)) return "export " + name;
+  if (isEnvPassthrough(name, value) && !Object.hasOwn(bindings, name)) {
+    if (name === "MMC_LOCAL_CONFIG_PATH") return 'export MMC_LOCAL_CONFIG_PATH="${MMC_LOCAL_CONFIG_PATH:?Set the LocalService config path}"';
+    return "export " + name;
+  }
   return "export " + name + "=" + template(value, bindings, true);
 }
 
@@ -249,12 +252,12 @@ function memcacheOverrides(entry) {
   return overrides;
 }
 
-function memcacheTemplateCommand(entry, vars, path) {
+function memcacheTemplateCommand(entry, vars, path, storage) {
   const overrides = memcacheOverrides(entry);
   const args = [...overrides].map(([key, value]) => template(key + "=" + value, vars, true));
   return [
     ...(overrides.has("ubsio.standalone.force_new_disk") ? ["# Complete first-time SSD initialization in the model tutorial before starting workers."] : []),
-    "python3 - " + [path, entry.memcache_template || "-", ...args].join(" \\\n  ") + " <<'PY'", createMemcacheConfig, "PY"];
+    "python3 - " + [path, entry.memcache_template || "-", ...args].join(" \\\n  ") + " <<'PY'", createMemcacheConfig(storage), "PY"];
 }
 
 // Authored commands retain their quoting and shell syntax. Pass site values as
@@ -288,7 +291,7 @@ function jsonConfigWriter(body, vars, path) {
   return writer + " > " + path + " <<'JSON'\n" + (args.length ? format : format.replaceAll("%%", "%")) + "\nJSON";
 }
 
-function poolConfigCommand(entry, body, vars, path, pathVariable, memcacheMode, defaults) {
+function poolConfigCommand(entry, body, vars, path, pathVariable, storage, defaults) {
   const bound = (name) => Object.hasOwn(vars, name);
   const required = unique([...requiredVariables(entry.path), ...requiredVariables(body)]);
   return [
@@ -298,7 +301,7 @@ function poolConfigCommand(entry, body, vars, path, pathVariable, memcacheMode, 
       ? [': "${' + pathVariable + ':?Export this path or set it in the Endpoints panel before pasting}"'] : []),
     ...required.filter((name) => !bound(name) && name !== pathVariable)
       .map((name) => ': "${' + name + ':?Set this value in the Endpoints panel or export it before pasting}"'),
-    ...(memcacheMode === "new" ? memcacheTemplateCommand(entry, vars, path) : [
+    ...(entry.memcache_template !== undefined ? memcacheTemplateCommand(entry, vars, path, storage) : [
       'mkdir -p "$(dirname ' + path + ')"',
       entry.content != null ? jsonConfigWriter(body, vars, path) : "printf '%s\\n' " + template(body, vars, true) + " > " + path,
     ]),
@@ -649,21 +652,6 @@ for filename in dict.fromkeys(sys.argv[1:]):
     if len(entries) != 1 or not safe.fullmatch(entries[0]):
         sys.exit(f"{path}: existing pool requires exactly one explicit '{key} = false'")
 `;
-// Match the SDK's default (SSD disabled). Leave other settings to the SDK;
-// selecting DRAM must not bypass the SSD reuse guard for a disk-backed file.
-const dramGuard = String.raw`import re, sys
-from pathlib import Path
-key = "ock.mmc.local_service.storage.enabled"
-setting = re.compile(r"\s*" + re.escape(key) + r"(?=[\s:=]|$)", re.IGNORECASE)
-safe = re.compile(r"\s*" + re.escape(key) + r"\s*=\s*false\s*")
-for filename in dict.fromkeys(sys.argv[1:]):
-    path = Path(filename)
-    with path.open() as config:
-        lines = list(config)
-    entries = [line for line in lines if setting.match(line)]
-    if entries and (len(entries) != 1 or not safe.fullmatch(entries[0])):
-        sys.exit(f"{path}: DRAM-only mode requires '{key} = false' or its omission (SDK default)")
-`;
 const supervisor = `import os, signal, subprocess, sys, time
 workers = []
 stopping = None
@@ -708,16 +696,13 @@ finally:
         worker.wait()`;
 
 function makeCheck(paths, bindings, storage) {
-  // Append to the DRAM guard's loop so every embedded client is checked. The
-  // SDK's max.dram.size is a ceiling and may be nonzero on zero-capacity clients.
-  const clientGuard = dramGuard + String.raw`    for kind in ("dram", "hbm"):
-        capacity = "ock.mmc.local_service." + kind + ".size"
-        entries = [line for line in lines if re.match(r"\s*" + re.escape(capacity) + r"(?=[\s:=]|$)", line, re.IGNORECASE)]
-        zero = r"\s*" + re.escape(capacity) + r"\s*=\s*0+(?:\.0+)?(?:B|KB|MB|GB|TB)?\s*"
-        if (kind == "dram" or entries) and (len(entries) != 1 or not re.fullmatch(zero, entries[0])):
-            sys.exit(f"{path}: a client-only LocalService requires zero {capacity}")
-`;
-  const guard = { client: clientGuard, dram: dramGuard, ssd: ssdGuard }[storage || "ssd"];
+  const guard = storage === "dram" || storage === "client" ? `import re, sys
+from pathlib import Path
+${memoryConfigCheck(storage)}for filename in dict.fromkeys(sys.argv[1:]):
+    path = Path(filename)
+    with path.open() as config:
+        check_memory_config(path, list(config))
+` : ssdGuard;
   return "python3 - " + unique(paths).map((p) => template(p, bindings, true)).join(" ") + " <<'PY'\n" + guard + "PY";
 }
 
@@ -873,10 +858,10 @@ export function renderAscendPoolLaunch({ preset, pdNodes, poolInputs = {}, build
     return names.filter((name) => defaults.has(name) && !Object.hasOwn(vars, name))
       .map((name) => "export " + name + '="${' + name + ":-" + defaults.get(name) + '}"');
   }
-  const workers = [], localFiles = new Map(layout.hosts.map((host) => [host, new Map()]));
+  const workers = [], pendingChecks = new Map(layout.hosts.map((host) => [host, new Map()]));
   function addLocalFile(host, path, storage = "ssd") {
     collectSiteFields(host, [path]);
-    const files = localFiles.get(host);
+    const files = pendingChecks.get(host);
     const destination = template(path, hostBindings.get(host), true);
     if (files.has(destination) && files.get(destination).storage !== storage) fail("conflicting Memcache storage modes on " + host + " at " + destination);
     files.set(destination, { path, storage });
@@ -919,31 +904,18 @@ export function renderAscendPoolLaunch({ preset, pdNodes, poolInputs = {}, build
     providers.set(service.id, config.path);
     addLocalFile(service.host, config.path, service.memcache_storage);
   }
-  const preflight = [], hostChecks = new Map();
-  for (const [host, files] of localFiles) {
-    if (!files.size) continue;
-    const vars = hostBindings.get(host);
-    const checks = [];
-    for (const tier of ["client", "dram", "ssd"]) {
-      const paths = [...files.values()].filter((file) => file.storage === tier).map((file) => file.path);
-      if (paths.length) checks.push(makeCheck(paths, vars, tier));
-    }
-    hostChecks.set(host, checks.join("\n"));
-    const paths = [...files.values()].map((file) => file.path);
-    const script = ["set -eu", ...pathDefaultExports(host, paths), hostChecks.get(host)].join("\n");
-    preflight.push({ host, paths: paths.map((path) => template(path, vars)), command: script, argv: ["bash","-c",script] });
-  }
   // Steps before the workers. Unbound `$VAR` references stay in the command
   // for the Endpoints panel or the pasting shell to supply.
   const steps = {};
   if (layout.container) {
     const spec = layout.container;
     const hostPrep = poolMode === "existing" ? spec.reuse_host_prep : spec.host_prep;
-    steps.container = { note: spec.note || "", shm_size: spec.shm_size, ipc: spec.ipc, name: spec.name,
+    const options = Object.fromEntries(["shm_size", "ipc", "name"].filter((key) => spec[key] != null).map((key) => [key, spec[key]]));
+    steps.container = { note: spec.note || "", ...options,
       hosts: layout.hosts.map((host) => {
         const vars = hostBindings.get(host);
         collectSiteFields(host, [hostPrep, ...(spec.volumes || []), ...(spec.devices || [])]);
-        return { host, shm_size: spec.shm_size, ipc: spec.ipc, name: spec.name,
+        return { host, ...options,
           npu_ids: unique(workers.filter((worker) => worker.host === host).flatMap((worker) => worker.devices)).sort((a, b) => a - b),
           host_prep: bindShellCommand((hostPrep || "").trim(), vars),
           volumes: (spec.volumes || []).map((volume) => template(volume, vars, true)),
@@ -956,6 +928,10 @@ export function renderAscendPoolLaunch({ preset, pdNodes, poolInputs = {}, build
       }) };
   }
   steps.config = [];
+  // A DRAM client can still use a standalone SSD provider. Keep that pool's
+  // checks at startup, including the client's zero-capacity requirement.
+  const newDram = poolMode === "new" && layout.memcache_storage === "dram" &&
+    !layout.pool_service?.some((service) => service.memcache_storage === "ssd");
   const hostFiles = new Map(layout.hosts.map((host) => [host, new Map()]));
   for (const entry of poolMode === "existing" ? [] : layout.pool_config || []) {
     const targets = configHosts(preset, entry);
@@ -975,9 +951,27 @@ export function renderAscendPoolLaunch({ preset, pdNodes, poolInputs = {}, build
         continue;
       }
       files.set(target, { contents, source: entry.memcache_template, fallback: entry.default });
+      // Only the exact file prepared on this host can skip the worker check.
+      const pending = pendingChecks.get(host);
+      const storage = newDram && entry.memcache_template !== "mmc-meta.conf" ? pending.get(target)?.storage : undefined;
+      if (storage) pending.delete(target);
       steps.config.push({ id: entry.id, label: entry.label || entry.id, host, hosts: [host], path, note: entry.note || "",
-        command: poolConfigCommand(entry, body, vars, target, variable, poolMode, pathDefaultExports(host, [entry.path, body])) });
+        command: poolConfigCommand(entry, body, vars, target, variable, storage, pathDefaultExports(host, [entry.path, body])) });
     }
+  }
+  const preflight = [], hostChecks = new Map();
+  for (const [host, files] of pendingChecks) {
+    if (!files.size) continue;
+    const vars = hostBindings.get(host);
+    const checks = [];
+    for (const tier of ["client", "dram", "ssd"]) {
+      const paths = [...files.values()].filter((file) => file.storage === tier).map((file) => file.path);
+      if (paths.length) checks.push(makeCheck(paths, vars, tier));
+    }
+    hostChecks.set(host, checks.join("\n"));
+    const paths = [...files.values()].map((file) => file.path);
+    const script = ["set -eu", ...pathDefaultExports(host, paths), hostChecks.get(host)].join("\n");
+    preflight.push({ host, paths: paths.map((path) => template(path, vars)), command: script, argv: ["bash","-c",script] });
   }
   steps.service = (poolMode === "existing" ? [] : layout.pool_service || []).map((entry) => {
     const vars = hostBindings.get(entry.host);
@@ -995,7 +989,7 @@ export function renderAscendPoolLaunch({ preset, pdNodes, poolInputs = {}, build
     return { id: entry.id, label: entry.label || entry.id, host: entry.host, description, note: entry.note || "", command: lines.join("\n") };
   });
   if (poolMode === "existing") {
-    for (const [host, files] of localFiles) {
+    for (const [host, files] of pendingChecks) {
       if (!files.size) continue;
       const vars = hostBindings.get(host);
       for (const [index, { path: file, storage }] of [...files.values()].entries()) {
@@ -1023,16 +1017,15 @@ export function renderAscendPoolLaunch({ preset, pdNodes, poolInputs = {}, build
         const usesStore = storeWorkers.has(worker.id);
         const workerUnset = usesStore ? storeUnset : unset;
         if (workerUnset.length) lines.push("unset " + workerUnset.join(" "));
-        const checkedPaths = usesStore ? [...localFiles.get(host).values()].map((file) => file.path) : [];
+        const checkedPaths = usesStore ? [...pendingChecks.get(host).values()].map((file) => file.path) : [];
         lines.push(...pathDefaultExports(host, [...Object.values(worker.env), ...checkedPaths]));
         for (const [key, value] of Object.entries(worker.env)) {
           env[key] = template(value, vars);
           lines.push(poolEnvExport(key, value, vars));
         }
-        if (usesStore) {
-          if (backend === "memcache") lines.push(hostChecks.get(host));
-          else lines.push('test -r "$MOONCAKE_CONFIG_PATH" || { echo "Cannot read $MOONCAKE_CONFIG_PATH" >&2; exit 1; }');
-        }
+        if (usesStore && hostChecks.has(host)) lines.push(hostChecks.get(host));
+        if (usesStore && backend === "mooncake")
+          lines.push('test -r "$MOONCAKE_CONFIG_PATH" || { echo "Cannot read $MOONCAKE_CONFIG_PATH" >&2; exit 1; }');
         const preflight_command = lines.join("\n");
         const launch_command = workerLaunchCommand(worker.argv, vars);
         const command = preflight_command + "\n" + launch_command;
@@ -1060,12 +1053,19 @@ export function renderAscendPoolLaunch({ preset, pdNodes, poolInputs = {}, build
   const script = layout.proxy.mode === "layerwise" ? proxy.layerwise_script : proxy.script;
   if (!script) fail("missing proxy script for the selected mode");
   const proxyArgv = ["python", script, "--host", bind, "--port", String(preset.router_port), ...endpointArgs, ...(layout.proxy.args || [])];
+  const pdLaunch = { ...layout, ...(poolMode && { pool_mode: poolMode, can_create_pool: canCreatePool }),
+    backend: preset.select.kv_offload, preflight, inputs, steps };
+  if (poolMode === "existing") {
+    delete pdLaunch.pool_config;
+    delete pdLaunch.pool_service;
+    if (layout.container) {
+      const { host_prep, ...container } = layout.container;
+      if (container.reuse_host_prep) container.host_prep = container.reuse_host_prep;
+      pdLaunch.container = container;
+    }
+  }
   return { deployType: "pd_cluster", nodeCount: layout.hosts.length, pdRouter: "ascend", orchestrator: "ascend-proxy",
     frontendRequired: "python", kvConnector: { selected: selectedConnector, install: [], unavailableReason: null },
-    pdLaunch: { ...layout, ...(poolMode && { pool_mode: poolMode, can_create_pool: canCreatePool }),
-      ...(poolMode === "existing" && { pool_config: undefined, pool_service: undefined,
-        container: layout.container && { ...layout.container, host_prep: layout.container.reuse_host_prep } }),
-      backend: preset.select.kv_offload, preflight, inputs, steps },
-    router: { host: layout.proxy.host, bind: template(bind, bindings), label: proxy.display_name, port: preset.router_port,
+    pdLaunch, router: { host: layout.proxy.host, bind: template(bind, bindings), label: proxy.display_name, port: preset.router_port,
       argv: proxyArgv.map((x) => template(x, bindings)), command: proxyArgv.map((x) => template(x, bindings, true)).join(" ") }, ...result };
 }
