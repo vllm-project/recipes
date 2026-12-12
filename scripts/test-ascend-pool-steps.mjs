@@ -6,6 +6,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { attachPoolContainers, renderAscendPoolLaunch, validateAscendPoolLaunch } from "../src/lib/ascend-pool-launch.js";
 import { dockerMetaForDevices } from "../src/lib/command-synthesis.js";
+import { poolConfigView } from "../src/lib/pool-stage-view.js";
 import { memcachePdPreset } from "./fixtures/ascend-pool.mjs";
 
 const meta = {
@@ -162,6 +163,9 @@ test("pool JSON and text preserve both site bindings and runtime values through 
     if (bindLate) inputs["hosts.pd0.LATE_VALUE"] = late;
     const configs = render(preset, inputs).pdLaunch.steps.config;
     for (const { command } of configs) run(command, { LATE_VALUE: bindLate ? "ignored" : late });
+    const visibleLate = bindLate ? late : "$LATE_VALUE";
+    assert.deepEqual(JSON.parse(configs[0].file_content), { nested: [{ value: "100% " + site + " / " + visibleLate }, true, 3], quote: "\"escaped\"" });
+    assert.equal(configs[1].file_content, "site=" + site + "\nEOF\nruntime=" + visibleLate);
     assert.deepEqual(JSON.parse(read("pool.json")), { nested: [{ value: "100% " + site + " / " + late }, true, 3], quote: "\"escaped\"" });
     assert.equal(read("pool.conf"), "site=" + site + "\nEOF\nruntime=" + late + "\n");
   }
@@ -171,6 +175,11 @@ test("pool config is written once and stops on an unset address", () => {
   const { pdLaunch, prefill } = render(mooncakePreset());
   const [config] = pdLaunch.steps.config;
   assert.deepEqual(config.hosts, ["pd0"]);
+  assert.equal(config.default_path, "/etc/mooncake/mooncake.json");
+  assert.ok(poolConfigView(config).description.includes(config.default_path));
+  const [custom] = render(mooncakePreset(), { MOONCAKE_CONFIG_PATH: "/config/local.json" }).pdLaunch.steps.config;
+  assert.equal(custom.default_path, undefined);
+  assert.ok(poolConfigView(custom).description.includes("/config/local.json"));
   assert.match(config.command, /^set -eu\nexport MOONCAKE_CONFIG_PATH="\$\{MOONCAKE_CONFIG_PATH:-\/etc\/mooncake\/mooncake\.json\}"\n/);
   assert.match(config.command, /: "\$\{HOST_PD0:\?Set this value in the Endpoints panel or export it before pasting\}"\n/);
   // Workers on the same hosts inherit the default path in their own shell.
@@ -212,6 +221,7 @@ test("invalid pool steps name their field", () => {
     [(preset) => { preset.pd_launch.pool_config = [{ id: "x", path: "$X", content: {}, text: "a" }]; }, /exactly one of content or text/],
     [(preset) => { preset.pd_launch.pool_config = [{ id: "x", path: "/etc/x.json", content: {} }]; }, /names its environment variable/],
     [(preset) => { preset.pd_launch.pool_config = [{ id: "x", path: "$X", content: {}, roles: ["router"] }]; }, /unknown role/],
+    [(preset) => { preset.pd_launch.hosts.push("spare"); Object.assign(preset.pd_launch.pool_config[0], { host: "spare", roles: ["decode"] }); }, /host does not serve/],
     [(preset) => { preset.pd_launch.pool_service = [{ id: "x", host: "nowhere", command: "true" }]; }, /undeclared host/],
     [(preset) => { preset.pd_launch.pool_service = [{ id: "x", host: "pd0", command: " " }]; }, /needs a command/],
     [(preset) => { preset.pd_launch.pool_config = [{ id: "Bad", path: "$X", content: {} }]; }, /lowercase id/],

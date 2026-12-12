@@ -7,7 +7,7 @@ import { maxVersion, hardwareInstall, hwPipOverride, isFeatureSupportedOnHardwar
 import { whenMatches } from "./recipe-context.js";
 import { SELECTION_PARAMS, defaultFeaturesFor, synthesizeInstall } from "./recipe-render.js";
 import { envToExports } from "./env-format.js";
-import { poolProcessDescription, poolLaunchGroups } from "./pool-stage-view.js";
+import { poolConfigView, poolProcessDescription, poolLaunchGroups } from "./pool-stage-view.js";
 
 const fence = (code, lang = "bash") => {
   const ticks = /```/.test(code) ? "````" : "```";
@@ -70,8 +70,13 @@ function serveSection(r) {
         ? "Start one container on each host. The remaining steps run inside those containers, in a separate shell for each process."
         : "Use a separate shell for each process in the prepared containers.");
       for (const host of containers) out.push("", `### Container on ${host.host} (on the host)`, "", fence(host.command));
-      for (const step of config) out.push("", `### Pool config: ${step.label} on ${step.host}`, "",
-        "Run inside this host's container.", "", fence(step.command));
+      for (const step of config) {
+        const view = poolConfigView(step);
+        out.push("", `### Pool config: ${step.label} on ${step.host}`, "",
+          view.description, "", fence(view.text, view.language));
+        if (step.memcache_template) out.push("", `<details><summary>${view.helper} (optional)</summary>`,
+          "", fence(step.command), "", "</details>");
+      }
       for (const step of service) out.push("", `### ${step.label} on ${step.host}`, "",
         ...(step.description ? [step.description, ""] : []), fence(step.command));
       for (const { processes, hint, waits } of poolLaunchGroups(r.pd_launch, r.prefill, r.decode, r.router)) {

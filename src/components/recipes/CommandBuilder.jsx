@@ -15,7 +15,7 @@ import { effectivePreset, isAscendPoolOption, matchingPoolPresets, matchingPrese
 import { requestedPoolPreset, resolveSelection } from "@/lib/recipe-render";
 import { copySelectionMarkdown, selectionUrls } from "@/lib/recipe-markdown";
 import { poolClients, resolveClientModelId, resolveClientTarget } from "@/lib/recipe-clients";
-import { poolProcessDescription, poolStageTabs } from "@/lib/pool-stage-view";
+import { poolConfigView, poolProcessDescription, poolStageTabs } from "@/lib/pool-stage-view";
 import { attachPoolContainers } from "@/lib/ascend-pool-launch";
 import { selectPdDecode } from "@/lib/pd-decode-selection";
 import ShellCode from "@/components/recipes/ShellCode";
@@ -4717,6 +4717,7 @@ function PdClusterBlock({ result, verifyCmd, benchCmd, statusHeader, onRankChang
   const containerHost = containerHosts.find((host) => host.host === containerHostId) || containerHosts[0];
   const configKey = (step) => step.host + ":" + step.id;
   const config = poolConfig.find((step) => configKey(step) === configId) || poolConfig[0];
+  const configView = config && poolConfigView(config);
   const service = poolService.find((step) => step.id === serviceId) || poolService[0];
   const [tab, setTab] = useState("");
   const [processId, setProcessId] = useState("");
@@ -4751,8 +4752,8 @@ function PdClusterBlock({ result, verifyCmd, benchCmd, statusHeader, onRankChang
       description: `Run on host ${containerHost.host} before the other steps. The remaining steps run inside this container.`,
     }] : []),
     ...(config ? [{
-      id: "pool_config", label: "Pool Config", command: config.command, env: {},
-      description: `${layout.pool_mode === "existing" ? "Check existing" : "Prepare"} ${config.path} inside the container on ${config.host}.`,
+      id: "pool_config", label: "Pool Config", command: configView.text, env: {},
+      description: configView.description,
     }] : []),
     ...(service ? [{
       id: "pool_service", label: "Pool Service", command: service.command, env: {},
@@ -4906,7 +4907,7 @@ function PdClusterBlock({ result, verifyCmd, benchCmd, statusHeader, onRankChang
       {active.id === "pool_config" && (
         <PoolStepPick label="File" value={configKey(config)} onChange={setConfigId}
           options={poolConfig.map((step) => ({ key: configKey(step), name: step.label + " · " + step.host }))}
-          hint="Run each command on its named host." />
+          hint={configView.helper ? "Copy the contents for each file." : "Run each check on its named host."} />
       )}
       {active.id === "pool_service" && (
         <PoolStepPick label="Service" value={service?.id} onChange={setServiceId}
@@ -4932,7 +4933,16 @@ function PdClusterBlock({ result, verifyCmd, benchCmd, statusHeader, onRankChang
       {worker?.preflight_command && <PoolStartupCheck key={worker.id} command={worker.preflight_command}
         hasCheck={!!worker.env.MOONCAKE_CONFIG_PATH || (!!worker.env.MMC_LOCAL_CONFIG_PATH &&
           layout.preflight.some((check) => check.host === worker.host))} />}
-      <CommandBody command={worker?.launch_command || worker?.command || active.command} />
+      {active.id === "pool_config" && configView.helper ? (
+        <>
+          <pre className="px-4 py-3 text-[13px] text-[var(--command-fg)] font-mono leading-relaxed whitespace-pre overflow-x-auto">{configView.text}</pre>
+          <details key={configKey(config)} className="px-4 pb-3 text-[11px] text-[var(--command-fg)]/70">
+            <summary className="cursor-pointer">{configView.helper} (optional)</summary>
+            <CopyButton text={config.command} className="mt-2" onCopy={onCopy} />
+            <CommandBody command={config.command} />
+          </details>
+        </>
+      ) : <CommandBody command={worker?.launch_command || worker?.command || active.command} />}
       {!!active.waits?.length && (
         <div className="px-4 pb-3 text-[11px] text-[var(--command-fg)]/70 font-mono leading-snug">
           {active.waits.join(" ")}

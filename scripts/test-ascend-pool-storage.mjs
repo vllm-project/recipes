@@ -129,7 +129,8 @@ test("Memcache config defaults follow each host in fresh and reused pool command
     assert.equal(result.status, 0, result.stderr);
   }
   const approved = fs.readFileSync(dir + "/d.conf", "utf8");
-  const unsafe = approved.replace(force + " = false", force + " = true");
+  assert.equal(approved, text + "\n");
+  const unsafe = approved.replace(force + "=false", force + " = true");
   fs.writeFileSync(dir + "/d.conf", unsafe);
   assert.notEqual(freshShell(reused.decode.command).status, 0);
   assert.equal(fs.readFileSync(dir + "/d.conf", "utf8"), unsafe);
@@ -162,6 +163,27 @@ test("new Memcache configs preserve the image template and never replace a perso
   assert.match(pdLaunch.steps.service[0].command, /start-meta-service/);
 });
 
+test("complete Memcache INIs preserve overlay comments, formatting and custom keys without interpreting site input", (t) => {
+  const { dir, run } = environment(t);
+  const preset = presetFor("dram", true);
+  const text = ["# Site settings", "  sdk.custom-key  = $VALUE", "", "; components", storage + "=false"].join("\n");
+  preset.pd_launch.pool_config = [{ id: "local", path: "$MEMCACHE_CONFIG_DIR/mmc-local.conf", memcache_template: false, text }];
+  const value = "region's \"$HOME\" %s `name`";
+  const config = (inputs) => render(dir, preset, { pool_mode: "new", ...inputs }).pdLaunch.steps.config[0];
+  const step = config({ VALUE: value });
+  assert.equal(step.file_content, text.replace("$VALUE", () => value));
+  assert.equal(step.format, "ini");
+  assert.doesNotMatch(step.command, /find_spec|MEMCACHE_TEMPLATE_DIR/);
+  assert.equal(run(step.command).status, 0);
+  assert.equal(fs.readFileSync(step.path, "utf8"), step.file_content + "\n");
+  const injected = "ok\n" + storage + "=true";
+  assert.throws(() => config({ VALUE: injected }), /single-line INI/);
+  const late = config({ MEMCACHE_CONFIG_DIR: dir + "/late" });
+  assert.equal(late.file_content, text);
+  assert.notEqual(run(late.command, { VALUE: injected }).status, 0);
+  assert.equal(fs.existsSync(late.path), false);
+});
+
 test("Pool Config rejects unsafe DRAM template settings before publishing a LocalService file", (t) => {
   const { dir, run } = environment(t);
   const preset = presetFor("dram", true);
@@ -181,7 +203,7 @@ test("Pool Config rejects unsafe DRAM template settings before publishing a Loca
   }
 });
 
-test("new DRAM workers still need a path and check files not prepared on their host", (t) => {
+test("new DRAM workers check their actual files even if Pool Config failed or used another shell", (t) => {
   const { dir, run } = environment(t);
   const preset = presetFor("dram", true);
   preset.roles.prefill.processes[0].host = "p";
@@ -190,15 +212,47 @@ test("new DRAM workers still need a path and check files not prepared on their h
   Object.assign(preset.pd_launch, { hosts: ["p", "d"], proxy: { host: "p" },
     pool_config: [{ id: "local", roles: ["prefill"], path: "$MMC_LOCAL_CONFIG_PATH", memcache_template: false, text: step5 }] });
   const fresh = render(dir, preset, { HOST_P: "127.0.0.1", HOST_D: "127.0.0.2", pool_mode: "new" });
-  assert.deepEqual(fresh.pdLaunch.preflight.map(({ host }) => host), ["d"]);
   assert.doesNotMatch(fresh.prefill.command, /python3/);
   assert.notEqual(run("unset MMC_LOCAL_CONFIG_PATH\n" + fresh.prefill.command).status, 0);
-  const file = dir + "/mmc-local.conf";
-  fs.writeFileSync(file, step5 + storage + "=true\n");
-  const refused = run(fresh.decode.command, { MMC_LOCAL_CONFIG_PATH: file });
-  assert.notEqual(refused.status, 0);
-  assert.match(refused.stderr, /storage\.enabled/);
-  assert.doesNotMatch(refused.stdout, /worker-started/);
+  const [config] = fresh.pdLaunch.steps.config;
+  const prepared = { MMC_LOCAL_CONFIG_PATH: dir + "/prepared.conf" };
+  const stale = { MMC_LOCAL_CONFIG_PATH: dir + "/stale.conf" };
+  const unsafe = step5 + storage + "=true\n" + force + "=true\n";
+  fs.writeFileSync(stale.MMC_LOCAL_CONFIG_PATH, unsafe);
+  assert.notEqual(run(config.command, stale).status, 0, "must not overwrite an existing file");
+  assert.equal(fs.readFileSync(stale.MMC_LOCAL_CONFIG_PATH, "utf8"), unsafe);
+  assert.equal(run(config.command, prepared).status, 0);
+  for (const worker of [fresh.prefill, fresh.decode]) {
+    assert.match(run(worker.command, prepared).stdout, /worker-started/);
+    for (const contents of [unsafe, "", step5 + storage + "=false\n" + storage + "=true\n",
+      step5 + storage.toUpperCase() + "=false", step5 + storage + ":false"]) {
+      fs.writeFileSync(stale.MMC_LOCAL_CONFIG_PATH, contents);
+      const refused = run(worker.command, stale);
+      assert.notEqual(refused.status, 0, contents);
+      assert.doesNotMatch(refused.stdout, /worker-started/);
+      assert.equal(fs.readFileSync(stale.MMC_LOCAL_CONFIG_PATH, "utf8"), contents);
+    }
+  }
+  assert.deepEqual(fresh.pdLaunch.preflight.map(({ host }) => host), ["p", "d"]);
+});
+
+test("Memcache worker env cannot redirect a checked config directory in either export order", (t) => {
+  const { dir, run } = environment(t);
+  const preset = presetFor("ssd", true);
+  const local = preset.roles.decode.env.MMC_LOCAL_CONFIG_PATH;
+  const alternate = { MEMCACHE_CONFIG_DIR: dir + "/unrelated" };
+  for (const env of [{ MMC_LOCAL_CONFIG_PATH: local, ...alternate }, { ...alternate, MMC_LOCAL_CONFIG_PATH: local }]) {
+    preset.roles.decode.env = env;
+    assert.throws(() => render("", preset), /MEMCACHE_CONFIG_DIR/);
+  }
+  fs.writeFileSync(dir + "/mmc-local.conf", force + "=false\n");
+  for (const [binding, value] of [["", "$MEMCACHE_CONFIG_DIR"], [dir, dir]]) {
+    preset.roles.decode.env = { MMC_LOCAL_CONFIG_PATH: local, MEMCACHE_CONFIG_DIR: value };
+    const command = render(binding, preset).decode.command;
+    const result = run(command, { MEMCACHE_CONFIG_DIR: dir });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /worker-started/);
+  }
 });
 
 test("existing Memcache checks the approved worker files and probes their actual endpoints", async (t) => {
@@ -270,10 +324,25 @@ test("standalone providers and 0 GB clients use separate files and storage check
   const dram = structuredClone(preset);
   for (const service of dram.pd_launch.pool_service) service.memcache_storage = "dram";
   dram.pd_launch.pool_config[1].text = clientText.replace("0GB", "200GB") + storage + "=false";
-  const memoryPool = render(dir, dram, { ...inputs, pool_mode: "new" });
+  const memoryPool = render(dir, dram, { ...inputs, pool_mode: "new",
+    "hosts.p.MEMCACHE_CONFIG_DIR": dir + "/dram-p", "hosts.d.MEMCACHE_CONFIG_DIR": dir + "/dram-d" });
+  for (const step of memoryPool.pdLaunch.steps.config) {
+    const made = run(step.command);
+    assert.equal(made.status, 0, made.stderr);
+  }
   for (const worker of [memoryPool.prefill, memoryPool.decode]) {
-    assert.doesNotMatch(worker.command, /python3|mmc-local-standalone\.conf/);
+    assert.doesNotMatch(worker.command, /python3/);
     assert.ok(worker.command.includes("mmc-local.conf"));
+    assert.match(run(worker.command).stdout, /worker-started/);
+    const file = worker.processes[0].env.MMC_LOCAL_CONFIG_PATH;
+    for (const stale of [clientText.replace("0GB", "200GB"), clientText + "ock.mmc.local_service.hbm.size=1GB\n",
+      clientText.replace(/^ock\.mmc\.local_service\.dram\.size.*\n/m, "")]) {
+      fs.writeFileSync(file, stale);
+      const refused = run(worker.command);
+      assert.notEqual(refused.status, 0, stale);
+      assert.doesNotMatch(refused.stdout, /worker-started/);
+      assert.equal(fs.readFileSync(file, "utf8"), stale);
+    }
   }
   const { pdLaunch: fresh, decode: freshDecode } = render(dir, preset,
     { ...inputs, pool_mode: "new", MMC_LOCAL_CONFIG_PATH: "/different/client.conf" });
@@ -306,7 +375,8 @@ test("standalone providers and 0 GB clients use separate files and storage check
   assert.equal(startedWorker.status, 0, startedWorker.stderr);
   const configCheck = existing.pdLaunch.steps.config.find((step) => step.path === dProvider);
   for (const value of ["true", "unknown", "", "false\n" + force + "=true"]) {
-    const invalid = approved.replace(force + " = false", value ? force + " = " + value : "");
+    const invalid = approved.replace(force + "=false", value ? force + " = " + value : "");
+    assert.notEqual(invalid, approved);
     fs.writeFileSync(dProvider, invalid);
     for (const command of [existing.decode.command, configCheck.command, fresh.steps.service[1].command, freshDecode.command]) {
       const result = run(command);
@@ -446,7 +516,7 @@ test("DRAM workers load their host's prepared config directly and check it when 
     assert.equal(prepared.status, 0, prepared.stderr);
     const bytes = fs.readFileSync(file, "utf8");
     const command = fresh[role].command;
-    assert.doesNotMatch(command, /python3|storage\.enabled/);
+    assert.doesNotMatch(command, /python3|ock\.mmc\.meta_service_url/);
     const launched = run(command, { MMC_LOCAL_CONFIG_PATH: "/unrelated.conf" });
     assert.equal(launched.status, 0, launched.stderr);
     assert.equal(launched.stdout, "worker-started " + file + "\n" + bytes);
