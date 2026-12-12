@@ -83,7 +83,6 @@ test("build rejects inconsistent variant feature and frontend references", () =>
     const build = (extra, modeVariants) => {
       const r = structuredClone(fixture);
       r.model.default_frontend = "python";
-      r.model.rust_frontend = "unsupported";
       r.features = { reasoning: { description: "Reasoning", modes: { on: { args: ["--reasoning-parser", "example"], variants: modeVariants } } } };
       r.variants.local = { ...r.variants.default, supported_features: [], supported_frontends: ["python"], ...extra };
       fs.writeFileSync(path.join(input, "models/TODO-org/TODO-repo.yaml"), yaml.dump(r));
@@ -94,7 +93,7 @@ test("build rejects inconsistent variant feature and frontend references", () =>
     };
     for (const [extra, field] of [
       [{ supported_features: ["reasonin"] }, "supported_features"],
-      [{ supported_frontends: ["rust"] }, "supported_frontends"],
+      [{ extra_env: { VLLM_USE_RUST_FRONTEND: "1" } }, "extra_env.VLLM_USE_RUST_FRONTEND"],
       [{ default_modes: { reasoning: "on" } }, "default_modes.reasoning"],
     ]) {
       const result = build(extra);

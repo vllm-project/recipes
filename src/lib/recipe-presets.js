@@ -480,9 +480,8 @@ export function validatePresets(recipe, taxonomy, strategyIds, kvStoreIds = [], 
         else if (c.brands?.length && !c.brands.includes(brand)) errors.push(`${at}.pd_connector: ${s.pd_connector} doesn't run on ${p.hardware} (${c.brands.join(" / ")} only)`);
         else if (s.pd_router && !(c.routers || ["vllm"]).includes(s.pd_router)) errors.push(`${at}.pd_connector: ${s.pd_connector} doesn't work behind pd_router ${s.pd_router}`);
       }
-      if (s.frontend !== undefined) {
-        if (!frontends.includes(s.frontend)) errors.push(`${at}.frontend: unknown frontend "${s.frontend}"`);
-        else if (recipe.model?.[`${s.frontend}_frontend`] === "unsupported") errors.push(`${at}.frontend: ${s.frontend} is unsupported by this recipe`);
+      if (s.frontend !== undefined && !frontends.includes(s.frontend)) {
+        errors.push(`${at}.frontend: unknown frontend "${s.frontend}"`);
       }
       for (const [f, v] of Object.entries(s.features || {})) {
         const feat = recipe.features?.[f];

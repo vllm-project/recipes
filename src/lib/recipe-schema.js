@@ -239,28 +239,24 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
         platforms: { type: "array", items: { anyOf: [{ type: "string" }, obj({ id: { type: "string" }, install: { type: "string" }, url: { type: "string" }, blurb: { type: "string" }, script: { type: "string" } }, { required: ["id"] })] } },
       }, { required: ["title", "provider", "description", "date_updated", "tasks"] }),
 
-      model: {
-        ...obj({
-          model_id: { type: "string", pattern: "^[^/\\s]+/[^/\\s]+$" },
-          min_vllm_version: { type: "string" },
-          architecture: { enum: ["dense", "moe"] },
-          parameter_count: { type: "string" },
-          active_parameters: { type: "string" },
-          context_length: { type: "integer", minimum: 0 },      // 0 for omni (non-LLM) checkpoints
-          base_args: strings,
-          base_env: envMap,
-          default_frontend: { enum: frontends },
-          docker_image: dockerImage,
-          docker_source: obj({ mount_path: { type: "string" } }),
-          install,
-          nightly_required: { type: "boolean" },
-          flashinfer_autotune: { type: "boolean" },
-          smg_grpc: obj({ reasoning_parser: { type: "string" }, tool_call_parser: { type: "string" } }),
-          supports_dcp: { type: "boolean" },
-        }, { required: ["model_id", "architecture", "parameter_count"] }),
-        // `<frontend>_frontend: unsupported` opts a non-default frontend out.
-        patternProperties: { [`^(${frontends.join("|")})_frontend$`]: { const: "unsupported" } },
-      },
+      model: obj({
+        model_id: { type: "string", pattern: "^[^/\\s]+/[^/\\s]+$" },
+        min_vllm_version: { type: "string" },
+        architecture: { enum: ["dense", "moe"] },
+        parameter_count: { type: "string" },
+        active_parameters: { type: "string" },
+        context_length: { type: "integer", minimum: 0 },      // 0 for omni (non-LLM) checkpoints
+        base_args: strings,
+        base_env: envMap,
+        default_frontend: { enum: frontends },
+        docker_image: dockerImage,
+        docker_source: obj({ mount_path: { type: "string" } }),
+        install,
+        nightly_required: { type: "boolean" },
+        flashinfer_autotune: { type: "boolean" },
+        smg_grpc: obj({ reasoning_parser: { type: "string" }, tool_call_parser: { type: "string" } }),
+        supports_dcp: { type: "boolean" },
+      }, { required: ["model_id", "architecture", "parameter_count"] }),
 
       client: obj({
         endpoint: { type: "string", pattern: CLIENT_ENDPOINT_PATTERN },

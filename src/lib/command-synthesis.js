@@ -20,26 +20,30 @@ const NVL4_ONLY_ENV_KEYS = new Set([
 const NVL4_HW_IDS = new Set(["gb200", "gb300", "vr200"]);
 
 // Serving frontends are defined once in `taxonomy.frontends` (label + the env
-// each one sets). Python is the baseline every recipe can fall back to; any
-// other frontend can be opted out per recipe with
-// `model.<frontend>_frontend: unsupported` (e.g. `rust_frontend`).
-export const FALLBACK_FRONTEND = "python";
+// each one sets). `auto` sets nothing and lets `vllm serve` choose; it is what
+// every recipe falls back to. Whether vLLM can serve a configuration on a
+// frontend is decided there at startup, not listed per recipe; a variant only
+// narrows the choices with `supported_frontends` when its install has no
+// usable Rust frontend, and then defaults to the first one it lists.
+export const FALLBACK_FRONTEND = "auto";
 
 export function isFrontendSupported(recipe, frontend, variant = {}) {
-  return frontend === FALLBACK_FRONTEND || (
-    recipe.model?.[`${frontend}_frontend`] !== "unsupported"
-    && (!variant.supported_frontends || variant.supported_frontends.includes(frontend))
-  );
+  return frontend === FALLBACK_FRONTEND
+    || !variant.supported_frontends || variant.supported_frontends.includes(frontend);
 }
 
 // Resolve the frontend a command is rendered for: the requested one (URL,
 // saved state, pill click), else the recipe's `default_frontend`, falling back
-// to Python when that frontend is unknown to the taxonomy or unsupported by the
-// recipe — so a stale `?frontend=rust` link can never emit a broken command.
+// to the variant's first `supported_frontends` entry, or `auto`, when that
+// frontend is unknown to the taxonomy or unavailable for the variant — so a
+// stale `?frontend=rust` link can never emit a broken command, and a variant
+// without a usable Rust frontend forces Python rather than leaving `auto` to
+// look for one.
 export function resolveFrontend(recipe, frontend, taxonomy, variant = {}) {
+  const fallback = variant.supported_frontends?.[0] ?? FALLBACK_FRONTEND;
   const wanted = frontend || recipe.model?.default_frontend;
-  if (!wanted || !taxonomy?.frontends?.[wanted]) return FALLBACK_FRONTEND;
-  return isFrontendSupported(recipe, wanted, variant) ? wanted : FALLBACK_FRONTEND;
+  if (!wanted || !taxonomy?.frontends?.[wanted]) return fallback;
+  return isFrontendSupported(recipe, wanted, variant) ? wanted : fallback;
 }
 
 export function resolveInstall(recipe, variant = {}) {
@@ -2975,12 +2979,9 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
       }
     }
 
-    if (smgGrpc || ascend) {
-      // The SMG-compatible gRPC servicer only runs on the Python frontend.
-      env.VLLM_USE_RUST_FRONTEND = "0";
-    } else {
-      Object.assign(env, taxonomy.frontends?.[resolveFrontend(recipe, frontend, taxonomy, variant)]?.env);
-    }
+    // The SMG-compatible gRPC servicer only runs on the Python frontend.
+    const servingFrontend = smgGrpc || ascend ? "python" : resolveFrontend(recipe, frontend, taxonomy, variant);
+    Object.assign(env, taxonomy.frontends?.[servingFrontend]?.env);
     // An explicit hub is authoritative even if an older recipe sets the env.
     Object.assign(env, hub?.env);
     if (roleOverride && (sharedNode || preset?.roles?.[roleOverride]?.devices !== undefined)) {
