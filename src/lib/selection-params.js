@@ -4,5 +4,32 @@ export const SELECTION_PARAMS = [
   "hardware", "variant", "strategy", "nodes", "features", "fmode", "advanced",
   "preset", "point", "frontend", "kv_offload", "kv_instances", "kv_instance", "dcp",
   "prefill_nodes", "decode_nodes", "prefill_mode", "decode_mode", "prefill_rank", "decode_rank",
-  "pd_router", "pd_connector", "pd_transport", "task",
+  "prefill_instance", "decode_instance", "pd_router", "pd_connector", "pd_transport", "task",
 ];
+
+export function pdInstanceIndex(value, count) {
+  if (!count) return undefined;
+  const index = Number(value);
+  return Number.isSafeInteger(index) ? Math.min(count - 1, Math.max(0, index)) : 0;
+}
+
+const layoutKeys = new Set(["hardware", "variant", "strategy", "preset", "point"]);
+
+export function applyBuilderQueryUpdates(params, updates, recommended) {
+  let layoutChanged = false;
+  for (const [key, value] of Object.entries(updates)) {
+    const next = value && value !== "default" && value !== recommended ? String(value) : null;
+    if (layoutKeys.has(key) && params.get(key) !== next) layoutChanged = true;
+    if (next === null) params.delete(key);
+    else params.set(key, next);
+  }
+  // Both indices are local to this layout. Switching between equivalent
+  // instances in the same role keeps the node rank for comparison.
+  if (layoutChanged) {
+    for (const role of ["prefill", "decode"]) {
+      params.delete(`${role}_instance`);
+      params.delete(`${role}_rank`);
+    }
+  }
+  return layoutChanged;
+}

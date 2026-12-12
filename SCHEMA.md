@@ -449,6 +449,9 @@ Top-level keys, in this order:
   If you set `install.docker.vllm_version`, include `docker_image` in the same override. The version describes that image and is displayed only when that image is selected.
   `pip: false` declares that no wheel can run this recipe on that GPU so the Install block hides the pip tab there (and the command block renders `docker run`) while leaving pip intact on every other hardware. Use it when the pinned image carries kernels that aren't in vLLM main, so the generated args would abort on an official wheel — DeepSeek-V4-Flash's B12X flags on DGX Spark. Not for "docker is easier here": a pip path that merely isn't the recommended one stays offered. `docker: false` declares that no published image runs it there: the Docker tab disappears and the command renders as bare `vllm serve`. `pip: { command, note? }` gives that GPU its own install, for hardware served through something other than the stock wheel (a source build of a platform plugin such as vLLM-TorchTPU). It outranks everything that would otherwise hide the tab, namely `model.install.pip: false` and the TPU/XPU default of no pip tab; while it is shown, the Install header and the Markdown form drop the recipe's `min_vllm_version` and nightly state (the command brings its own vLLM, so say which in the `note`), and the JSON API carries it as `install.pip` on that hardware's renderings. Give the complete sequence, since it is the only install step the reader sees. Always leave one path: `{ pip: false, docker: false }` leaves a bare `vllm serve` with no way to get it.
   To share host IPC between NPU processes, set `variants.<variant>.hardware_overrides.<npu_id>.docker_ipc: host` on the exact NPU profile. Its Docker commands then use `--ipc=host`. With container-local IPC, `docker_shm_size` controls the shared-memory size.
+  A 950DT variant that needs Unified Bus communication can set `docker_ub: true`
+  on its exact hardware override. This adds the UMMU and UB devices and the
+  read-only host configuration and tool mounts from the [950DT container instructions](https://docs.vllm.ai/projects/ascend/en/v0.32.0rc/tutorials/models/GLM5.2.html#4-installation).
   - `base_args` replaces `model.base_args` for this variant; `extra_args` still appends. Use it when a backend needs a different launch baseline.
   - `install` overrides `model.install` per tab, with the same `false` or `{ command?, note? }` format. Used by the site, promoted variant JSON, and that variant's command renderings.
   - `supported_features` limits the inherited feature controls. Omit to inherit all; `[]` offers none. Required flags can still live in `base_args`.
@@ -675,8 +678,7 @@ presets:
 This uses one TP8/PP4 prefill pool and one DP8/TP4 decode pool: each decode node
 has local DP2 and its starting rank is 0, 2, 4 or 6. Expanding Prefill from four
 to eight nodes with PP4 changes TP8 to TP16; expanding Decode to eight nodes
-keeps TP4/local DP2 and raises global DP8 to DP16. Independent replica groups
-are not represented. Set role `pp` and DEP `tp` through these topology fields,
+keeps TP4/local DP2 and raises global DP8 to DP16. Set role `pp` and DEP `tp` through these topology fields,
 not raw arguments, so commands, connector metadata and router endpoints agree.
 Use the existing preset role
 `remove_args` and `json_args` for role-specific flag and speculative-config
@@ -748,10 +750,10 @@ placeholder values resolve to numbers before JSON serialization; the existing
 `HCCL_IF_IP: "$PREFILL_NODE_1"` or `VLLM_HOST_IP: "$DECODE_NODE_1"` follow the
 node being rendered; DP/master addresses still point to the pool's first node.
 
-Every PD JSON role includes `node_commands[]` for all of its nodes, with
-`node_rank`, command, argv, env and available Docker forms. Markdown lists the
-same complete commands. The singular role command still follows the selected
-node; it is not a command to repeat unchanged on every node.
+For a PD role without an instance list, JSON `node_commands[]` covers every
+node in the role. For a role with instances, it covers the selected instance.
+Each entry includes `node_rank`, command, argv, env and available Docker forms.
+The singular role command follows the selected node. Markdown lists all launches.
 
 ### Prefill and Decode on a shared node
 
@@ -827,6 +829,88 @@ Changing the number of devices rederives TP/TEP unless the point supplies
 `tp`. DEP retains its per-replica TP width. A point that switches to
 `shared_node: true` drops inherited lists and uses the shared-node halves.
 Specify device IDs only on dedicated presets or points.
+
+### Independent Prefill and Decode instances
+
+An Ascend PD preset using `select.pd_router: ascend` and
+`select.pd_connector: mooncake_ascend` can declare `roles.<role>.instances`.
+Each list entry starts an independent vLLM service on dedicated nodes.
+`nodes`, TP, PP, PCP, and the DP load-balancing mode describe **one** service.
+A role without a list uses its existing single group. A point can replace
+either list as a whole. On dedicated hosts, a role's ordered `devices` list
+applies on every host of each instance. A point switching to `shared_node: true`
+drops inherited instance lists and runs one group per role. Set its role node
+counts to one if the dedicated preset used larger groups.
+
+```yaml
+# Excerpt from a pd_cluster preset on eight-device nodes
+select: { pd_router: ascend, pd_connector: mooncake_ascend, frontend: python }
+roles:
+  prefill:
+    nodes: 2
+    parallelism: tp
+    tp: 8
+    pp: 2
+    args: [--port, "8000"]
+    instances:
+      - engine_id: prefill-0
+      - engine_id: prefill-1
+        json_args:
+          --kv-transfer-config:
+            kv_port: "30200"
+            MooncakeConnectorV2: { kv_port: "30200" }
+  decode:
+    nodes: 2
+    parallelism: dep
+    tp: 1
+    data_parallel_lb: external
+    args: [--port, "8000"]
+    instances:
+      - engine_id: decode-0
+      - engine_id: decode-1
+        args: [--port, "8100"]
+```
+
+This 2P2D deployment uses eight worker hosts. The two Prefill heads are
+`$PREFILL_NODE_1` and `$PREFILL_NODE_3`. Their followers connect to their
+own head with node rank 1. Each Decode instance starts its own DP16 group
+at rank zero. The first serves ports 8000–8007 on each of `$DECODE_NODE_1`
+and `$DECODE_NODE_2`. The second serves ports 8100–8107 on each of
+`$DECODE_NODE_3` and `$DECODE_NODE_4`. Keeping only `decode-0` yields a
+six-host 2P1D deployment.
+
+An entry inherits the role's command. `args`, `env`, `remove_args`, and
+`json_args` apply to that instance, across its nodes. The router uses each
+instance's resolved HTTP port.
+In native and Docker worker commands, environment values expand named shell
+variables such as `/opt/mooncake:$LD_LIBRARY_PATH` and `${CACHE_ROOT}/models`
+as a single shell word. Quotes, semicolons and command substitutions in the
+value are literal. JSON `env` and `docker_argv` retain the variable references.
+The example changes the KV port at the root and on the named transfer
+connector so it also applies when KV offload composes a MultiConnector.
+`engine_id` is the base string passed to vLLM. An empty entry (`{}`)
+uses `prefill-0`, `decode-0`, etc. IDs must distinguish independent
+instances. The runtime can add its own suffixes.
+
+The instances of a role share their parallel layout and KV compatibility
+requirements. The Ascend proxy can select any registered worker of a role;
+each instance must accept the requests offered to that role. The host
+variables represent distinct machines.
+
+In an instance's role arguments and JSON options, `$PREFILL_NODE_1` for
+Prefill or `$DECODE_NODE_1` for Decode refers to that instance's head.
+The same references in `--host`, `HCCL_IF_IP`, `VLLM_HOST_IP`, and
+`VLLM_NIXL_SIDE_CHANNEL_HOST` bind to the node running the command.
+In DEP, role environment references also use the current node, except
+that `MASTER_ADDR` always uses the instance head. Both `$NAME` and
+`${NAME}` work inside strings. Other numbered hosts and references to
+the opposite role keep their physical host numbers.
+
+Select an instance with `prefill_instance` or `decode_instance` in the URL
+(zero-based); the existing rank parameters select a node within it. For a
+role with an instance list, JSON publishes `instances[].node_commands[]`
+for every instance of that role and role-level `node_commands[]` for the selected
+instance. Markdown lists each instance's commands in launch order.
 
 ### Router ports in PD presets
 

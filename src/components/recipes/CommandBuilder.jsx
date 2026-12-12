@@ -8,10 +8,12 @@ import { replaceQuery } from "@/lib/url-state";
 import { Copy, Check, Terminal, Gauge, Sparkles, ChevronDown, Package, Info, Zap, Globe, Wrench, Brain, ExternalLink } from "lucide-react";
 import { checkpointLink } from "@/lib/checkpoint-link";
 import { HuggingFaceIcon, ModelScopeIcon } from "@/components/icons/PlatformLogos";
-import { hubPipInstall, maxVersion, resolveInstall, nvidiaNightlyPipInstall, isFeatureAllowedForVariant, restoreVariantDefaults, FEATURE_MUTEX, hardwareInstall, hwPipOverride, multiNodeFloor, resolveCommand, recommendStrategy, isPrecisionCompatible, isHardwareSupported, isVariantHardwareSupported, fitsSingleNode, isHardwareScalable, isKvStoreBrandSupported, variantRunsOnHardware, variantVramMinimumGb, pickFittingVariant, pickLinkedVariant, pickDefaultHardware, resolveSingleNodeTp, lastIntFlag, computeDockerMeta, dockerMetaForDevices, cu129DockerImage, LAST_CU129_RELEASE, buildDockerRun, resolveOmniCommand, pdPoolModes, pdPcpDeployment, pdPoolDefaultNodes, pdRoleParallelism, defaultModeFor, isModeSupported, isModeAllowedForVariant, resolveModeKey, isFeatureAllowedForStrategy, isFeatureSupportedOnHardware, isKvOffloadAllowedForStrategy, isKvOffloadSupportedForRecipe, isKvOffloadBrandSupported, isKvOffloadInstallable, isPipInstallAvailable, kvOffloadInstallSteps, resolveKvOffloadOption, strategyAllowsKvOffload, MAX_NODES, nodesForStrategy, isStrategyReachable, isStrategySupportedOnHardware, effectiveCompatibleStrategies, needsMultiNode, multiNodeUnavailable, resolveFrontend, isFrontendSupported, isDynamoSupportedOnHardware, smgUnsupportedReason, pdConnectorUnavailableReason, ascendPdUnavailableReason } from "@/lib/command-synthesis";
+import { hubPipInstall, maxVersion, resolveInstall, nvidiaNightlyPipInstall, isFeatureAllowedForVariant, restoreVariantDefaults, FEATURE_MUTEX, hardwareInstall, hwPipOverride, multiNodeFloor, resolveCommand, recommendStrategy, isPrecisionCompatible, isHardwareSupported, isVariantHardwareSupported, fitsSingleNode, isHardwareScalable, isKvStoreBrandSupported, variantRunsOnHardware, variantVramMinimumGb, pickFittingVariant, pickLinkedVariant, pickDefaultHardware, resolveSingleNodeTp, lastIntFlag, computeDockerMeta, dockerMetaForDevices, cu129DockerImage, LAST_CU129_RELEASE, buildDockerRun, effectivePdPreset, resolveOmniCommand, pdPoolModes, pdPcpDeployment, pdPoolDefaultNodes, pdRoleParallelism, defaultModeFor, isModeSupported, isModeAllowedForVariant, resolveModeKey, isFeatureAllowedForStrategy, isFeatureSupportedOnHardware, isKvOffloadAllowedForStrategy, isKvOffloadSupportedForRecipe, isKvOffloadBrandSupported, isKvOffloadInstallable, isPipInstallAvailable, kvOffloadInstallSteps, resolveKvOffloadOption, strategyAllowsKvOffload, MAX_NODES, nodesForStrategy, isStrategyReachable, isStrategySupportedOnHardware, effectiveCompatibleStrategies, needsMultiNode, multiNodeUnavailable, resolveFrontend, isFrontendSupported, isDynamoSupportedOnHardware, smgUnsupportedReason, pdConnectorUnavailableReason, ascendPdUnavailableReason } from "@/lib/command-synthesis";
 import { envToExports } from "@/lib/env-format";
 import { resolveOmniTasks, resolveOmniTaskForHardware } from "@/lib/omni-tasks";
 import { effectivePreset, matchingPresets, presetPoints, presetSelect, resolvePresetKey, withPreset } from "@/lib/recipe-presets";
+import { applyBuilderQueryUpdates, pdInstanceIndex } from "@/lib/selection-params";
+import { pdInstanceTransfer, pdNodeHost } from "@/lib/pd-instances";
 import { selectPdDecode } from "@/lib/pd-decode-selection";
 import ShellCode from "@/components/recipes/ShellCode";
 import { publishSelection, onPresetRequest } from "@/lib/selection-store";
@@ -570,11 +572,19 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
   // mounted, since a preset may own the pools' nodes and parallelism.
   const pdPresetKey = resolvePresetKey(recipe, hwId, "pd_cluster", presetPick, variant);
   const rawPdPreset = recipe.presets?.[pdPresetKey];
-  const pdPreset = useMemo(() => effectivePreset(rawPdPreset, pointPick), [rawPdPreset, pointPick]);
+  const pdPreset = useMemo(
+    () => effectivePdPreset(rawPdPreset, pointPick, recipe, strategies.pd_cluster, taxonomy.hardware_profiles?.[hwId], hwId),
+    [rawPdPreset, pointPick, recipe, strategies.pd_cluster, taxonomy, hwId],
+  );
   const pdRecipe = useMemo(
     () => withPreset(recipe, pdPresetKey, hwId, "pd_cluster", { variantKey: variant, effectivePreset: pdPreset }),
     [recipe, pdPresetKey, hwId, variant, pdPreset],
   );
+  const [pdInstancePicks, setPdInstancePicks] = useState(() => ({
+    prefill: searchParams.get("prefill_instance"), decode: searchParams.get("decode_instance"),
+  }));
+  const pdPrefillInstance = pdInstanceIndex(pdInstancePicks.prefill, pdPreset?.roles?.prefill?.instances?.length);
+  const pdDecodeInstance = pdInstanceIndex(pdInstancePicks.decode, pdPreset?.roles?.decode?.instances?.length);
   const pdDefaults = useMemo(() => {
     const v = recipe.variants?.[variant] || recipe.variants?.default || {};
     const hw = taxonomy.hardware_profiles?.[hwId];
@@ -583,11 +593,11 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
   }, [recipe, pdRecipe, pdPreset, taxonomy, hwId, variant]);
   const [pdPrefillNodes, setPdPrefillNodes] = useState(() => {
     const n = parseInt(searchParams.get("prefill_nodes") || "", 10);
-    return Number.isFinite(n) && n > 0 ? n : pdDefaults.prefill;
+    return Number.isFinite(n) && n > 0 ? Math.min(MAX_NODES, n) : pdDefaults.prefill;
   });
   const [pdDecodeNodes, setPdDecodeNodes] = useState(() => {
     const n = parseInt(searchParams.get("decode_nodes") || "", 10);
-    return Number.isFinite(n) && n > 0 ? n : pdDefaults.decode;
+    return Number.isFinite(n) && n > 0 ? Math.min(MAX_NODES, n) : pdDefaults.decode;
   });
   // Re-sync per-role node state with hw-specific defaults when hw changes,
   // unless the URL pins a value (shareable links must survive hw switches).
@@ -1022,13 +1032,16 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
   }, [taxonomy.kv_offload, taxonomy.hardware_profiles, hwId]);
   const servingPresetKey = resolvePresetKey(recipe, hwId, activeServingStrategy, presetPick, variant);
   const rawPreset = recipe.presets?.[servingPresetKey];
-  const servingPreset = useMemo(() => effectivePreset(rawPreset, pointPick), [rawPreset, pointPick]);
+  const servingPreset = useMemo(() => activeServingStrategy === "pd_cluster" ? pdPreset : effectivePreset(rawPreset, pointPick),
+    [activeServingStrategy, pdPreset, rawPreset, pointPick]);
   const pdSelect = servingPreset?.select;
   const sharedNode = activeServingStrategy === "pd_cluster" && servingPreset?.shared_node === true;
   const pcpDeployment = activeServingStrategy === "pd_cluster" ? pdPcpDeployment(pdRecipe, hwProfile, hwId, pdSelect) : null;
-  const ascendPcp = pcpDeployment?.router === "ascend";
-  const workerRouter = pcpDeployment?.router ?? pdRouter;
-  const workerConnector = pcpDeployment?.connector ?? pdConnector;
+  const instanceTransfer = useMemo(() => activeServingStrategy === "pd_cluster" ? pdInstanceTransfer(pdPreset?.roles) : null,
+    [activeServingStrategy, pdPreset]);
+  const requiredTransfer = pcpDeployment ?? instanceTransfer;
+  const workerRouter = requiredTransfer?.router ?? pdRouter;
+  const workerConnector = requiredTransfer?.connector ?? pdConnector;
   const kvOffloadAllowedByStrategy = !pcpDeployment && strategyAllowsKvOffload(strategies[activeServingStrategy]);
   // Intel XPU: no KV-offload layer is validated on this backend, so gate every
   // option off (and force the effective selection to Off further down).
@@ -1240,8 +1253,8 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
       const advArgs = advanced.flatMap((id) => advancedById[id]?.args || []);
       const pdNodes = activeStrategy === "pd_cluster"
         ? {
-          prefill: { nodes: effPdPrefillNodes, rank: effPdPrefillRank, parallelism: effPdPrefillPar },
-          decode: { nodes: requestedDecodeNodes, rank: effPdDecodeRank, parallelism: requestedDecodeMode },
+          prefill: { nodes: effPdPrefillNodes, rank: effPdPrefillRank, instance: pdPrefillInstance, parallelism: effPdPrefillPar },
+          decode: { nodes: requestedDecodeNodes, rank: effPdDecodeRank, instance: pdDecodeInstance, parallelism: requestedDecodeMode },
         }
         : null;
       try {
@@ -1260,19 +1273,25 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
           pdRouter: workerRouter, orchestrator: workerRouter === "ascend" ? "ascend-proxy" : workerRouter,
           deploymentError: error.message,
           // Keep the preset and its points selectable when a device layout fails.
-          ...(hasDeviceSelection && { preset: {
+          ...((hasDeviceSelection || instanceTransfer) && { preset: {
             selected: servingPresetKey, select: pdSelect,
             options: matchingPresets(recipe, hwId, activeStrategy, variant),
-            point: servingPreset.point ? { selected: servingPreset.point, options: presetPoints(rawPreset) } : null,
+            point: servingPreset?.point ? { selected: servingPreset.point, options: presetPoints(rawPreset) } : null,
           } }),
         } };
       }
     },
-    [recipe, variant, activeStrategy, hwId, features, featureModes, advanced, advancedById, strategies, taxonomy, nodeCount, effPdPrefillNodes, requestedDecodeNodes, effPdPrefillRank, effPdDecodeRank, effPdPrefillPar, requestedDecodeMode, activeKvOffload, kvInstances, kvInstanceIdx, frontend, workerRouter, pdTransport, dcpSize, presetPick, pointPick, workerConnector, pcpDeployment?.router, pdAvailableModes, pdDefaultPar.decode, pdDecodeNodes, nodesNeededFor, decodePerNode, hasDeviceSelection, sharedNode, servingPresetKey, servingPreset, pdSelect, rawPreset]
+    [recipe, variant, activeStrategy, hwId, features, featureModes, advanced, advancedById, strategies, taxonomy, nodeCount, effPdPrefillNodes, requestedDecodeNodes, effPdPrefillRank, effPdDecodeRank, pdPrefillInstance, pdDecodeInstance, effPdPrefillPar, requestedDecodeMode, activeKvOffload, kvInstances, kvInstanceIdx, frontend, workerRouter, pdTransport, dcpSize, presetPick, pointPick, workerConnector, pcpDeployment?.router, pdAvailableModes, pdDefaultPar.decode, pdDecodeNodes, nodesNeededFor, decodePerNode, hasDeviceSelection, instanceTransfer, sharedNode, servingPresetKey, servingPreset, pdSelect, rawPreset]
   );
   const { result } = selection;
   const effPdDecodePar = selection.pools?.decode.parallelism ?? requestedDecodeMode;
   const effPdDecodeNodes = selection.pools?.decode.nodes ?? requestedDecodeNodes;
+  const pdHasInstances = !!(result.prefill?.instanceCount || result.decode?.instanceCount);
+  const prefillTotalNodes = effPdPrefillNodes * (result.prefill?.instanceCount ?? 1);
+  const decodeTotalNodes = effPdDecodeNodes * (result.decode?.instanceCount ?? 1);
+  const pdTotalNodes = sharedNode ? 1 : prefillTotalNodes + decodeTotalNodes;
+  const sharePrefillRank = result.prefill?.instanceCount ? result.prefill.currentNode : effPdPrefillRank;
+  const shareDecodeRank = result.decode?.instanceCount ? result.decode.currentNode : effPdDecodeRank;
 
   // Publish the selection for the sections below the builder (This
   // configuration / Tuned presets / Troubleshooting filter on it).
@@ -1325,15 +1344,19 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
     }
     if (dcpSize != null) q.set("dcp", String(dcpSize));
     if (activeStrategy === "pd_cluster") {
-      q.set("prefill_nodes", String(effPdPrefillNodes));
-      q.set("decode_nodes", String(effPdDecodeNodes));
+      // Larger authored defaults or hardware floors restore from the preset;
+      // serializing them as user input would subject them to the URL limit.
+      if (effPdPrefillNodes <= MAX_NODES) q.set("prefill_nodes", String(effPdPrefillNodes));
+      if (effPdDecodeNodes <= MAX_NODES) q.set("decode_nodes", String(effPdDecodeNodes));
       q.set("prefill_mode", effPdPrefillPar);
       q.set("decode_mode", effPdDecodePar);
-      if (effPdPrefillRank > 0) q.set("prefill_rank", String(effPdPrefillRank));
-      if (effPdDecodeRank > 0) q.set("decode_rank", String(effPdDecodeRank));
+      if (sharePrefillRank > 0) q.set("prefill_rank", String(sharePrefillRank));
+      if (shareDecodeRank > 0) q.set("decode_rank", String(shareDecodeRank));
+      if (pdPrefillInstance > 0) q.set("prefill_instance", String(pdPrefillInstance));
+      if (pdDecodeInstance > 0) q.set("decode_instance", String(pdDecodeInstance));
       q.set("pd_router", workerRouter === "ascend" ? result.pdRouter || "vllm" : workerRouter);
       if (workerConnector) {
-        const useRenderedConnector = workerConnector === "mooncake_ascend" && !(hasDeviceSelection && result.deploymentError);
+        const useRenderedConnector = workerConnector === "mooncake_ascend" && !((hasDeviceSelection || instanceTransfer) && result.deploymentError);
         q.set("pd_connector", useRenderedConnector ? result.kvConnector?.selected || "" : workerConnector);
       }
       if (pdTransport !== "http") q.set("pd_transport", pdTransport);
@@ -1341,7 +1364,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
       q.set("nodes", String(nodeCount));
     }
     return q.toString();
-  }, [recipe, hwId, variant, currentVariant, omniTask, activeStrategy, effectiveFeatures, featureModes, advanced, effectiveFrontend, result.frontendRequired, result.pdRouter, result.kvConnector?.selected, result.deploymentError, hasDeviceSelection, selectedPreset, selectedPoint, activeKvOffload, kvInstances, kvInstanceIdx, dcpSize, effPdPrefillNodes, effPdDecodeNodes, effPdPrefillPar, effPdDecodePar, effPdPrefillRank, effPdDecodeRank, workerRouter, workerConnector, pdTransport, nodeCount]);
+  }, [recipe, hwId, variant, currentVariant, omniTask, activeStrategy, effectiveFeatures, featureModes, advanced, effectiveFrontend, result.frontendRequired, result.pdRouter, result.kvConnector?.selected, result.deploymentError, hasDeviceSelection, instanceTransfer, selectedPreset, selectedPoint, activeKvOffload, kvInstances, kvInstanceIdx, dcpSize, effPdPrefillNodes, effPdDecodeNodes, effPdPrefillPar, effPdDecodePar, sharePrefillRank, shareDecodeRank, pdPrefillInstance, pdDecodeInstance, workerRouter, workerConnector, pdTransport, nodeCount]);
   useEffect(() => {
     publishSelection({ hfId: recipe.hf_id, hwId, strategy: activeStrategy, variant, features: activeFeatures, preset: selectedPreset, query: shareQuery });
   }, [recipe.hf_id, hwId, activeStrategy, variant, activeFeatures, selectedPreset, shareQuery]);
@@ -1394,9 +1417,10 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
   const syncUrl = useCallback(
     (updates) => {
       const sp = new URLSearchParams(pendingQs.current ?? searchParams.toString());
-      for (const [k, v] of Object.entries(updates)) {
-        if (v && v !== "default" && v !== recommended) sp.set(k, v);
-        else sp.delete(k);
+      if (applyBuilderQueryUpdates(sp, updates, recommended)) {
+        setPdInstancePicks({});
+        setPdPrefillRank(0);
+        setPdDecodeRank(0);
       }
       // A preset belongs to one strategy, and the recommended strategy (which
       // the URL otherwise omits) depends on the node count a preset may set:
@@ -1654,7 +1678,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
   };
 
   const setPdNodes = (role, n) => {
-    const clamped = Math.max(1, Math.min(16, parseInt(n, 10) || 1));
+    const clamped = Math.max(1, Math.min(MAX_NODES, parseInt(n, 10) || 1));
     if (role === "prefill") {
       setPdPrefillNodes(clamped);
       setPdPrefillRank(0);
@@ -1673,7 +1697,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
   };
 
   const setPdRank = (role, r) => {
-    const clamped = Math.max(0, parseInt(r, 10) || 0);
+    const clamped = Math.max(0, Math.min((result[role]?.nodes || 1) - 1, parseInt(r, 10) || 0));
     if (role === "prefill") {
       setPdPrefillRank(clamped);
       syncUrl({ prefill_rank: clamped === 0 ? "" : String(clamped) });
@@ -1683,13 +1707,19 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
     }
   };
 
+  const selectPdInstance = (role, index) => {
+    setPdInstancePicks((picks) => ({ ...picks, [role]: index }));
+    syncUrl({ [`${role}_instance`]: index ? String(index) : "" });
+  };
+
   // Switching a pool's parallelism changes what the rank/node index means
   // (DEP start-rank vs TP node-rank), so reset that pool's rank to 0.
   // Dynamo is brand-gated (strategy YAML `dynamo.brands`); on other hardware
   // the row shows vLLM Router active and synthesis ignores the pick.
   const dynamoOk = !hub?.unsupported_routers?.dynamo && isDynamoSupportedOnHardware(strategies.pd_cluster?.dynamo, hwProfile);
   const ascendVisible = hwProfile.brand === "Huawei";
-  const pcpRouterReason = pcpDeployment && `The selected PCP layout uses ${strategies.pd_cluster?.[workerRouter]?.display_name || "vLLM Router"}.`;
+  const lockedLayout = instanceTransfer ? "instance" : pcpDeployment ? "PCP" : null;
+  const requiredRouterReason = lockedLayout && `The selected ${lockedLayout} layout uses ${strategies.pd_cluster?.[workerRouter]?.display_name || "vLLM Router"}.`;
   const ascendReason = hub?.unsupported_routers?.ascend || ascendPdUnavailableReason(strategies[activeServingStrategy], hwProfile, pdSelect, "pd_router");
   const ascendConnectorReason = ascendPdUnavailableReason(strategies[activeServingStrategy], hwProfile, pdSelect, "pd_connector");
   const smgReason = hub?.unsupported_routers?.smg || smgUnsupportedReason(recipe, strategies.pd_cluster, {
@@ -1705,7 +1735,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
   // hardware or router can't run falls back to the default).
   const pdConnectors = strategies.pd_cluster?.connectors || {};
   const effPdConnector = result.kvConnector?.selected ?? null;
-  const pdConnectorReason = (key) => (pcpDeployment && key !== workerConnector && `The selected PCP layout uses ${pdConnectors[workerConnector]?.display_name || workerConnector}.`)
+  const pdConnectorReason = (key) => (lockedLayout && key !== workerConnector && `The selected ${lockedLayout} layout uses ${pdConnectors[workerConnector]?.display_name || workerConnector}.`)
     || (key === "mooncake_ascend" && ascendConnectorReason)
     || pdConnectorUnavailableReason(pdConnectors[key], hwProfile, effPdRouter);
   const selectPdConnector = (key) => {
@@ -2008,6 +2038,14 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
     if (result.workerCommand) texts.push(result.workerCommand);
     if (result.prefill?.command) texts.push(result.prefill.command);
     if (result.decode?.command) texts.push(result.decode.command);
+    if (result.prefill?.instanceCount || result.decode?.instanceCount) {
+      for (const role of ["prefill", "decode"]) {
+        const { nodes, instanceCount = 1 } = result[role];
+        for (let currentInstance = 0; currentInstance < instanceCount; currentInstance++) {
+          for (let rank = 0; rank < nodes; rank++) texts.push(pdNodeHost(role, { nodes, currentInstance }, rank));
+        }
+      }
+    }
     if (result.router?.command) texts.push(result.router.command);
     if (result.infra?.command) texts.push(result.infra.command);
     if (result.registration?.command) texts.push(result.registration.command);
@@ -2211,7 +2249,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
   const tpuHwPart = nodeCount > 1 && chipsPerNode
     ? `${nodeCount * chipsPerNode}x ${hwDisplay} (${nodeCount} nodes, ${nodeCount * (hwProfile.gpu_count || 8)} devices)`
     : null;
-  const hwPart = sharedNode ? hwDisplay : tpuHwPart || (kvTotalNodes
+  const hwPart = sharedNode ? hwDisplay : pdHasInstances ? `${pdTotalNodes}× ${hwDisplay}` : tpuHwPart || (kvTotalNodes
     ? (kvTotalNodes > 1 ? `${kvTotalNodes}× ${hwDisplay}` : hwDisplay)
     : nodeCount > 1 ? `${nodeCount}× ${hwDisplay}` : hwDisplay);
   // The serving strategy always names the parallelism — under Mooncake the
@@ -2651,6 +2689,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
               benchCmd={benchCmd}
               statusHeader={statusHeader}
               onRankChange={setPdRank}
+              onInstanceChange={selectPdInstance}
               installMode={effectiveInstallMode}
               dockerMeta={dockerMeta}
               configSummary={configSummary}
@@ -3046,18 +3085,18 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
                 <Pill
                   active={effPdRouter === "vllm"}
                   pressed={effPdRouter === "vllm"}
-                  disabled={ascendPcp}
+                  disabled={!!requiredTransfer && workerRouter !== "vllm"}
                   onClick={() => selectPdRouter("vllm")}
-                  title={pcpRouterReason || "Native vllm-router in PD mode — prefill/decode workers are plain `vllm serve` processes on fixed HTTP ports."}
+                  title={requiredRouterReason || "Native vllm-router in PD mode — prefill/decode workers are plain `vllm serve` processes on fixed HTTP ports."}
                 >
                   <span className="font-semibold">vLLM Router</span>
                 </Pill>
                 {strategies.pd_cluster.dynamo && <Pill
                   active={effPdRouter === "dynamo"}
                   pressed={effPdRouter === "dynamo"}
-                  disabled={!!pcpDeployment || !dynamoOk}
+                  disabled={!!requiredTransfer || !dynamoOk}
                   onClick={() => dynamoOk && selectPdRouter("dynamo")}
-                  title={pcpRouterReason || (dynamoOk
+                  title={requiredRouterReason || (dynamoOk
                     ? strategies.pd_cluster.dynamo.description
                     : hub?.unsupported_routers?.dynamo || `Dynamo isn't available on ${hwProfile.display_name || hwId} — it needs ${(strategies.pd_cluster.dynamo.brands || []).join(" / ")} hardware.`)}
                 >
@@ -3066,18 +3105,18 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
                 {strategies.pd_cluster.smg && <Pill
                   active={effPdRouter === "smg"}
                   pressed={effPdRouter === "smg"}
-                  disabled={!!pcpDeployment || !!smgReason}
+                  disabled={!!requiredTransfer || !!smgReason}
                   onClick={() => !smgReason && selectPdRouter("smg")}
-                  title={pcpRouterReason || smgReason || strategies.pd_cluster.smg.description}
+                  title={requiredRouterReason || smgReason || strategies.pd_cluster.smg.description}
                 >
                   <span className="font-semibold">SMG</span>
                 </Pill>}
                 {ascendVisible && strategies.pd_cluster.ascend && <Pill
                   active={effPdRouter === "ascend"}
                   pressed={effPdRouter === "ascend"}
-                  disabled={!!ascendReason || (!!pcpDeployment && !ascendPcp)}
+                  disabled={!!ascendReason || (!!requiredTransfer && workerRouter !== "ascend")}
                   onClick={() => !ascendReason && selectPdRouter("ascend")}
-                  title={pcpRouterReason || ascendReason || strategies.pd_cluster.ascend.description}
+                  title={requiredRouterReason || ascendReason || strategies.pd_cluster.ascend.description}
                 >
                   <span className="font-semibold">{strategies.pd_cluster.ascend.display_name || "Ascend Router"}</span>
                 </Pill>}
@@ -3398,8 +3437,9 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
           {/* Nodes — two number inputs for PD (one per pool), pills otherwise */}
           {activeStrategy === "pd_cluster" ? (
             <ConfigRow
-              label="Nodes"
+              label={pdHasInstances ? "Nodes / Instance" : "Nodes"}
               hint={sharedNode ? "This preset runs both pools on one host. Prefill uses the first half of its devices and Decode uses the second half."
+                : pdHasInstances ? "Each instance uses the selected number of dedicated nodes. The total includes every prefill and decode instance."
                 : pdModes.length > 1
                 ? "Each pool (prefill / decode) sizes and shards independently — pick its parallelism (TP / TEP / DEP) and node count. Total cluster = prefill_nodes + decode_nodes."
                 : "Each pool (prefill / decode) sizes independently. Total cluster = prefill_nodes + decode_nodes."}
@@ -3407,6 +3447,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
               <div className="flex flex-col gap-2 text-sm">
                 <PdNodeInput
                   label="Prefill"
+                  instances={result.prefill?.instanceCount}
                   value={effPdPrefillNodes}
                   sharedNode={sharedNode}
                   devices={result.prefill?.devices ?? prefillDevices}
@@ -3418,6 +3459,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
                 />
                 <PdNodeInput
                   label="Decode"
+                  instances={result.decode?.instanceCount}
                   value={effPdDecodeNodes}
                   sharedNode={sharedNode}
                   devices={result.decode?.devices ?? decodeDevices}
@@ -3436,8 +3478,8 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
                 )}
                 <span className="text-xs text-muted-foreground tabular-nums">
                   {sharedNode ? <>1 shared node · <code>{effectiveEndpoints.PD_WORKER_HOST || "$PD_WORKER_HOST"}</code></> : <>
-                    total {effPdPrefillNodes * prefillPerNode + effPdDecodeNodes * decodePerNode} GPUs
-                    · {effPdPrefillNodes + effPdDecodeNodes} node{effPdPrefillNodes + effPdDecodeNodes === 1 ? "" : "s"}
+                    total {prefillTotalNodes * prefillPerNode + decodeTotalNodes * decodePerNode} {dockerMeta.isNpu ? "NPUs" : "GPUs"}
+                    · {pdTotalNodes} node{pdTotalNodes === 1 ? "" : "s"}
                   </>}
                 </span>
               </div>
@@ -3776,7 +3818,7 @@ function deviceRange(devices) {
     : `IDs ${devices.join(", ")}`;
 }
 
-function PdNodeInput({ label, value, sharedNode, devices, gpuPerNode, onChange, modes, parallelism, onParChange, showSingleMode }) {
+function PdNodeInput({ label, value, sharedNode, devices, gpuPerNode, instances, onChange, modes, parallelism, onParChange, showSingleMode }) {
   const showPills = Array.isArray(modes) && (modes.length > 1 || showSingleMode) && typeof onParChange === "function";
   return (
     <div className="inline-flex flex-wrap items-center gap-2">
@@ -3809,14 +3851,14 @@ function PdNodeInput({ label, value, sharedNode, devices, gpuPerNode, onChange, 
           <input
             type="number"
             min={1}
-            max={16}
+            max={MAX_NODES}
             aria-label={`${label} node count`}
             value={value}
             onChange={(e) => onChange(e.target.value)}
             className="w-14 px-2 py-1 text-sm font-mono tabular-nums rounded-md border border-border bg-background focus:outline-none focus:ring-1 focus:ring-vllm-blue/40"
           />
           <span className="text-xs text-muted-foreground tabular-nums">
-            × {gpuPerNode} = {value * gpuPerNode}{devices && ` · ${deviceRange(devices)} per node`}
+            × {gpuPerNode}{instances ? ` × ${instances} instance${instances === 1 ? "" : "s"}` : ""} = {value * gpuPerNode * (instances ?? 1)}{devices && ` · ${deviceRange(devices)} per node`}
           </span>
         </>
       )}
@@ -4508,7 +4550,7 @@ function MultiNodeBlock({ result, verifyCmd, benchCmd, statusHeader, installMode
   );
 }
 
-function PdClusterBlock({ result, verifyCmd, benchCmd, statusHeader, onRankChange, installMode, dockerMeta, configSummary, endpointsControls, commandNote, onCopy }) {
+function PdClusterBlock({ result, verifyCmd, benchCmd, statusHeader, onRankChange, onInstanceChange, installMode, dockerMeta, configSummary, endpointsControls, commandNote, onCopy }) {
   // Tabs: Prefill · Decode · Router.
   // Each pool (prefill/decode) now carries its own `nodes`, `parallelism`,
   // `dpSize`, `poolGpus` meta — rendered above the command so the reader
@@ -4523,9 +4565,11 @@ function PdClusterBlock({ result, verifyCmd, benchCmd, statusHeader, onRankChang
   // Prefill/decode use the vLLM image. SMG has its own CPU-only router
   // image; vllm-router keeps its pip command and install hint.
   const routerDocker = isDocker && result.router.dockerCommand;
+  const quoteWorkerEnv = !!(result.prefill.instanceCount || result.decode.instanceCount);
+  const deviceUnit = dockerMeta.isNpu ? "NPU" : "GPU";
   const wrap = ({ command, env, devices }) =>
     isDocker
-      ? buildDockerRun({ ...dockerMetaForDevices(dockerMeta, devices), command, env, setupCommand: result.workerDockerSetup,
+      ? buildDockerRun({ ...dockerMetaForDevices(dockerMeta, devices), command, env, quoteEnv: quoteWorkerEnv, setupCommand: result.workerDockerSetup,
         // RDMA connectors (Mooncake, MoRI-IO) need host networking and locked memory.
         hostNetwork: result.transport === "grpc" || !!result.kvConnector?.docker?.host_network,
         extraFlags: result.kvConnector?.docker?.flags || [] })
@@ -4566,7 +4610,7 @@ function PdClusterBlock({ result, verifyCmd, benchCmd, statusHeader, onRankChang
   // Docker mode folds env into `-e` flags inside `docker run` for prefill /
   // decode, so no prelude there. Router (and pip mode) keep the export-style
   // env lines (the SMG container command needs no environment prelude).
-  const prelude = isDocker && !active.isRouter ? "" : envToExports(active.env);
+  const prelude = isDocker && !active.isRouter ? "" : envToExports(active.env, quoteWorkerEnv && !!active.meta);
   const fullScript = prelude ? `${prelude}\n\n${active.command}` : active.command;
   return (
     <div>
@@ -4611,8 +4655,8 @@ function PdClusterBlock({ result, verifyCmd, benchCmd, statusHeader, onRankChang
           # {result.sharedNode
             ? `Shared node · ${deviceRange(active.meta.devices)} · ${active.meta.parallelism.toUpperCase()}`
             : active.meta.nodes === 0
-            ? `Co-located half-node · ${active.meta.poolGpus} GPU · ${active.meta.parallelism.toUpperCase()}`
-            : `${active.meta.nodes} node${active.meta.nodes === 1 ? "" : "s"} × ${(active.meta.poolGpus / Math.max(1, active.meta.nodes))} GPU = ${active.meta.poolGpus} GPU · ${active.meta.parallelism.toUpperCase()}`}
+            ? `Co-located half-node · ${active.meta.poolGpus} ${deviceUnit} · ${active.meta.parallelism.toUpperCase()}`
+            : `${active.meta.nodes} node${active.meta.nodes === 1 ? "" : "s"} × ${(active.meta.poolGpus / Math.max(1, active.meta.nodes))} ${deviceUnit} = ${active.meta.poolGpus} ${deviceUnit} · ${active.meta.parallelism.toUpperCase()}`}
           {!result.sharedNode && active.meta.devices && ` · ${deviceRange(active.meta.devices)} per node`}
           {` · TP=${active.meta.tp}${active.meta.pp > 1 ? ` · PP=${active.meta.pp}` : ""}`}
           {result.prefill.pcp > 1 && ` · PCP=${active.meta.pcp}`}
@@ -4620,6 +4664,20 @@ function PdClusterBlock({ result, verifyCmd, benchCmd, statusHeader, onRankChang
             <> {" · DP="}{active.meta.dpSize}{" (dp_local="}{active.meta.dpLocal}{", one vllm serve per node)"}</>
           )}
         </div>
+      )}
+      {active.meta?.instanceCount && (
+        <label className="px-4 pt-2 flex items-center gap-2 text-[11px] text-[var(--command-fg)]/70">
+          Instance
+          <select
+            aria-label={`${active.label} instance`}
+            value={active.meta.currentInstance}
+            onChange={(e) => onInstanceChange(active.id, Number(e.target.value))}
+            className="rounded border border-[var(--command-fg)]/20 px-1 font-mono bg-[var(--command-bg)]"
+          >
+            {Array.from({ length: active.meta.instanceCount }, (_, i) => <option key={i} value={i}>{i + 1}</option>)}
+          </select>
+          {active.meta.engineId != null && <span className="font-mono">engine_id {active.meta.engineId}</span>}
+        </label>
       )}
       {!active.isRouter && active.meta?.nodes > 1 && onRankChange && (
         <div className="px-4 pt-2 pb-0 flex items-center gap-2 text-[11px] text-[var(--command-fg)]/70 flex-wrap">

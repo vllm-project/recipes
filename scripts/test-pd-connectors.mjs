@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import yaml from "js-yaml";
 import { buildDockerArgv, buildDockerRun, computeDockerMeta, pdConnectorKey, pdConnectorUnavailableReason, resolveCommand } from "../src/lib/command-synthesis.js";
 import { applyPresetArgOps, validatePresets } from "../src/lib/recipe-presets.js";
-import { pickPdNodes, renderCommand } from "../src/lib/recipe-render.js";
+import { pickPdNodes, renderCommand, resolveSelection } from "../src/lib/recipe-render.js";
+import { selectionMarkdown, selectionUrls } from "../src/lib/recipe-markdown.js";
 import { contentDir } from "../src/lib/content-root.js";
 import { detectPlaceholdersAll, substitute } from "../src/lib/cluster-endpoints.js";
 import { ascendPdPools, ascendPdRecipe, sharedAscendPdRecipe } from "./fixtures/ascend-pd.mjs";
@@ -827,4 +829,317 @@ test("PD topology placeholders, role edits and connector selection share the fin
   const inconsistent = ascendPdRecipe();
   inconsistent.presets.ascend_pd.roles.decode.args = ["--tensor-parallel-size", "2"];
   assert.throws(() => ascend(inconsistent), RangeError, "late flags must not disagree with the router and connector topology");
+});
+
+// Two eight-device nodes per engine, matching the ordinary 950DT GLM topology:
+// PP2/TP8 Prefill and external DP16/TP1 Decode. Instances own disjoint hosts.
+function instanceRecipe(prefills, decodes) {
+  const fixture = ascendPdRecipe();
+  const { prefill, decode } = fixture.presets.ascend_pd.roles;
+  Object.assign(prefill, { nodes: 2, pp: 2, args: ["--seed", "7"] });
+  Object.assign(decode, { nodes: 2, tp: 1 });
+  if (prefills > 1) prefill.instances = [
+    { engine_id: "0" },
+    { engine_id: "P-west", args: ["--port", "8100", "--max-num-seqs", "32"],
+      env: { HCCL_BUFFSIZE: "256" }, remove_args: ["--seed"] },
+  ];
+  if (decodes > 1) decode.instances = [{}, { args: ["--port", "8200"] }];
+  return fixture;
+}
+
+function instanceNodes(role, count) {
+  if (count === 1 && !role.instances) return [role.node_commands];
+  assert.ok(Array.isArray(role.instances), "publish the nodes of every declared instance");
+  assert.deepEqual(role.instances.map((instance) => instance.instance_index), Array.from({ length: count }, (_, i) => i));
+  return role.instances.map((instance) => instance.node_commands);
+}
+
+test("instance workers bind locally and resolve role address templates against their own hosts", () => {
+  for (const nodes of [1, 2]) {
+    const recipe = instanceRecipe(2, 2);
+    const { prefill, decode } = recipe.presets.ascend_pd.roles;
+    prefill.env.CONTROL = "tcp://$PREFILL_NODE_1:9000";
+    prefill.env.VLLM_HOST_IP = "${PREFILL_NODE_1}";
+    decode.nodes = nodes;
+    decode.args = nodes === 1 ? ["--host=$DECODE_NODE_1"] : ["--host", "$DECODE_NODE_1"];
+    decode.args.push("--data-parallel-address", "${DECODE_NODE_1}");
+    Object.assign(decode.env, {
+      MASTER_ADDR: "$DECODE_NODE_1",
+      SIDE_CHANNEL: "tcp://${DECODE_NODE_1}:9100",
+    });
+    decode.json_args["--kv-transfer-config"] = {
+      kv_ip: "$DECODE_NODE_1",
+      kv_connector_extra_config: {
+        addresses: ["${DECODE_NODE_1}suffix", "$PREFILL_NODE_1", "$DECODE_NODE_10", "$DECODE_NODE_1suffix"],
+      },
+    };
+    const r = renderAscendPreset(recipe);
+    const tpFollower = r.prefill.instances[1].node_commands[1];
+    assert.equal(tpFollower.env.CONTROL, "tcp://$PREFILL_NODE_3:9000");
+    assert.equal(tpFollower.env.VLLM_HOST_IP, "${PREFILL_NODE_4}");
+    for (const [i, group] of r.decode.instances.entries()) {
+      const head = `DECODE_NODE_${i * nodes + 1}`;
+      for (const [rank, node] of group.node_commands.entries()) {
+        const local = `DECODE_NODE_${i * nodes + rank + 1}`;
+        assert.equal(node.env.MASTER_ADDR, "$" + head);
+        assert.equal(node.env.HCCL_IF_IP, "$" + local);
+        assert.equal(node.env.SIDE_CHANNEL, "tcp://${" + local + "}:9100");
+        for (const argv of [node.argv, node.docker_argv]) {
+          if (nodes === 1) assert.ok(argv.includes("--host=$" + local));
+          else assert.equal(flag(argv, "--host"), "$" + local);
+          assert.equal(flag(argv, "--data-parallel-address"), "${" + head + "}");
+          const config = JSON.parse(flag(argv, "--kv-transfer-config"));
+          assert.equal(config.engine_id, `decode-${i}`);
+          assert.equal(config.kv_ip, "$" + head);
+          assert.deepEqual(config.kv_connector_extra_config.addresses,
+            ["${" + head + "}suffix", "$PREFILL_NODE_1", "$DECODE_NODE_10", "$DECODE_NODE_1suffix"]);
+        }
+      }
+    }
+    delete decode.instances;
+    delete prefill.instances;
+    const plain = renderAscendPreset(recipe);
+    assert.equal(plain.decode.env.SIDE_CHANNEL, "tcp://${DECODE_NODE_1}:9100");
+    assert.equal(kvCfg(plain, "decode").kv_ip, "$DECODE_NODE_1");
+  }
+});
+
+test("dedicated instances repeat the role's ordered devices and UB mounts on each host", () => {
+  const recipe = instanceRecipe(2, 2);
+  recipe.variants.default.hardware_overrides = { ascend_950dt: { docker_ub: true } };
+  const { prefill, decode } = recipe.presets.ascend_pd.roles;
+  prefill.devices = [6, 2];
+  decode.devices = [7, 5, 3];
+  const r = renderAscendPreset(recipe);
+  assert.equal(r.node_count, 8);
+  assert.equal(r.prefill.tp, 2);
+  assert.equal(r.decode.dpLocal, 3);
+  assert.equal(r.decode.dpSize, 6);
+  for (const role of ["prefill", "decode"]) {
+    const ids = recipe.presets.ascend_pd.roles[role].devices;
+    for (const [i, nodes] of instanceNodes(r[role], 2).entries()) {
+      const head = `$${role.toUpperCase()}_NODE_${2 * i + 1}`;
+      for (const [rank, node] of nodes.entries()) {
+        const cfg = JSON.parse(flag(node.argv, "--kv-transfer-config"));
+        assert.equal(cfg.engine_id, role === "prefill" ? prefill.instances[i].engine_id : `decode-${i}`);
+        assert.equal(flag(node.argv, role === "prefill" ? "--master-addr" : "--data-parallel-address"), head);
+        if (role === "decode") assert.equal(flag(node.argv, "--data-parallel-start-rank"), String(3 * rank));
+        assert.equal(node.env.ASCEND_RT_VISIBLE_DEVICES, ids.join(","));
+        assert.deepEqual(node.docker_argv.filter(arg => /^\/dev\/davinci\d+$/.test(arg)), ids.map(id => `/dev/davinci${id}`));
+        assert.deepEqual([...node.docker_command.matchAll(/--device \/dev\/davinci(\d+)\b/g)].map(match => Number(match[1])), ids);
+        for (const resource of ["/dev/uburma", "/etc/hixlep:/etc/hixlep:ro"]) {
+          assert.ok(node.docker_argv.includes(resource));
+          assert.ok(node.docker_command.includes(resource));
+        }
+      }
+    }
+  }
+  const decoderHosts = r.router.argv.slice(r.router.argv.indexOf("--decoder-hosts") + 1, r.router.argv.indexOf("--decoder-ports"));
+  assert.deepEqual(decoderHosts, [1, 2, 3, 4].flatMap(n => Array(3).fill(`$DECODE_NODE_${n}`)));
+});
+
+test("a shared-node pool rejects even one explicitly declared instance", () => {
+  for (const role of ["prefill", "decode"]) {
+    const fixture = sharedAscendPdRecipe("ascend_950dt");
+    fixture.presets.ascend_pd.roles[role].instances = [{}];
+    assert.throws(() => renderAscendPreset(fixture), /shared_node.*instances/);
+  }
+});
+
+for (const [prefills, decodes] of [[2, 1], [1, 2], [2, 2]]) {
+  test(`Ascend ${prefills}P${decodes}D routes every endpoint and restarts ranks within each instance`, () => {
+    const fixture = instanceRecipe(prefills, decodes);
+    for (const [role, config] of Object.entries(fixture.presets.ascend_pd.roles)) {
+      config.json_args["--kv-transfer-config"] = { MooncakeConnectorV2: {
+        kv_connector: "MooncakeConnectorV1", kv_port: role === "prefill" ? "30000" : "30300",
+        kv_connector_extra_config: { use_ascend_direct: true, prefill: { pp_layer_partition: "42,36" } },
+      } };
+    }
+    const r = renderAscendPreset(fixture);
+    assert.equal(r.node_count, (prefills + decodes) * 2);
+    const implicit = ascend(fixture, 0, "mooncake_ascend", strategies, [], null);
+    assert.equal(implicit.prefill.nodes, 2);
+    assert.equal(implicit.decode.nodes, 2);
+    assert.deepEqual(implicit.router.argv, r.router.argv);
+    const pHosts = [], pPorts = [], dHosts = [], dPorts = [];
+    for (const [index, nodes] of instanceNodes(r.prefill, prefills).entries()) {
+      const head = `$PREFILL_NODE_${index * 2 + 1}`;
+      pHosts.push(head);
+      pPorts.push(index === 0 ? "8001" : "8100");
+      assert.deepEqual(nodes.map((node) => node.node_rank), [0, 1]);
+      for (const node of nodes) {
+        assert.equal(flag(node.argv, "--tensor-parallel-size"), "8");
+        assert.equal(flag(node.argv, "--pipeline-parallel-size"), "2");
+        assert.equal(flag(node.argv, "--nnodes"), "2");
+        assert.equal(flag(node.argv, "--node-rank"), String(node.node_rank));
+        assert.equal(flag(node.argv, "--master-addr"), head);
+        assert.equal(node.env.HCCL_IF_IP, `$PREFILL_NODE_${index * 2 + node.node_rank + 1}`);
+        assert.equal(node.argv.includes("--headless"), node.node_rank === 1);
+        assert.equal(flag(node.argv, "--port"), pPorts.at(-1));
+        assert.equal(node.argv.includes("--seed"), index === 0);
+        assert.equal(node.env.HCCL_BUFFSIZE, index === 1 ? "256" : undefined);
+        if (index === 1) assert.equal(flag(node.argv, "--max-num-seqs"), "32");
+        const cfg = JSON.parse(flag(node.argv, "--kv-transfer-config"));
+        if (prefills > 1) assert.equal(cfg.engine_id, index === 0 ? "0" : "P-west");
+        assert.equal(cfg.kv_connector, "MooncakeConnectorV1");
+        assert.equal(cfg.kv_port, "30000");
+        assert.deepEqual(cfg.kv_connector_extra_config.prefill, { dp_size: 1, tp_size: 8, pp_size: 2, pp_layer_partition: "42,36" });
+        assert.equal(cfg.kv_connector_extra_config.decode.dp_size, 16);
+      }
+    }
+    for (const [index, nodes] of instanceNodes(r.decode, decodes).entries()) {
+      const port = index === 0 ? 8002 : 8200;
+      assert.deepEqual(nodes.map((node) => node.node_rank), [0, 1]);
+      for (const node of nodes) {
+        const host = `$DECODE_NODE_${index * 2 + node.node_rank + 1}`;
+        assert.equal(node.env.HCCL_IF_IP, host);
+        assert.equal(flag(node.argv, "--data-parallel-address"), `$DECODE_NODE_${index * 2 + 1}`);
+        assert.equal(flag(node.argv, "--data-parallel-start-rank"), String(node.node_rank * 8));
+        assert.equal(flag(node.argv, "--data-parallel-size"), "16");
+        assert.equal(flag(node.argv, "--data-parallel-size-local"), "8");
+        assert.ok(node.argv.includes("--data-parallel-multi-port-external-lb"));
+        const cfg = JSON.parse(flag(node.argv, "--kv-transfer-config"));
+        assert.equal(cfg.kv_connector, "MooncakeConnectorV1");
+        assert.equal(cfg.kv_port, "30300");
+        if (decodes > 1) assert.equal(cfg.engine_id, `decode-${index}`);
+        dHosts.push(...Array(8).fill(host));
+        dPorts.push(...Array.from({ length: 8 }, (_, rank) => String(port + rank)));
+      }
+    }
+    const argv = r.router.argv;
+    assert.deepEqual(argv.slice(argv.indexOf("--prefiller-hosts")),
+      ["--prefiller-hosts", ...pHosts, "--prefiller-ports", ...pPorts, "--decoder-hosts", ...dHosts, "--decoder-ports", ...dPorts]);
+  });
+}
+
+test("each instance applies root and child KV edits after connector composition", () => {
+  const fixture = instanceRecipe(2, 1);
+  const preset = fixture.presets.ascend_pd;
+  preset.select.kv_offload = "simple";
+  for (const [i, instance] of preset.roles.prefill.instances.entries()) {
+    const port = i === 0 ? 30000 : 30200;
+    instance.json_args = { "--kv-transfer-config": { kv_port: port, MooncakeConnectorV2: { kv_port: port } } };
+  }
+  const r = renderAscendPreset(fixture);
+  for (const [index, nodes] of instanceNodes(r.prefill, 2).entries()) {
+    for (const node of nodes) {
+      const config = JSON.parse(flag(node.argv, "--kv-transfer-config"));
+      const [transfer, offload] = config.kv_connector_extra_config.connectors;
+      assert.equal(config.kv_connector, "MultiConnector");
+      assert.equal(config.engine_id, index === 0 ? "0" : "P-west");
+      assert.equal(config.kv_port, index === 0 ? 30000 : 30200);
+      assert.equal(transfer.kv_port, config.kv_port);
+      assert.equal(transfer.kv_connector, "MooncakeConnectorV2");
+      assert.ok(!Object.hasOwn(transfer, "engine_id"));
+      assert.equal(offload.kv_connector, "SimpleCPUOffloadConnector");
+      assert.equal(offload.kv_port, undefined);
+    }
+  }
+});
+
+test("MultiConnector sets the instance ID once and rejects conflicting child IDs", () => {
+  const fixture = instanceRecipe(1, 1);
+  const preset = fixture.presets.ascend_pd;
+  preset.select.kv_offload = "simple";
+  const role = preset.roles.prefill;
+  role.instances = [{ engine_id: "P" }];
+  const transfer = { engine_id: "P" };
+  role.json_args["--kv-transfer-config"] = { MooncakeConnectorV2: transfer };
+  const cfg = kvCfg(renderAscendPreset(fixture), "prefill");
+  assert.equal(cfg.engine_id, "P");
+  assert.ok(cfg.kv_connector_extra_config.connectors.every((c) => !Object.hasOwn(c, "engine_id")));
+  transfer.engine_id = "other-P";
+  assert.throws(() => renderAscendPreset(fixture), /child engine_id conflicts/);
+});
+
+test("PD query selection selects one launch and publishes all instance launches in JSON, Docker and Markdown", () => {
+  const fixture = instanceRecipe(2, 2);
+  const first = renderAscendPreset(fixture);
+  const query = new URLSearchParams({
+    hardware: "ascend_950dt", strategy: "pd_cluster", preset: "ascend_pd", features: "none",
+    prefill_instance: "1", prefill_rank: "1", decode_instance: "1", decode_rank: "0",
+  });
+  const resolved = resolveSelection(fixture, query, strategies, taxonomy);
+  const urls = selectionUrls("https://recipes.example", fixture.hf_id, query, "ascend_950dt");
+  const markdown = selectionMarkdown(fixture, resolved, { taxonomy, strategies, urls });
+  for (const [role, rank] of [["prefill", 1], ["decode", 0]]) {
+    const selected = resolved.rendering[role];
+    assert.equal(new URL(urls.json).searchParams.get(`${role}_instance`), "1");
+    assert.equal(resolved.selection.pd[role].instance, 1);
+    assert.equal(selected.current_instance, 1);
+    assert.deepEqual(selected.instances, first[role].instances);
+    assert.deepEqual(selected.node_commands, selected.instances[1].node_commands);
+    assert.deepEqual(selected.argv, selected.node_commands[rank].argv);
+    for (const { node_commands } of selected.instances) {
+      for (const node of node_commands) {
+        assert.equal(flag(node.docker_argv, "--kv-transfer-config"), flag(node.argv, "--kv-transfer-config"));
+        assert.equal(flag(node.docker_argv, "--port"), flag(node.argv, "--port"));
+        assert.ok(node.docker_argv.includes(`HCCL_IF_IP=${node.env.HCCL_IF_IP}`));
+        assert.ok(markdown.includes(node.command) && markdown.includes(node.docker_command));
+      }
+    }
+  }
+  assert.deepEqual(first.router.argv, resolved.rendering.router.argv);
+});
+
+test("strict rendering validates an unselected instance against its role topology", () => {
+  const fixture = instanceRecipe(2, 2);
+  fixture.presets.ascend_pd.roles.decode.instances[1].args.push("--tensor-parallel-size", "2");
+  assert.throws(() => renderAscendPreset(fixture), /decode.*tensor-parallel-size/i);
+});
+
+test("a point can replace one role's instance list while inheriting the other role", () => {
+  const fixture = instanceRecipe(2, 2);
+  const preset = fixture.presets.ascend_pd;
+  preset.points = { small: { label: "One prefill", roles: { prefill: { instances: [{ engine_id: "small-P" }] } } } };
+  const small = renderAscendPreset(fixture, "small");
+  assert.equal(small.prefill.nodes, 2);
+  assert.deepEqual(small.prefill.instances.map((instance) => instance.engine_id), ["small-P"]);
+  assert.deepEqual(small.decode.instances.map((instance) => instance.engine_id), ["decode-0", "decode-1"]);
+  assert.equal(small.node_count, 6);
+  assert.doesNotMatch(small.router.command, /PREFILL_NODE_[34]/);
+});
+
+test("the native and Docker worker shells preserve instance environment values", () => {
+  const fixture = instanceRecipe(2, 1);
+  const values = {
+    ASCEND_LOCAL_COMM_RES: '{"version":"1.3"}',
+    TUNING_TEXT: "cost $5 and $TUNING_LABEL, 'quoted', `printf wrong` and $(printf wrong)",
+    TUNING_CACHE: "${recipe_cache}/models",
+    TUNING_CONFIG_PATH: "/tmp/worker's config.json",
+    HCCL_SOCKET_IFNAME: "$NIC_NAME",
+  };
+  Object.assign(fixture.presets.ascend_pd.roles.prefill.instances[1].env, values, {
+    OPTIONAL_NIC: "${OPTIONAL_NIC}",
+  });
+  fixture.presets.ascend_pd.roles.prefill.env.LD_LIBRARY_PATH = "/opt/mooncake:$LD_LIBRARY_PATH";
+  const query = new URLSearchParams({ hardware: "ascend_950dt", strategy: "pd_cluster",
+    preset: "ascend_pd", prefill_instance: "1", features: "none" });
+  const resolved = resolveSelection(fixture, query, strategies, taxonomy);
+  const node = resolved.rendering.prefill.node_commands[0];
+  const urls = selectionUrls("https://recipes.example", fixture.hf_id, query, "ascend_950dt");
+  const markdown = selectionMarkdown(fixture, resolved, { taxonomy, strategies, urls });
+  const native = markdown.split("```bash\n").map((s) => s.split("\n```")[0]).find((s) => s.endsWith(node.command));
+  assert.ok(native);
+  assert.match(native, /^export OPTIONAL_NIC$/m);
+
+  const shell = process.env.RECIPES_TEST_SHELL || (process.platform === "win32"
+    ? path.join(process.env.ProgramFiles || "C:/Program Files", "Git/bin/bash.exe") : "/bin/sh");
+  const env = { ...process.env, NIC_NAME: "test NIC", PREFILL_NODE_3: "10.0.0.3",
+    TUNING_LABEL: "two words", recipe_cache: "/tmp/cache with spaces", LD_LIBRARY_PATH: "/opt/host/lib" };
+  const run = (script) => execFileSync(shell, ["-c", script], { env, encoding: "utf8" }).split("\0").slice(0, -1);
+  const expected = { ...values, HCCL_SOCKET_IFNAME: env.NIC_NAME, HCCL_IF_IP: env.PREFILL_NODE_3,
+    TUNING_TEXT: values.TUNING_TEXT.replace("$TUNING_LABEL", env.TUNING_LABEL),
+    TUNING_CACHE: `${env.recipe_cache}/models`, LD_LIBRARY_PATH: "/opt/mooncake:/opt/host/lib" };
+  const nativeEnv = Object.keys(expected).map((key) => `"$${key}"`).join(" ");
+  assert.deepEqual(run(`vllm() { printf '%s\\0' ${nativeEnv}; }\n${native}`), Object.values(expected));
+  const docker = run(`docker() { printf '%s\\0' "$@"; }\n${node.docker_command}`);
+  for (const argv of [docker, node.docker_argv]) {
+    assert.ok(argv.some((value, index) => value === "OPTIONAL_NIC" && argv[index - 1] === "-e"));
+  }
+  for (const [key, value] of Object.entries(expected)) {
+    assert.ok(docker.includes(`${key}=${value}`), key);
+    assert.ok(node.docker_argv.includes(`${key}=${node.env[key]}`), key);
+  }
+  assert.ok(docker.includes(`${values.TUNING_CONFIG_PATH}:${values.TUNING_CONFIG_PATH}:ro`));
 });
