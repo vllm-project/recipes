@@ -689,9 +689,13 @@ frontends:
 # comment), `docker: false` (no published image carries the option, so the
 # Docker path is hidden while it's active, and the option is unavailable where
 # the recipe offers no pip install on that hardware), `env` (extra serve env
-# while active; `env` values and `setup` may use `{tp_size}`), `docs_url`, and
-# `requires_opt_in` (true = fail-CLOSED: disabled until the recipe lists the
-# option as `verified` under `kv_offload_support`). `setup` and `{tp_size}`
+# while active; `env` values and `setup` may use `{tp_size}`), `docs_url`,
+# `replica_scaled` (map of a dotted key path in the option's
+# `--kv-transfer-config` to an amount per device; synthesis sets that key to the
+# amount times the devices one data-parallel replica occupies on a node, for a
+# connector sized per replica), and `requires_opt_in` (true = fail-CLOSED:
+# disabled until the recipe lists the option as `verified` or `supported` under
+# `kv_offload_support`). `setup` and `{tp_size}`
 # render on single-node strategies only: the build rejects an option that uses
 # them unless its `strategies` lists only single-node strategies and it has no
 # `pd` block.
@@ -961,6 +965,25 @@ kv_offload:
           UMBP_DRAM_CAPACITY=${UMBP_DRAM_CAPACITY:-$((512 * 1024**3))} \
           UMBP_DRAM_USE_HUGEPAGES=0 \
           "$MORI_DIR/umbp_standalone_server" unix:///dev/shm/umbp/standalone.grpc.sock
+  hisparse:
+    display_name: "HiSparse (sparse-attention KV in host memory)"
+    label: "HiSparse"
+    order: 7
+    # Fail-closed: only sparse-attention (DSA / QSA) models can run it.
+    requires_opt_in: true
+    brands:
+      - NVIDIA
+      - AMD
+    docs_url: "https://docs.vllm.ai/en/latest/design/hisparse.html"
+    description: "Keeps the main sparse-attention KV cache in host memory and only a hot subset on the GPU, raising long-context concurrency. 128 GiB of host RAM per GPU of each data-parallel replica. Under Prefill/Decode it runs on decode, which imports prefill's KV into its host tier."
+    args:
+      - "--kv-transfer-config"
+      - '{"kv_connector":"HiSparseConnector","kv_role":"kv_both","kv_connector_extra_config":{"host_pool_gib":128}}'
+    # host_pool_gib is per data-parallel replica.
+    replica_scaled:
+      kv_connector_extra_config.host_pool_gib: 128
+    pd:
+      roles: [decode]
   ascend_store_mooncake:
     display_name: "Ascend Store · Mooncake"
     label: "Ascend Store · Mooncake"

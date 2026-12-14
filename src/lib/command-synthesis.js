@@ -835,6 +835,34 @@ function kvOptionConfig(option) {
   return i >= 0 ? JSON.parse(args[i + 1]) : null;
 }
 
+// Devices one data-parallel replica of `args` occupies on a node.
+function replicaDevicesPerNode(args, hwProfile) {
+  const perNode = typeof hwProfile?.gpu_count === "number" ? hwProfile.gpu_count : 1;
+  const width = [["--tensor-parallel-size", "-tp"], ["--pipeline-parallel-size", "-pp"], ["--prefill-context-parallel-size", "-pcp"]]
+    .reduce((n, flags) => n * flags.reduce((v, f) => lastIntFlag(args, f, v), 1), 1);
+  return Math.min(width, perNode);
+}
+
+// The option's config with its `replica_scaled` keys sized for the replica `args` run.
+function scaledKvOptionConfig(option, args, hwProfile) {
+  const config = kvOptionConfig(option);
+  if (!config || !option.replica_scaled) return config;
+  const devices = replicaDevicesPerNode(args, hwProfile);
+  for (const [path, perDevice] of Object.entries(option.replica_scaled)) {
+    const keys = path.split(".");
+    const parent = keys.slice(0, -1).reduce((o, k) => (o[k] ??= {}), config);
+    parent[keys.at(-1)] = perDevice * devices;
+  }
+  return config;
+}
+
+function kvOptionArgs(option, args, hwProfile) {
+  const own = [...(option.args || [])];
+  if (!option.replica_scaled) return own;
+  own[own.lastIndexOf("--kv-transfer-config") + 1] = JSON.stringify(scaledKvOptionConfig(option, args, hwProfile));
+  return own;
+}
+
 /**
  * Default parallelism of one PD pool: recipe override → strategy YAML → "tp".
  * Not snapped to pdPoolModes; callers do that.
@@ -1021,7 +1049,7 @@ export function isKvOffloadAllowedForStrategy(option, strategyName, strategy) {
 
 /**
  * Recipe gate: a fixed pool requires its own qualified preset. Other
- * opt-in options require a verified entry in kv_offload_support.
+ * opt-in options require a verified or supported entry in kv_offload_support.
  */
 export function isKvOffloadSupportedForRecipe(option, optionKey, recipe) {
   if (!option) return false;
@@ -1029,7 +1057,7 @@ export function isKvOffloadSupportedForRecipe(option, optionKey, recipe) {
   if (support === "unsupported") return false;
   if (option.requires_pool_preset) return Object.values(recipe?.presets || {})
     .some((p) => (p.pd_launch || p.single_engine_pool) && p.select?.kv_offload === optionKey);
-  return option.requires_opt_in ? support === "verified" : true;
+  return option.requires_opt_in ? support === "verified" || support === "supported" : true;
 }
 
 /**
@@ -2820,7 +2848,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
     //    --kv-transfer-config is appended last so it wins the last-wins
     //    dedupe over any earlier occurrence. `kvOpt` is pre-gated above.
     if (kvOpt && strategy.deploy_type !== "pd_cluster") {
-      args.push(...(kvOpt.args || []));
+      args.push(...kvOptionArgs(kvOpt, args, hwProfile));
     }
     if (singlePool) {
       // Canonicalize aliases before the usual preset JSON edits and last-wins
@@ -2851,7 +2879,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
     // A composing KV-offload option that declares `pd.roles` (Simple CPU
     // offload: prefill only) joins those roles' transfer connector the same way.
     const pdTier = strategy.deploy_type === "pd_cluster" && roleOverride
-      && kvOpt?.pd?.roles?.includes(roleOverride) ? kvOptionConfig(kvOpt) : null;
+      && kvOpt?.pd?.roles?.includes(roleOverride) ? scaledKvOptionConfig(kvOpt, args, hwProfile) : null;
     if (pdTier) {
       args.push("--kv-transfer-config", JSON.stringify(multiConnector([pdTransferConfig(roleOverride), pdTier])));
     }

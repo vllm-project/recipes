@@ -195,3 +195,36 @@ test("setup and {tp_size} are rejected outside single-node strategies", () => {
   assert.equal(check({ strategies: ["single_node_tp"], hardware_overrides: { cpu: { setup: "source a.sh\n# done" } } }).length, 1, "setup ending in a comment");
   assert.deepEqual(check({ args: ["--x"] }), [], "options without setup / {tp_size} are unrestricted");
 });
+
+test("HiSparse is fail-closed and sizes its host pool per data-parallel replica", () => {
+  const moe = (extra = {}) => recipe({
+    model: { model_id: "test/kv-offload", base_args: [], architecture: "moe" },
+    compatible_strategies: ["single_node_tp", "single_node_dep", "multi_node_tp", "pd_cluster"],
+    ...extra,
+  });
+  const at = (r, strategy, hwId, nodes = 1, pools = null) =>
+    resolveCommand(r, "default", strategy, hwId, [], strategies, taxonomy, [], nodes, pools, {}, "hisparse");
+  const pool = (argv) => {
+    const raw = flag(argv, "--kv-transfer-config");
+    if (raw === undefined) return undefined;
+    const cfg = JSON.parse(raw);
+    const hs = cfg.kv_connector === "MultiConnector"
+      ? cfg.kv_connector_extra_config.connectors.find((c) => c.kv_connector === "HiSparseConnector")
+      : cfg;
+    return hs?.kv_connector === "HiSparseConnector" ? hs.kv_connector_extra_config.host_pool_gib : undefined;
+  };
+
+  assert.equal(pool(at(moe(), "single_node_tp", "h200").argv), undefined, "not offered without kv_offload_support");
+  const r = moe({ kv_offload_support: { hisparse: "supported" } });
+  assert.equal(pool(at(r, "single_node_tp", "h200").argv), 1024, "TP8: one replica per node");
+  assert.equal(pool(at(r, "single_node_tp", "gb200").argv), 512, "TP4 on a four-GPU tray");
+  assert.equal(pool(at(r, "single_node_dep", "h200").argv), 128, "DEP8: one GPU per replica");
+  const tp16 = at(r, "multi_node_tp", "h200", 2);
+  for (const argv of [tp16.headArgv, ...tp16.workerArgvs]) assert.equal(pool(argv), 1024, "TP16 holds a copy on each node");
+
+  const pd = at(r, "pd_cluster", "h200", 1, { prefill: { nodes: 1 }, decode: { nodes: 1 } });
+  assert.equal(pool(pd.prefill.argv), undefined, "prefill runs plain NIXL");
+  const decode = JSON.parse(flag(pd.decode.argv, "--kv-transfer-config"));
+  assert.deepEqual(decode.kv_connector_extra_config.connectors.map((c) => c.kv_connector), ["NixlConnector", "HiSparseConnector"]);
+  assert.ok(pool(pd.decode.argv) > 0);
+});
