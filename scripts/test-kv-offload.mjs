@@ -222,7 +222,15 @@ test("HiSparse is fail-closed and sizes its host pool per data-parallel replica"
   const tp16 = at(r, "multi_node_tp", "h200", 2);
   for (const argv of [tp16.headArgv, ...tp16.workerArgvs]) assert.equal(pool(argv), 1024, "TP16 holds a copy on each node");
 
-  const pd = at(r, "pd_cluster", "h200", 1, { prefill: { nodes: 1 }, decode: { nodes: 1 } });
+  for (const id of ["h100", "b200", "b300", "gb200", "mi355x"]) assert.ok(isKvOffloadBrandSupported(taxonomy.kv_offload.hisparse, hw(id), id), id);
+  for (const id of ["rtx_pro_6000", "dgx_spark_gb10", "mi300x", "vr200"]) assert.ok(!isKvOffloadBrandSupported(taxonomy.kv_offload.hisparse, hw(id), id), id);
+
+  const pools = { prefill: { nodes: 1 }, decode: { nodes: 1 } };
+  const noPd = moe({ kv_offload_support: { hisparse: { default: "supported", pd_cluster: "unsupported" } } });
+  assert.equal(pool(at(noPd, "single_node_tp", "h200").argv), 1024, "per-strategy map: default applies");
+  assert.equal(pool(at(noPd, "pd_cluster", "h200", 1, pools).decode.argv), undefined, "per-strategy map: pd_cluster opted out");
+
+  const pd = at(r, "pd_cluster", "h200", 1, pools);
   assert.equal(pool(pd.prefill.argv), undefined, "prefill runs plain NIXL");
   const decode = JSON.parse(flag(pd.decode.argv, "--kv-transfer-config"));
   assert.deepEqual(decode.kv_connector_extra_config.connectors.map((c) => c.kv_connector), ["NixlConnector", "HiSparseConnector"]);

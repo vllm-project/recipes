@@ -317,7 +317,7 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
         ],
       },
       kv_cache_strategy_hardware: keyed({ enum: kvStores }, keyed(gpuId, { const: "unsupported" })),
-      kv_offload_support: keyed({ enum: kvOffload }, status),
+      kv_offload_support: keyed({ enum: kvOffload }, { anyOf: [status, keyed({ anyOf: [strategyId, { const: "default" }] }, status)] }),
       strategy_hardware: keyed(strategyId, keyed(hwKey, { enum: ["supported", "unsupported"] })),
       hardware_overrides: keyed(hwKey, extraArgsEnv({ install_note: { type: "string" } })),
       // looked up by exact profile id

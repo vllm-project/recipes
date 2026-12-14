@@ -1,8 +1,9 @@
+export { kvOffloadSupportStatus } from "./recipe-presets.js";
 import { ascendDockerArgv, ascendDockerFlags, supportsAscendUb } from "./ascend-docker.js";
 import { reserveTransferPorts } from "./transfer-ports.js";
 import { resolveInstanceTopology, supportsDcpSize, validateInstanceDeviceIds, validateInstanceDeviceMask } from "./instance-topology.js";
 import { poolProcessFlags, poolRoleMeta, renderAscendPoolLaunch, renderSingleEnginePool, singleEnginePoolConnector, validateSingleEnginePool, verifyPoolProcessFlags } from "./ascend-pool-launch.js";
-import { BASELINE, applyPresetArgOps, effectivePreset, overrideCompanion, toggleOwnedFlags, matchingPresets, presetImage, presetPoints, resolvePresetKey, supportsInstanceTopology, validatePoolPreset, withPreset } from "./recipe-presets.js";
+import { BASELINE, applyPresetArgOps, effectivePreset, kvOffloadSupportStatus, overrideCompanion, toggleOwnedFlags, matchingPresets, presetImage, presetPoints, resolvePresetKey, supportsInstanceTopology, validatePoolPreset, withPreset } from "./recipe-presets.js";
 import { isEnvPassthrough, shellEnvAssignment, shellEnvValue, shellQuote } from "./env-format.js";
 import { pdInstanceHostValue, pdInstanceTransfer, pdNodeHost, recordPdInstanceTransfer, setPdInstanceEngineId, validatePdInstanceDelta } from "./pd-instances.js";
 export { supportsAscendUb } from "./ascend-docker.js";
@@ -1051,9 +1052,9 @@ export function isKvOffloadAllowedForStrategy(option, strategyName, strategy) {
  * Recipe gate: a fixed pool requires its own qualified preset. Other
  * opt-in options require a verified or supported entry in kv_offload_support.
  */
-export function isKvOffloadSupportedForRecipe(option, optionKey, recipe) {
+export function isKvOffloadSupportedForRecipe(option, optionKey, recipe, strategyName) {
   if (!option) return false;
-  const support = recipe?.kv_offload_support?.[optionKey];
+  const support = kvOffloadSupportStatus(recipe, optionKey, strategyName);
   if (support === "unsupported") return false;
   if (option.requires_pool_preset) return Object.values(recipe?.presets || {})
     .some((p) => (p.pd_launch || p.single_engine_pool) && p.select?.kv_offload === optionKey);
@@ -1070,7 +1071,7 @@ export function isKvOffloadBrandSupported(option, hwProfile, hwProfileId = null)
   const allow = option?.brands;
   if ((!Array.isArray(allow) || allow.length === 0) && hwProfile?.requires_kv_offload_opt_in) return false;
   if (Array.isArray(allow) && allow.length > 0 && !allow.includes(hwProfile?.brand)) return false;
-  return hardwareKeyedValue(option?.hardware, hwProfile, hwProfileId) !== "unsupported";
+  return isModeSupported(option, hwProfile, hwProfileId);
 }
 
 /**
@@ -2113,7 +2114,7 @@ export function resolveCommand(...params) {
   const pick = resolvePresetKey(recipe, hwProfileId, strategyName, params[17], variantKey);
   const candidate = recipe?.presets?.[pick];
   const backend = candidate?.select?.kv_offload;
-  const presetKey = (candidate?.pd_launch || candidate?.single_engine_pool) && (params[11] !== backend || recipe.kv_offload_support?.[backend] === "unsupported")
+  const presetKey = (candidate?.pd_launch || candidate?.single_engine_pool) && (params[11] !== backend || kvOffloadSupportStatus(recipe, backend, strategyName) === "unsupported")
     ? BASELINE : pick;
   const raw = recipe?.presets?.[presetKey];
   const hwProfile = taxonomy?.hardware_profiles?.[hwProfileId];
@@ -2468,7 +2469,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
   const kvOptHw = resolveKvOffloadOption(taxonomy?.kv_offload?.[kvOffload], hwProfile, hwProfileId);
   const kvOpt = kvOptHw && !kvOptHw.requires_pool_preset
     && isKvOffloadAllowedForStrategy(kvOptHw, strategyName, strategy)
-    && isKvOffloadSupportedForRecipe(kvOptHw, kvOffload, recipe)
+    && isKvOffloadSupportedForRecipe(kvOptHw, kvOffload, recipe, strategyName)
     && isKvOffloadBrandSupported(kvOptHw, hwProfile, hwProfileId)
     && isKvOffloadInstallable(kvOptHw, recipe, variant, hwProfile, hwProfileId)
     ? kvOptHw

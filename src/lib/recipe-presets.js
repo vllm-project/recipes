@@ -99,10 +99,19 @@ export function matchingPresets(recipe, hwId, strategyName, variantKey) {
   ].map(([key, p]) => ({ key, ...p }));
 }
 
+/**
+ * A recipe's `kv_offload_support` status for an option under a strategy: the
+ * entry itself, or for a per-strategy map its `<strategy>` key, else `default`.
+ */
+export function kvOffloadSupportStatus(recipe, optionKey, strategyName) {
+  const raw = recipe?.kv_offload_support?.[optionKey];
+  return raw && typeof raw === "object" ? (raw[strategyName] ?? raw.default) : raw;
+}
+
 export function matchingPoolPresets(recipe, hwId, strategyName, variantKey, backend) {
   return matchingPresets(recipe, hwId, strategyName, variantKey)
     .filter((p) => (p.pd_launch || p.single_engine_pool) && isAscendPoolOption(p.select?.kv_offload)
-      && recipe.kv_offload_support?.[p.select.kv_offload] !== "unsupported"
+      && kvOffloadSupportStatus(recipe, p.select.kv_offload, strategyName) !== "unsupported"
       && (!backend || backend === p.select.kv_offload));
 }
 

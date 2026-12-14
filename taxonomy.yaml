@@ -974,6 +974,14 @@ kv_offload:
     brands:
       - NVIDIA
       - AMD
+    # Sparse-MLA backends with HiSparse support: FlashMLA / FlashInfer on
+    # Hopper and datacenter Blackwell, AITER on MI355X.
+    hardware:
+      default: unsupported
+      arch:sm90: supported
+      arch:sm100: supported
+      arch:sm103: supported
+      arch:gfx950: supported
     docs_url: "https://docs.vllm.ai/en/latest/design/hisparse.html"
     description: "Keeps the main sparse-attention KV cache in host memory and only a hot subset on the GPU, raising long-context concurrency. 128 GiB of host RAM per GPU of each data-parallel replica. Under Prefill/Decode it runs on decode, which imports prefill's KV into its host tier."
     args:
