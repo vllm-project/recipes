@@ -171,7 +171,9 @@ test("Qwen A2 binds each host's local INI to its worker, disk and container", as
     assert.ok(config.file_content.includes("ubsio.disk.path = " + disk));
     assert.match(config.file_content, /^ubsio\.standalone\.force_new_disk = true$/m);
     assert.match(config.warning, /WARNING.*force_new_disk/);
-    assert.match(rendering[role].command, /# WARNING/);
+    assert.match(config.warning, /restart without clearing.*ubsio\.standalone\.force_new_disk=false.*Use existing pool/);
+    assert.ok(rendering[role].command.includes("# " + config.warning));
+    assert.doesNotMatch(config.file_content, /WARNING|Use existing pool/);
     assert.equal(rendering[role].processes[0].env.MMC_LOCAL_CONFIG_PATH, config.path);
     assert.ok(config.command.includes(config.path));
     assert.ok(config.command.includes(disk));

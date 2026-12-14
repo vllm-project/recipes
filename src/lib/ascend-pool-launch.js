@@ -664,7 +664,9 @@ function workerLaunchCommand(argv, bindings) {
 }
 
 const ssdWarning = "WARNING — With force_new_disk=true (the SDK default), LocalService clears the configured SSDs on every start. " +
-  "Use dedicated cache devices and new config paths. Stop if file creation fails.";
+  "Use dedicated cache devices and new config paths. Stop if file creation fails. " +
+  "To restart without clearing disks, set ubsio.standalone.force_new_disk=false in each SSD LocalService INI " +
+  "and select Use existing pool. This does not guarantee cache recovery.";
 
 function newLocalCheck(file, bindings = null) {
   // A worker or provider has already exported its path. A host preflight

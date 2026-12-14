@@ -968,6 +968,10 @@ existing defaults.
     the image template or SDK default. **With `true` (the v0.34.0rc SDK
     default), every LocalService start clears the configured SSDs.**
     Use dedicated cache devices and link the model's provisioning instructions.
+    Before restarting without disk initialization, set
+    `ubsio.standalone.force_new_disk=false` in each SSD LocalService INI
+    and select **Use existing pool**. The [v0.34.0rc Memcache guide](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/user_guide/feature_guide/kv_cache_pool_ascend_store.html#scenario-2-memcache-backend)
+    documents the default and the lack of fault recovery.
     Pool Config exposes a separate `warning` in JSON and displays it above
     the file. Copying an INI keeps the original file contents.
 - `pd_launch.hosts` lists the physical host IDs. A host may serve both roles.
