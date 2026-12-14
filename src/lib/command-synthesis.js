@@ -888,6 +888,7 @@ export function isPrecisionCompatible(profile, variant) {
 
 const ACCELERATOR_UNIT_BY_GENERATION = Object.freeze({
   cpu: "CPU",
+  hcu: "HCU",
   npu: "NPU",
   tpu: "TPU",
   ppu: "PPU",
