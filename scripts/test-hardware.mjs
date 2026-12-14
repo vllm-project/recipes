@@ -481,6 +481,7 @@ test("every hardware profile has the expected accelerator unit", () => {
     ampere: "GPU",
     blackwell: "GPU",
     cpu: "CPU",
+    hcu: "HCU",
     hopper: "GPU",
     metal: "GPU",
     npu: "NPU",
