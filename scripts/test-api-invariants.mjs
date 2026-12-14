@@ -133,21 +133,8 @@ test("a published rendering serves the checkpoint its variant names", () => {
   assert.deepEqual(wrong, [], `${wrong.length}/${checked} serve a different checkpoint than they declare:\n  ${wrong.slice(0, 15).join("\n  ")}`);
 });
 
-// Multi-node parallelism comes in three dimensions, and a strategy picks
-// which ones it uses: TP alone (`multi_node_tp`/`_tep`), TP+PP
-// (`multi_node_tp_pp`, TP per node, PP across), TP+DP (`multi_node_tp_dp`),
-// and DEP (`multi_node_dep`, DP across nodes, TP inside). Checking only
-// `--tensor-parallel-size` leaves the other two unread — a DEP rendering could
-// ask for 32 DP ranks on 4-GPU nodes and pass.
-//
-// Each dimension is bounded by the layer it is spread over, not by their
-// product: in vLLM mp a TP group may cross nodes, PP stages map to nodes, and
-// `--data-parallel-size` counts DP replicas while `--data-parallel-size-local`
-// says how many land per node — so the published flags do not fix a single
-// rank count to multiply. Comparing each against its own bound is what the
-// flags do determine, and each catches its own class of mistake: PP wider than
-// the cluster, DP ranks that no node runs, a TP group larger than the whole
-// fabric.
+// Legacy multi-node strategies derive their layout from the selected strategy.
+// Explicit layouts can place multiple pipeline stages on one host.
 const DIMENSION_BOUNDS = [
   // [flag, bound description, how many units the flag may span]
   ["--pipeline-parallel-size", "PP stages", (gpus, nodes) => nodes],
@@ -168,7 +155,21 @@ test("a multi-node rendering never asks for a parallel dimension its fabric cann
       for (const { role, argv } of launchArgvs(rendering)) {
         const at = `${rel} (${role})`;
         const dpLocal = parseInt(flagValue(argv, "--data-parallel-size-local"), 10);
+        if (rendering.instance_topology) {
+          const layout = rendering.instance_topology;
+          const axes = { dp: "data", pp: "pipeline", pcp: "prefill-context", tp: "tensor" };
+          let world = 1;
+          for (const [axis, name] of Object.entries(axes)) {
+            const flag = `--${name}-parallel-size`;
+            const size = Number(flagValue(argv, flag) ?? 1);
+            assert.equal(size, layout[axis], `${at}: ${flag} disagrees with the published topology`);
+            world *= size;
+          }
+          assert.equal(world / nodes, layout.devicesPerNodeUsed, at);
+          assert.ok(world <= gpus * nodes, `${at}: ${world} ranks exceed the available devices`);
+        }
         for (const [flag, what, bound] of DIMENSION_BOUNDS) {
+          if (rendering.instance_topology && flag === "--pipeline-parallel-size") continue;
           const value = parseInt(flagValue(argv, flag), 10);
           // Absent or non-numeric: the strategy doesn't use this dimension here.
           if (!Number.isFinite(value)) continue;

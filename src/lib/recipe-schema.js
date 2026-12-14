@@ -170,8 +170,9 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
   const pdRole = obj({
     nodes: intOrHwMap,
     parallelism: { anyOf: [pdMode, keyed(hwKey, pdMode)] },
-    // Ascend DEP only: one HTTP entry on one node, or one entry per local rank.
+    // Explicit DP on vLLM or Ascend Router, or inferred DEP on Ascend Router.
     data_parallel_lb: { anyOf: [pdDpLb, keyed(hwKey, pdDpLb)] },
+    dp: intOrHwMap,
     tp: intOrHwMap,
     pp: intOrHwMap,
     pcp: intOrHwMap,
@@ -329,11 +330,13 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
         const jsonArgs = keyed({ pattern: "^--" }, { type: "object" }, "edits to JSON-valued flags: keys to set, null deletes");
         const delta = { args: strings, env: envMap, remove_args: { type: "array", items: { type: "string", pattern: "^--" } }, json_args: jsonArgs };
         const instance = obj({ ...delta, engine_id: { type: "string", pattern: "\\S" } });
+        const size = { type: "integer", minimum: 1 };
+        const widths = { dp: size, tp: size, pp: size, pcp: size };
         const role = obj({ ...delta, nodes: { type: "integer", minimum: 1 }, parallelism: pdMode,
           instances: { type: "array", minItems: 1, items: instance },
           data_parallel_lb: pdDpLb,
           devices: { type: "array", minItems: 1, uniqueItems: true, items: { type: "integer", minimum: 0 } },
-          tp: { type: "integer", minimum: 1 }, pp: { type: "integer", minimum: 1 }, pcp: { type: "integer", minimum: 1 } });
+          ...widths });
         const roles = obj({ prefill: role, decode: role });
         const select = obj({
           nodes: { type: "integer", minimum: 1 },
@@ -367,8 +370,7 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
           description: { type: "string" },
           default: { type: "boolean" },
           ...delta,
-          tp: { type: "integer", minimum: 1 },
-          pcp: { type: "integer", minimum: 1 },
+          ...widths,
           roles,
           select,
           image,
@@ -386,8 +388,7 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
           description: { type: "string" },
           default: { type: "boolean" },
           ...delta,
-          tp: { type: "integer", minimum: 1 },
-          pcp: { type: "integer", minimum: 1 },
+          ...widths,
           roles,
           select,
           image,
