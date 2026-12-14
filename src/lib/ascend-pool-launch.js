@@ -1,5 +1,5 @@
 import { layerwisePush, poolConnector, reservePoolConnector } from "./ascend-pool-connectors.js";
-import { ASCEND_HOST_MOUNTS, ascendDockerFlags } from "./ascend-docker.js";
+import { ascendDeviceNodes, ascendDockerFlags, ascendHostMounts } from "./ascend-docker.js";
 import { isEnvPassthrough } from "./env-format.js";
 import { createMemcacheConfig, memoryConfigCheck, newDramCheck, checkMemcacheEndpoints } from "./ascend-memcache-config.js";
 import { supportsDcpSize } from "./context-parallel.js";
@@ -330,7 +330,7 @@ function poolConfigCommand(entry, body, vars, path, pathVariable, storage, defau
 }
 
 // Docker requires a unique container destination across all bind mounts.
-function poolContainerVolumes(host, cacheMount) {
+function poolContainerVolumes(host, { cacheMount, ascendUb }) {
   const mounts = new Map();
   function add(volume, origin) {
     // Keep shell variable references together, including ${VAR:-} defaults.
@@ -343,7 +343,7 @@ function poolContainerVolumes(host, cacheMount) {
       fail(`container on ${host.host}: conflicting mounts for ${destination}: ${prior.origin} (${prior.volume}) and ${origin} (${volume})`);
     if (!prior) mounts.set(key, { source, options, origin, volume });
   }
-  for (const volume of ASCEND_HOST_MOUNTS) add(volume, "hardware");
+  for (const volume of ascendHostMounts(ascendUb)) add(volume, "hardware");
   for (const volume of host.volumes || []) add(volume, "pool preset");
   add(cacheMount || "~/.cache/huggingface:/root/.cache/huggingface", "model cache");
   return Array.from(mounts.values(), ({ volume }) => "-v " + volume);
@@ -354,12 +354,14 @@ function poolContainerVolumes(host, cacheMount) {
 export function poolContainerCommand(host, meta) {
   if (!meta?.image || !meta.isNpu) return null;
   const hostIpc = host.ipc === "host" || (!host.shm_size && meta.ipc === "host");
+  const { npuDeviceCount, ascendUb, npuDeviceIds } = meta;
+  const hardwareDevices = new Set(ascendDeviceNodes(npuDeviceCount, ascendUb, npuDeviceIds));
   const flags = [
-    ascendDockerFlags(meta.npuDeviceCount, meta.npuDeviceIds, []),
+    ascendDockerFlags(npuDeviceCount, ascendUb, npuDeviceIds, []),
     "--privileged --net=host",
     hostIpc ? "--ipc=host" : "--shm-size=" + (host.shm_size || meta.shmSize || "16g"),
-    ...(host.devices || []).map((device) => "--device " + device),
-    ...poolContainerVolumes(host, meta.cacheMount),
+    ...(host.devices || []).filter((device) => !hardwareDevices.has(device)).map((device) => "--device " + device),
+    ...poolContainerVolumes(host, meta),
     ...(host.passthrough_env || []).map((name) => "-e " + name),
   ];
   return [

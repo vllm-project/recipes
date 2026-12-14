@@ -56,6 +56,7 @@
 // topology together with its flags.
 
 import { envToExports } from "./env-format.js";
+import { validatePdInstanceDelta } from "./pd-instances.js";
 import { isAscendPoolOption, validateAscendPoolLaunch, validateSingleEnginePool } from "./ascend-pool-launch.js";
 export { isAscendPoolOption } from "./ascend-pool-launch.js";
 
@@ -163,7 +164,7 @@ function mergeDelta(a = {}, b = {}) {
   if (env) out.env = env;
   if (remove) out.remove_args = remove;
   if (json) out.json_args = json;
-  for (const k of ["nodes", "parallelism", "tp", "pp", "pcp", "dcp", "data_parallel_lb", "devices"]) if (b[k] !== undefined) out[k] = b[k];
+  for (const k of ["nodes", "parallelism", "tp", "pp", "pcp", "dcp", "data_parallel_lb", "devices", "instances"]) if (b[k] !== undefined) out[k] = b[k];
   return out;
 }
 
@@ -188,10 +189,13 @@ export function effectivePreset(preset, pointKey, inheritedRoleMode, hardwareDev
     for (const role of ROLES) {
       const baseRole = preset.roles?.[role];
       const pointRole = pt.roles?.[role];
-      const merged = mergeDelta(baseRole, pointRole);
-      // A shared point derives both device lists from the host. Keep an explicit
-      // list on the point so validation can report the incompatible declaration.
-      if (changesSharing && out.shared_node && pointRole?.devices === undefined) delete merged.devices;
+      const merged = mergeDelta(baseRole ?? {}, pointRole ?? {});
+      // Switching to one shared host discards the dedicated layout. Preserve
+      // explicit point fields so validation can report conflicting declarations.
+      if (changesSharing && out.shared_node) {
+        if (pointRole?.devices === undefined) delete merged.devices;
+        if (pointRole?.instances === undefined) delete merged.instances;
+      }
       if (baseRole?.tp != null && pointRole?.tp === undefined) {
         // TP/TEP widths qualify a particular pool; DEP widths apply per rank.
         const mode = baseRole.parallelism ?? inheritedRoleMode?.(role);
@@ -512,13 +516,16 @@ export function validatePresets(recipe, taxonomy, strategyIds, kvStoreIds = [], 
       else seenDefault.set(slot, key);
     }
     const checkDelta = (d, at) => {
-      if ((d.processes || d.rank_arg) && !p.pd_launch) errors.push(`${at}: processes and rank_arg require pd_launch`);
+      if ((d?.processes || d?.rank_arg) && !p.pd_launch) errors.push(`${at}: processes and rank_arg require pd_launch`);
       if (recipe.model?.install?.docker === false && presetImage(d?.image)?.vllm) {
         errors.push(`${at}.image: cannot pin a vLLM image when model.install.docker is false`);
       }
-      for (const f of d?.remove_args || []) {
-        if (!String(f).startsWith("--")) errors.push(`${at}.remove_args: "${f}" is not a --flag`);
-        if ((d.args || []).map(normFlag).includes(normFlag(f))) errors.push(`${at}: ${f} is both added and removed`);
+      if (Array.isArray(d?.remove_args)) {
+        const added = new Set(Array.isArray(d.args) ? d.args.map(normFlag) : []);
+        for (const f of d.remove_args) {
+          if (!String(f).startsWith("--")) errors.push(`${at}.remove_args: "${f}" is not a --flag`);
+          if (added.has(normFlag(f))) errors.push(`${at}: ${f} is both added and removed`);
+        }
       }
       for (const [f, edit] of Object.entries(d?.json_args || {})) {
         if (!f.startsWith("--")) errors.push(`${at}.json_args: "${f}" is not a --flag`);
@@ -582,9 +589,23 @@ export function validatePresets(recipe, taxonomy, strategyIds, kvStoreIds = [], 
     const checkRoles = (delta, at) => {
       for (const [role, d] of Object.entries(delta.roles || {})) {
         const rolePath = `${at}.roles.${role}`;
+        if (!isObj(d)) {
+          errors.push(`${rolePath}: expected a role object`);
+          continue;
+        }
         checkDelta(d, rolePath);
         if (delta !== p && (d.processes || d.rank_arg)) errors.push(`${rolePath}: define the launch processes and rank mode on the preset`);
         if (d?.pcp > 1 && role !== "prefill") errors.push(`${rolePath}.pcp: only the prefill pool sets pcp`);
+        if (Array.isArray(d?.instances)) {
+          if (delta.shared_node ?? p.shared_node) {
+            errors.push(`${rolePath}.instances: independent instances require dedicated nodes`);
+          }
+          d.instances.forEach((instance, index) => {
+            const instancePath = `${rolePath}.instances[${index}]`;
+            checkDelta(instance, instancePath);
+            for (const error of validatePdInstanceDelta(instance)) errors.push(`${instancePath}: ${error}`);
+          });
+        }
         if (d?.dcp !== undefined && !p.pd_launch) errors.push(`${rolePath}.dcp: requires a pd_launch preset`);
         if (d?.devices === undefined) continue;
         if (delta.shared_node ?? p.shared_node) {

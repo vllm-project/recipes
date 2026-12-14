@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import Ajv from "ajv";
+import { poolContainerCommand } from "../src/lib/ascend-pool-launch.js";
+import { buildRecipeSchema } from "../src/lib/recipe-schema.js";
+import { validatePoolPreset } from "../src/lib/recipe-presets.js";
 import { copySelectionMarkdown, selectionMarkdown, selectionUrls } from "../src/lib/recipe-markdown.js";
 import { resolveSelection } from "../src/lib/recipe-render.js";
 import { poolConfigView } from "../src/lib/pool-stage-view.js";
@@ -93,6 +97,34 @@ async function verifyCopies(t, { recipe, resolved, options }) {
     }
   }
 }
+
+test("host-specific config files pass schema validation for presets and points and respect role membership", () => {
+  const schema = new Ajv({ strict: false }).compile(buildRecipeSchema({ taxonomy, strategies }).properties.presets);
+  const preset = qwenA2();
+  const meta = preset.pd_launch.pool_config[0];
+  meta.host = "p";
+  preset.points = { custom: { label: "Custom", pd_launch: { pool_config: structuredClone(preset.pd_launch.pool_config) } } };
+  assert.ok(schema({ pool: preset }), JSON.stringify(schema.errors));
+  preset.points.custom.pd_launch.pool_config[0].host = "bad host";
+  assert.equal(schema({ pool: preset }), false);
+  delete preset.points;
+  const validate = () => validatePoolPreset(preset, taxonomy.hardware_profiles[preset.hardware]);
+  meta.host = "d";
+  assert.throws(validate, /host does not serve/);
+  meta.host = "unknown";
+  assert.throws(validate, /undeclared host/);
+});
+
+test("950DT pool containers inherit UB devices and read-only mounts exactly once", () => {
+  const meta = { isNpu: true, image: "ascend", npuDeviceCount: 16, npuDeviceIds: [4, 5], ascendUb: true };
+  const host = { host: "d", devices: ["/dev/ummu", "/dev/nvme0n1"], volumes: ["/usr/bin/urma_admin:/usr/bin/urma_admin:ro"] };
+  const command = poolContainerCommand(host, meta);
+  for (const flag of ["--device /dev/ummu", "--device /dev/uburma", "--device /dev/nvme0n1",
+    "--device /dev/davinci4", "--device /dev/davinci5", "-v /usr/bin/urma_admin:/usr/bin/urma_admin:ro",
+    "-v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json:ro"]) assert.equal(command.split(flag).length, 2, flag);
+  assert.doesNotMatch(command, /davinci0/);
+  assert.doesNotMatch(poolContainerCommand({}, { ...meta, ascendUb: false }), /ummu|uburma|urma_admin/);
+});
 
 test("host-specific files, helpers and workers resolve role and local host aliases identically", async (t) => {
   const preset = qwenA2();

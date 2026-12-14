@@ -9,6 +9,7 @@
 // the build script's validators. SCHEMA.md documents every field.
 
 import { CLIENT_ENDPOINT_PATTERN, CLIENT_RESERVED_BENCHMARK_ARG_PATTERN } from "./recipe-clients.js";
+import { supportsAscendUb } from "./command-synthesis.js";
 
 const strings = { type: "array", items: { type: "string" } };
 const envValue = { type: ["string", "number", "boolean"] };
@@ -100,6 +101,10 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
     properties: Object.fromEntries(profileIds.filter((id) => profiles[id].generation === "npu").map((id) => [id, true])),
     additionalProperties: { properties: { docker_ipc: false } },
   };
+  const ubOverrides = {
+    properties: Object.fromEntries(profileIds.filter(supportsAscendUb).map((id) => [id, true])),
+    additionalProperties: { properties: { docker_ub: false } },
+  };
 
   // Synthesis reads these only from the selected GPU's own entry, never from a
   // generation, brand, arch or `default` key, where they would be ignored.
@@ -137,6 +142,7 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
           vram_minimum_gb: { type: "number", minimum: 0 },
           docker_image: { type: "string" },
           docker_ipc: { const: "host" },
+          docker_ub: { const: true },
           docker_shm_size: { type: "string", pattern: "^[0-9]+(?:\\.[0-9]+)?[bkmgBKMG]?$" },
           docker_serve_command: { type: "string" },
           install: obj({
@@ -155,7 +161,7 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
         },
         then: { required: ["docker_image"], properties: { docker_image: { minLength: 1 } } },
       }),
-      allOf: [npuIpcOverrides, exactOnlyOverrides],
+      allOf: [npuIpcOverrides, exactOnlyOverrides, ubOverrides],
     },
   }, { required: ["precision", "vram_minimum_gb"] });
 
@@ -364,7 +370,7 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
             passthrough_env: { type: "array", uniqueItems: true, items: { type: "string", pattern: "^[A-Za-z_][A-Za-z0-9_]*$" } },
           }, { description: "One container per host before any other step" }),
           pool_config: { type: "array", minItems: 1, items: obj({
-            id: stepId, label: { type: "string" },
+            id: stepId, label: { type: "string" }, host: id,
             roles: { type: "array", minItems: 1, uniqueItems: true, items: { enum: ["prefill", "decode"] } },
             path: { type: "string", minLength: 1 }, default: { type: "string", minLength: 1 }, note: { type: "string" },
             content: { type: ["object", "array"] }, text: { type: "string" },
@@ -379,7 +385,9 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
           proxy: obj({ host: id, bind: { type: "string", minLength: 1 }, mode: { enum: ["standard", "layerwise"] }, args: strings }, { required: ["host"] }),
           stages: { type: "array", minItems: 1, items: { ...stage, minProperties: 1 } },
         }, { required: ["hosts", "proxy"] });
+        const instance = obj({ ...delta, engine_id: { type: "string", pattern: "\\S" } });
         const role = obj({ ...delta, nodes: { type: "integer", minimum: 1 }, parallelism: pdMode,
+          instances: { type: "array", minItems: 1, items: instance },
           processes: { type: "array", minItems: 1, items: poolProcess }, rank_arg: { enum: ["rank", "start_rank"] },
           data_parallel_lb: pdDpLb,
           devices: { type: "array", minItems: 1, uniqueItems: true, items: { type: "integer", minimum: 0 } },

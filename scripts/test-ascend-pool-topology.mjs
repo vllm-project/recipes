@@ -76,6 +76,17 @@ function miniMaxRecipe() {
   return recipe;
 }
 
+test("malformed roles report the preset or point path without interrupting validation", () => {
+  for (const point of [false, true]) {
+    const recipe = ascendPdRecipe(), preset = memcachePdPreset();
+    recipe.presets = { pool: preset };
+    if (point) preset.points = { broken: { label: "Broken", roles: { decode: null } } };
+    else preset.roles.decode = null;
+    const errors = validatePresets(recipe, taxonomy, ["pd_cluster"], [], strategies.pd_cluster.connectors);
+    assert.ok(errors.some((error) => error.includes((point ? ".points.broken" : "pool") + ".roles.decode: expected a role object")), errors.join("\n"));
+  }
+});
+
 test("MiniMax pool ranks select physical hosts independently of the engine count", () => {
   const recipe = miniMaxRecipe();
   const query = new URLSearchParams({ hardware: "ascend_910c", preset: "ascend_pd" });
@@ -84,11 +95,12 @@ test("MiniMax pool ranks select physical hosts independently of the engine count
     const { selection, rendering } = resolveSelection(recipe, query, strategies, taxonomy);
     const used = selection.pd.decode.rank;
     assert.equal(rendering.decode.node_commands[used].host, expectedHost);
-    const adjusted = selection.adjusted.find((entry) => entry.param === "decode_rank");
+    const adjustments = selection.adjusted.filter((entry) => entry.param === "decode_rank");
+    assert.equal(adjustments.length, rank === 99 ? 1 : 0);
     if (rank === 99) {
-      assert.equal(adjusted.used, 1);
-      assert.match(adjusted.reason, /decode host rank.*0 to 1/);
-    } else assert.equal(adjusted, undefined);
+      assert.equal(adjustments[0].used, 1);
+      assert.match(adjustments[0].reason, /decode host rank.*0 to 1/);
+    }
   }
 });
 
@@ -107,6 +119,17 @@ function stageView(recipe) {
   assert.deepEqual(Array.from(serve.matchAll(/^```bash\n([\s\S]+?)\n```$/gm), (match) => match[1]), scripts);
   return { tabs, serve };
 }
+
+test("pooled layouts correct stale ordinary PD node and instance parameters once", () => {
+  const query = new URLSearchParams({ hardware: "ascend_910c", preset: "ascend_pd", prefill_nodes: "2",
+    decode_nodes: "3", prefill_instance: "1", decode_instance: "1" });
+  const { selection } = resolveSelection(miniMaxRecipe(), query, strategies, taxonomy);
+  for (const param of ["prefill_nodes", "decode_nodes", "prefill_instance", "decode_instance"]) {
+    const changes = selection.adjusted.filter((entry) => entry.param === param);
+    assert.equal(changes.length, 1, param);
+    if (param.endsWith("_nodes")) assert.equal(changes[0].reason, "fixed by the pool preset");
+  }
+});
 
 test("MiniMax A3 splits Decode by startup stage and waits before the next host", () => {
   const recipe = miniMaxRecipe(), preset = recipe.presets.ascend_pd;
