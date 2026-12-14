@@ -3034,17 +3034,16 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
             <PillGroup>
               {Object.entries(recipe.variants || {}).map(([key, v]) => {
                 // selectVariant already moves to compatible hardware. Disable
-                // variants with no runnable hardware, or without the explicit
-                // opt-in required by the selected hardware.
+                // only variants that have no runnable hardware anywhere;
+                // otherwise a disjoint hardware allowlist would make both the
+                // variant and its hardware mutually unselectable.
                 const currentHardwareOk = variantRunsOnHardware(hwProfile, v, hwId);
                 const hasRunnableHardware = Object.entries(taxonomy.hardware_profiles || {}).some(
                   ([candidateId, candidateProfile]) =>
                     isHardwareSupported(recipe, candidateId)
                     && variantRunsOnHardware(candidateProfile, v, candidateId)
                 );
-                const missingOptIn = !!hwProfile.requires_variant_opt_in
-                  && !isVariantHardwareSupported(v, hwId, hwProfile);
-                const disabled = !hasRunnableHardware || missingOptIn;
+                const disabled = !hasRunnableHardware;
                 const fallbackHwId = currentHardwareOk
                   ? hwId
                   : pickDefaultHardware(taxonomy.hardware_profiles, v, recipe);
@@ -3056,11 +3055,9 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
                     disabled={disabled}
                     onClick={() => !disabled && selectVariant(key)}
                     title={
-                      missingOptIn
-                        ? `${(v.label || v.precision)?.toUpperCase()} is not supported on ${hwProfile.display_name || hwId}`
-                        : disabled
-                          ? `No currently supported hardware can run ${(v.label || v.precision)?.toUpperCase()}`
-                          : !currentHardwareOk
+                      disabled
+                        ? `No currently supported hardware can run ${(v.label || v.precision)?.toUpperCase()}`
+                        : !currentHardwareOk
                           ? [
                               v.description,
                               `Selecting this variant also switches Hardware to ${fallbackHw?.display_name || fallbackHwId}.`,
