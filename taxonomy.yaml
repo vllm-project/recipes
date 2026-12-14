@@ -606,6 +606,20 @@ hardware_profiles:
     requires_kv_offload_opt_in: true
     install: { pip: false }
 
+  bw1100_8x:
+    brand: Hygon
+    generation: hcu
+    compute_arch: gfx938
+    display_name: "BW1100 8x"
+    description: "Hygon BW1100 · 8× HCU node · 144 GB HBM each · DTK runtime"
+    gpu_count: 8
+    vram_gb: 1152
+    multi_node: false
+    scalable: false
+    restricted: true
+    requires_kv_offload_opt_in: true
+    install: { pip: false }
+
   810e:
     brand: Zhenwu
     generation: ppu
