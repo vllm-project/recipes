@@ -4,7 +4,7 @@
 // same thing wherever it is read.
 
 import { checkpointLink } from "./checkpoint-link.js";
-import { BASELINE, effectivePreset, isAscendPoolOption, kvOffloadSupportStatus, matchingPoolPresets, presetPoints, presetSelect, resolvePresetKey, withPreset } from "./recipe-presets.js";
+import { BASELINE, effectivePreset, isAscendPoolOption, matchingPoolPresets, presetPoints, presetSelect, resolvePresetKey, withPreset } from "./recipe-presets.js";
 import { ADVANCED_OPTIONS } from "./advanced-options.js";
 import { pdInstanceIndex, SELECTION_PARAMS } from "./selection-params.js";
 import { selectPdDecode } from "./pd-decode-selection.js";
@@ -732,9 +732,9 @@ export function requestedPoolPreset(recipe, hwId, variant, backend, pick, strate
   // A missing backend inherits the named preset. An explicit empty value selects Off.
   if ((!pick && backend == null) || (backend != null && !isAscendPoolOption(backend))) return null;
   if (pick && ((!preset?.pd_launch && !preset?.single_engine_pool) || (backend && preset.select.kv_offload !== backend))) return null;
+  if (recipe.kv_offload_support?.[backend || preset?.select.kv_offload] === "unsupported") return null;
   const strategies = strategyName ? [strategyName] : preset ? [preset.strategy]
     : [...new Set(Object.values(recipe.presets || {}).map((p) => p.strategy))];
-  if (strategies.every((s) => kvOffloadSupportStatus(recipe, backend || preset?.select.kv_offload, s) === "unsupported")) return null;
   const matches = strategies.flatMap((s) => matchingPoolPresets(recipe, hwId, s, variant, backend));
   if (pick) return matches.some((p) => p.key === pick) ? pick : null;
   return matches.length === 1 ? matches[0].key : null;
@@ -855,7 +855,7 @@ export function resolveSelection(recipe, query, strategies, taxonomy, { poolInpu
     if (kvOpt) {
       if ((!isAscendPoolOption(kvReq) || poolStrategy === strategy)
         && isKvOffloadAllowedForStrategy(kvOpt, strategy, strategies[strategy])
-        && isKvOffloadSupportedForRecipe(kvOpt, kvReq, recipe, strategy)
+        && isKvOffloadSupportedForRecipe(kvOpt, kvReq, recipe)
         && isKvOffloadBrandSupported(kvOpt, hwProfile, hwId)
         && isKvOffloadInstallable(kvOpt, recipe, variant, hwProfile, hwId)) kvOffload = kvReq;
     } else if (strategies[kvReq]?.deploy_type === "kv_store_lb" && scalable && kvAllowedByStrategy

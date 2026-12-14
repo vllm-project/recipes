@@ -1,9 +1,8 @@
-export { kvOffloadSupportStatus } from "./recipe-presets.js";
 import { ascendDockerArgv, ascendDockerFlags, supportsAscendUb } from "./ascend-docker.js";
 import { reserveTransferPorts } from "./transfer-ports.js";
 import { resolveInstanceTopology, supportsDcpSize, validateInstanceDeviceIds, validateInstanceDeviceMask } from "./instance-topology.js";
 import { poolProcessFlags, poolRoleMeta, renderAscendPoolLaunch, renderSingleEnginePool, singleEnginePoolConnector, validateSingleEnginePool, verifyPoolProcessFlags } from "./ascend-pool-launch.js";
-import { BASELINE, applyPresetArgOps, effectivePreset, kvOffloadSupportStatus, overrideCompanion, toggleOwnedFlags, matchingPresets, presetImage, presetPoints, resolvePresetKey, supportsInstanceTopology, validatePoolPreset, withPreset } from "./recipe-presets.js";
+import { BASELINE, applyPresetArgOps, effectivePreset, overrideCompanion, toggleOwnedFlags, matchingPresets, presetImage, presetPoints, resolvePresetKey, supportsInstanceTopology, validatePoolPreset, withPreset } from "./recipe-presets.js";
 import { isEnvPassthrough, shellEnvAssignment, shellEnvValue, shellQuote } from "./env-format.js";
 import { pdInstanceHostValue, pdInstanceTransfer, pdNodeHost, recordPdInstanceTransfer, setPdInstanceEngineId, validatePdInstanceDelta } from "./pd-instances.js";
 export { supportsAscendUb } from "./ascend-docker.js";
@@ -829,13 +828,6 @@ function validateNixlPcp(prefillArgs, decodeArgs, prefill, decode) {
   }
 }
 
-// A KV-offload option's --kv-transfer-config as an object, to compose it.
-function kvOptionConfig(option) {
-  const args = option?.args || [];
-  const i = args.lastIndexOf("--kv-transfer-config");
-  return i >= 0 ? JSON.parse(args[i + 1]) : null;
-}
-
 // Devices one data-parallel replica of `args` occupies on a node.
 function replicaDevicesPerNode(args, hwProfile) {
   const perNode = typeof hwProfile?.gpu_count === "number" ? hwProfile.gpu_count : 1;
@@ -851,12 +843,12 @@ function lastIntFlagOf(args, flags, fallback) {
   return lastIntFlag(args, last, fallback);
 }
 
-// The option's config with its `replica_scaled` keys sized for the replica `args` run.
-function scaledKvOptionConfig(option, args, hwProfile) {
-  const config = kvOptionConfig(option);
-  if (!config || !option.replica_scaled) return config;
+// A feature's `kv_connector` with each `replica_scaled` key (a dotted path)
+// set to its per-device amount times the devices one replica of `args` uses.
+function replicaScaledConnector(feat, args, hwProfile) {
+  const config = structuredClone(feat.kv_connector);
   const devices = replicaDevicesPerNode(args, hwProfile);
-  for (const [path, perDevice] of Object.entries(option.replica_scaled)) {
+  for (const [path, perDevice] of Object.entries(feat.replica_scaled || {})) {
     const keys = path.split(".");
     const parent = keys.slice(0, -1).reduce((o, k) => (o[k] ??= {}), config);
     parent[keys.at(-1)] = perDevice * devices;
@@ -864,11 +856,22 @@ function scaledKvOptionConfig(option, args, hwProfile) {
   return config;
 }
 
-function kvOptionArgs(option, args, hwProfile) {
-  const own = [...(option.args || [])];
-  const i = own.lastIndexOf("--kv-transfer-config");
-  if (option.replica_scaled && i >= 0) own[i + 1] = JSON.stringify(scaledKvOptionConfig(option, args, hwProfile));
-  return own;
+// `base` (a command's --kv-transfer-config, or null) with feature connectors
+// added: alone when there is no base, else as MultiConnector children after a
+// PD transfer connector (the first child) and before any other connector.
+function withFeatureConnectors(base, connectors, pd) {
+  if (!base) return connectors.length === 1 ? connectors[0] : multiConnector(connectors);
+  const multi = base.kv_connector === "MultiConnector" ? structuredClone(base) : multiConnector([base]);
+  const children = multi.kv_connector_extra_config.connectors;
+  children.splice(pd ? 1 : 0, 0, ...connectors);
+  return multi;
+}
+
+// A KV-offload option's --kv-transfer-config as an object, to compose it.
+function kvOptionConfig(option) {
+  const args = option?.args || [];
+  const i = args.lastIndexOf("--kv-transfer-config");
+  return i >= 0 ? JSON.parse(args[i + 1]) : null;
 }
 
 /**
@@ -1057,15 +1060,15 @@ export function isKvOffloadAllowedForStrategy(option, strategyName, strategy) {
 
 /**
  * Recipe gate: a fixed pool requires its own qualified preset. Other
- * opt-in options require a verified or supported entry in kv_offload_support.
+ * opt-in options require a verified entry in kv_offload_support.
  */
-export function isKvOffloadSupportedForRecipe(option, optionKey, recipe, strategyName) {
+export function isKvOffloadSupportedForRecipe(option, optionKey, recipe) {
   if (!option) return false;
-  const support = kvOffloadSupportStatus(recipe, optionKey, strategyName);
+  const support = recipe?.kv_offload_support?.[optionKey];
   if (support === "unsupported") return false;
   if (option.requires_pool_preset) return Object.values(recipe?.presets || {})
     .some((p) => (p.pd_launch || p.single_engine_pool) && p.select?.kv_offload === optionKey);
-  return option.requires_opt_in ? support === "verified" || support === "supported" : true;
+  return option.requires_opt_in ? support === "verified" : true;
 }
 
 /**
@@ -1078,7 +1081,7 @@ export function isKvOffloadBrandSupported(option, hwProfile, hwProfileId = null)
   const allow = option?.brands;
   if ((!Array.isArray(allow) || allow.length === 0) && hwProfile?.requires_kv_offload_opt_in) return false;
   if (Array.isArray(allow) && allow.length > 0 && !allow.includes(hwProfile?.brand)) return false;
-  return isModeSupported(option, hwProfile, hwProfileId);
+  return hardwareKeyedValue(option?.hardware, hwProfile, hwProfileId) !== "unsupported";
 }
 
 /**
@@ -1143,8 +1146,7 @@ export function isKvOffloadInstallable(option, recipe, variant, hwProfile, hwPro
 }
 
 /**
- * Taxonomy check: `replica_scaled` needs a `--kv-transfer-config` in the
- * option's args. And for the keys only single-node rendering honours: `setup`
+ * Taxonomy check for the keys only single-node rendering honours: `setup`
  * and `{tp_size}` (in `env`) are applied on the single-node path alone, so an
  * option using them anywhere (top level or a `hardware_overrides` entry) must
  * list only single-node `strategies` and carry no `pd` block — otherwise a
@@ -1156,9 +1158,6 @@ export function kvOffloadOptionErrors(taxonomy, strategies) {
   const errors = [];
   for (const [key, opt] of Object.entries(taxonomy?.kv_offload || {})) {
     const layers = [opt, ...Object.values(opt?.hardware_overrides || {})];
-    if (layers.some((o) => (o?.replica_scaled ?? opt.replica_scaled) && !(o?.args ?? opt.args ?? []).includes("--kv-transfer-config"))) {
-      errors.push(`kv_offload.${key}: \`replica_scaled\` sizes keys of the option's --kv-transfer-config; its args must include one`);
-    }
     const usesSetup = layers.some((o) => o?.setup);
     const usesTp = layers.some((o) => Object.values(o?.env || {}).some((v) => String(v).includes("{tp_size}")));
     if (!usesSetup && !usesTp) continue;
@@ -2125,7 +2124,7 @@ export function resolveCommand(...params) {
   const pick = resolvePresetKey(recipe, hwProfileId, strategyName, params[17], variantKey);
   const candidate = recipe?.presets?.[pick];
   const backend = candidate?.select?.kv_offload;
-  const presetKey = (candidate?.pd_launch || candidate?.single_engine_pool) && (params[11] !== backend || kvOffloadSupportStatus(recipe, backend, strategyName) === "unsupported")
+  const presetKey = (candidate?.pd_launch || candidate?.single_engine_pool) && (params[11] !== backend || recipe.kv_offload_support?.[backend] === "unsupported")
     ? BASELINE : pick;
   const raw = recipe?.presets?.[presetKey];
   const hwProfile = taxonomy?.hardware_profiles?.[hwProfileId];
@@ -2480,7 +2479,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
   const kvOptHw = resolveKvOffloadOption(taxonomy?.kv_offload?.[kvOffload], hwProfile, hwProfileId);
   const kvOpt = kvOptHw && !kvOptHw.requires_pool_preset
     && isKvOffloadAllowedForStrategy(kvOptHw, strategyName, strategy)
-    && isKvOffloadSupportedForRecipe(kvOptHw, kvOffload, recipe, strategyName)
+    && isKvOffloadSupportedForRecipe(kvOptHw, kvOffload, recipe)
     && isKvOffloadBrandSupported(kvOptHw, hwProfile, hwProfileId)
     && isKvOffloadInstallable(kvOptHw, recipe, variant, hwProfile, hwProfileId)
     ? kvOptHw
@@ -2860,7 +2859,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
     //    --kv-transfer-config is appended last so it wins the last-wins
     //    dedupe over any earlier occurrence. `kvOpt` is pre-gated above.
     if (kvOpt && strategy.deploy_type !== "pd_cluster") {
-      args.push(...kvOptionArgs(kvOpt, args, hwProfile));
+      args.push(...(kvOpt.args || []));
     }
     if (singlePool) {
       // Canonicalize aliases before the usual preset JSON edits and last-wins
@@ -2891,9 +2890,26 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
     // A composing KV-offload option that declares `pd.roles` (Simple CPU
     // offload: prefill only) joins those roles' transfer connector the same way.
     const pdTier = strategy.deploy_type === "pd_cluster" && roleOverride
-      && kvOpt?.pd?.roles?.includes(roleOverride) ? scaledKvOptionConfig(kvOpt, args, hwProfile) : null;
+      && kvOpt?.pd?.roles?.includes(roleOverride) ? kvOptionConfig(kvOpt) : null;
     if (pdTier) {
       args.push("--kv-transfer-config", JSON.stringify(multiConnector([pdTransferConfig(roleOverride), pdTier])));
+    }
+
+    // 9. A feature's `kv_connector` (HiSparse) joins the --kv-transfer-config
+    //    built above instead of replacing it: after the PD transfer connector,
+    //    before any KV offload tier. Under PD it joins its `pd_roles` (default all).
+    const featureConnectors = (enabledFeatures || []).map((f) => recipe.features?.[f])
+      .filter((feat) => feat?.kv_connector
+        && isFeatureAllowedForStrategy(feat, strategyName)
+        && isFeatureSupportedOnHardware(feat, hwProfile, hwProfileId)
+        && (strategy.deploy_type !== "pd_cluster" || !feat.pd_roles || feat.pd_roles.includes(roleOverride)))
+      .map((feat) => replicaScaledConnector(feat, args, hwProfile));
+    if (featureConnectors.length) {
+      args = args.flatMap((arg) => {
+        const match = /^--kv[-_]transfer[-_]config(?:=(.*))?$/s.exec(arg);
+        return match ? (match[1] === undefined ? ["--kv-transfer-config"] : ["--kv-transfer-config", match[1]]) : [arg];
+      });
+      args.push("--kv-transfer-config", JSON.stringify(withFeatureConnectors(rawTransferConfigOf(args), featureConnectors, strategy.deploy_type === "pd_cluster")));
     }
 
     // Dynamo workers serve no HTTP of their own (the frontend does), so drop
