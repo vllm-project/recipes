@@ -6,7 +6,16 @@ import path from "node:path";
 import { test } from "node:test";
 import yaml from "js-yaml";
 import { resolveCommand, buildDockerRun, computeDockerMeta } from "../src/lib/command-synthesis.js";
-import { substitute } from "../src/lib/cluster-endpoints.js";
+import { detectPlaceholdersAll, substitute, substituteEnv } from "../src/lib/cluster-endpoints.js";
+
+test("endpoint inputs replace complete bare and braced variables in commands and env", () => {
+  const text = "${DECODE_NODE_1}:9000/$DECODE_NODE_1/${DECODE_NODE_1}suffix/$DECODE_NODE_1suffix/$DECODE_NODE_10";
+  const endpoints = { DECODE_NODE_1: "10.0.0.1", DECODE_NODE_10: "" };
+  assert.deepEqual(detectPlaceholdersAll(text, "$DECODE_NODE_1").map(({ name }) => name), ["DECODE_NODE_1", "DECODE_NODE_10"]);
+  const resolved = "10.0.0.1:9000/10.0.0.1/10.0.0.1suffix/$DECODE_NODE_1suffix/$DECODE_NODE_10";
+  assert.equal(substitute(text, endpoints), resolved);
+  assert.deepEqual(substituteEnv({ ADDRESSES: text, PORT: 9000 }, endpoints), { ADDRESSES: resolved, PORT: 9000 });
+});
 import { contentDir } from "../src/lib/content-root.js";
 
 // Recipes live in their source repos; read the assembled tree (run

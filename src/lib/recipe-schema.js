@@ -9,6 +9,7 @@
 // the build script's validators. SCHEMA.md documents every field.
 
 import { CLIENT_ENDPOINT_PATTERN, CLIENT_RESERVED_BENCHMARK_ARG_PATTERN } from "./recipe-clients.js";
+import { supportsAscendUb } from "./command-synthesis.js";
 
 const strings = { type: "array", items: { type: "string" } };
 const envValue = { type: ["string", "number", "boolean"] };
@@ -100,6 +101,10 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
     properties: Object.fromEntries(profileIds.filter((id) => profiles[id].generation === "npu").map((id) => [id, true])),
     additionalProperties: { properties: { docker_ipc: false } },
   };
+  const ubOverrides = {
+    properties: Object.fromEntries(profileIds.filter(supportsAscendUb).map((id) => [id, true])),
+    additionalProperties: { properties: { docker_ub: false } },
+  };
 
   // Synthesis reads these only from the selected GPU's own entry, never from a
   // generation, brand, arch or `default` key, where they would be ignored.
@@ -137,6 +142,7 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
           vram_minimum_gb: { type: "number", minimum: 0 },
           docker_image: { type: "string" },
           docker_ipc: { const: "host" },
+          docker_ub: { const: true },
           docker_shm_size: { type: "string", pattern: "^[0-9]+(?:\\.[0-9]+)?[bkmgBKMG]?$" },
           docker_serve_command: { type: "string" },
           install: obj({
@@ -155,7 +161,7 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
         },
         then: { required: ["docker_image"], properties: { docker_image: { minLength: 1 } } },
       }),
-      allOf: [npuIpcOverrides, exactOnlyOverrides],
+      allOf: [npuIpcOverrides, exactOnlyOverrides, ubOverrides],
     },
   }, { required: ["precision", "vram_minimum_gb"] });
 
@@ -322,7 +328,9 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
       presets: (() => {
         const jsonArgs = keyed({ pattern: "^--" }, { type: "object" }, "edits to JSON-valued flags: keys to set, null deletes");
         const delta = { args: strings, env: envMap, remove_args: { type: "array", items: { type: "string", pattern: "^--" } }, json_args: jsonArgs };
+        const instance = obj({ ...delta, engine_id: { type: "string", pattern: "\\S" } });
         const role = obj({ ...delta, nodes: { type: "integer", minimum: 1 }, parallelism: pdMode,
+          instances: { type: "array", minItems: 1, items: instance },
           data_parallel_lb: pdDpLb,
           devices: { type: "array", minItems: 1, uniqueItems: true, items: { type: "integer", minimum: 0 } },
           tp: { type: "integer", minimum: 1 }, pp: { type: "integer", minimum: 1 }, pcp: { type: "integer", minimum: 1 } });

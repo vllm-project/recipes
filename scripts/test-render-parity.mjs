@@ -20,7 +20,7 @@ import { selectionMarkdown } from "../src/lib/recipe-markdown.js";
 import { validateContextEntries } from "../src/lib/recipe-context.js";
 import { presetSelect, resolvePresetKey } from "../src/lib/recipe-presets.js";
 import { computeDockerMeta, effectiveCompatibleStrategies, isHardwareScalable, isStrategySupportedOnHardware, multiNodeFloor, needsMultiNode, pickLinkedVariant, isFrontendSupported, resolveFrontend, resolveOmniCommand, restoreVariantDefaults, variantRunsOnHardware, versionBelow } from "../src/lib/command-synthesis.js";
-import { ascendPdPools, ascendPdRecipe } from "./fixtures/ascend-pd.mjs";
+import { ascendPdPools, ascendPdRecipe, sharedAscendPdRecipe } from "./fixtures/ascend-pd.mjs";
 
 const PUBLIC = process.env.RECIPES_PUBLIC_DIR ? path.resolve(process.env.RECIPES_PUBLIC_DIR) : path.join(process.cwd(), "public");
 const strategies = loadStrategies();
@@ -107,6 +107,64 @@ test("a shared PD point locks old node and rank links to the topology published 
   assert.equal(dedicated.rendering.decode.currentNode, 1);
 });
 
+test("dedicated PD reports the node URL limit and the hardware floor separately", () => {
+  const recipe = ascendPdRecipe();
+  recipe.strategy_min_gpus = { dep: 32 };
+  const query = new URLSearchParams({ hardware: "ascend_950dt", strategy: "pd_cluster", preset: "ascend_pd",
+    prefill_nodes: "40", decode_nodes: "1" });
+  const { rendering, selection } = resolveSelection(recipe, query, strategies, taxonomy);
+  assert.equal(rendering.prefill.nodes, 16);
+  assert.equal(rendering.decode.nodes, 4);
+  assert.match(selection.adjusted.find((a) => a.param === "prefill_nodes").reason, /above the 16-node URL limit/);
+  assert.match(selection.adjusted.find((a) => a.param === "decode_nodes").reason, /minimum device count/);
+});
+
+test("PD reports the rendered rank for roles with and without an instance list", () => {
+  const recipe = ascendPdRecipe();
+  const query = new URLSearchParams({ hardware: "ascend_950dt", strategy: "pd_cluster", preset: "ascend_pd",
+    prefill_rank: "5", decode_rank: "5" });
+  for (const instances of [false, true]) {
+    if (instances) {
+      recipe.presets.ascend_pd.roles.decode.instances = [{}, {}];
+      query.set("decode_instance", "1");
+      query.set("pd_router", "vllm");
+      query.set("pd_connector", "nixl");
+    }
+    const { rendering, selection } = resolveSelection(recipe, query, strategies, taxonomy);
+    for (const role of ["prefill", "decode"]) {
+      assert.equal(selection.pd[role].rank, 3);
+      assert.equal(rendering[role].currentNode, selection.pd[role].rank);
+      assert.deepEqual(rendering[role].argv, rendering[role].node_commands[3].argv);
+      const notes = selection.adjusted.filter((a) => a.param === `${role}_rank`);
+      assert.equal(notes.length, 1);
+      assert.equal(notes[0].used, 3);
+    }
+    if (instances) {
+      assert.deepEqual(rendering.decode.node_commands, rendering.decode.instances[1].node_commands);
+      for (const [param, used] of [["pd_router", "ascend"], ["pd_connector", "mooncake_ascend"]]) {
+        const note = selection.adjusted.find((a) => a.param === param);
+        assert.equal(note.used, used);
+        assert.equal(note.reason, "incompatible with the selected instance layout");
+      }
+    }
+  }
+});
+
+test("an inapplicable instance query reports its scope without rendering a null value", () => {
+  const recipe = ascendPdRecipe();
+  const page = "https://example.org/test/Ascend-PD";
+  for (const [strategy, reason] of [["single_node_tp", "only available with `strategy=pd_cluster`"],
+    ["pd_cluster", "only available when the preset declares decode instances"]]) {
+    const query = new URLSearchParams({ hardware: "ascend_950dt", strategy, preset: "ascend_pd", decode_instance: "1" });
+    const resolved = resolveSelection(recipe, query, strategies, taxonomy);
+    assert.equal(resolved.selection.strategy, strategy);
+    const note = resolved.selection.adjusted.find((a) => a.param === "decode_instance");
+    assert.deepEqual(note, { param: "decode_instance", requested: "1", used: null, reason });
+    const md = selectionMarkdown(recipe, resolved, { strategies, taxonomy, urls: { page, json: page + ".json" } });
+    assert.ok(md.split("\n").includes(`> **Note:** requested \`decode_instance=1\` is ${reason}.`));
+  }
+});
+
 test("a dedicated PD point exports its device selection for each node in JSON and Markdown", () => {
   const recipe = ascendPdRecipe();
   const hw = recipe.presets.ascend_pd.hardware;
@@ -129,6 +187,31 @@ test("a dedicated PD point exports its device selection for each node in JSON an
   for (const node of fromFile.decode.node_commands) assert.ok(md.includes(node.docker_command));
   assert.match(md, /7,\s*5,\s*3,\s*1/);
   assert.ok(md.includes("$DECODE_NODE_2"));
+});
+
+test("switching a multi-instance selection to a shared point resolves one host and both device halves", () => {
+  const recipe = sharedAscendPdRecipe("ascend_950dt");
+  const preset = recipe.presets.ascend_pd;
+  delete preset.shared_node;
+  Object.assign(preset.roles.prefill, { nodes: 1, devices: [6, 2], instances: [{}, {}] });
+  preset.roles.decode.nodes = 1;
+  preset.points = { dedicated: { label: "Dedicated" }, shared: { label: "Shared", shared_node: true } };
+  const query = new URLSearchParams({ hardware: preset.hardware, strategy: preset.strategy,
+    preset: "ascend_pd", point: "dedicated", prefill_instance: "1" });
+  const dedicated = resolveSelection(recipe, query, strategies, taxonomy).rendering;
+  assert.equal(dedicated.node_count, 3);
+  assert.equal(dedicated.prefill.current_instance, 1);
+  assert.deepEqual(dedicated.prefill.devices, [6, 2]);
+
+  query.set("point", "shared");
+  const { rendering, selection } = resolveSelection(recipe, query, strategies, taxonomy);
+  assert.equal(rendering.node_count, 1);
+  assert.equal(rendering.shared_node, true);
+  assert.equal(rendering.prefill.instances, undefined);
+  assert.deepEqual(rendering.prefill.devices, [0, 1, 2, 3]);
+  assert.deepEqual(rendering.decode.devices, [4, 5, 6, 7]);
+  assert.match(rendering.router.command, /\$PD_WORKER_HOST/);
+  assert.ok(selection.adjusted.some((a) => a.param === "prefill_instance" && a.used === null));
 });
 
 test("dedicated pool node defaults use the devices and capacity selected for each role", () => {

@@ -405,6 +405,58 @@ test("role device IDs are unique, in range, and authored only in dedicated PD la
   assert.deepEqual(effectivePreset(preset, "shared").roles.decode.devices, [1, 2]);
 });
 
+test("PD instance entries accept role deltas and report invalid overrides at their own path", () => {
+  const r = ascendPdRecipe();
+  const p = r.presets.ascend_pd;
+  const validate = new Ajv({ strict: false }).compile(buildRecipeSchema({ taxonomy, strategies }).properties.presets);
+  const role = p.roles.prefill;
+  role.instances = [{}, { engine_id: "P-west", env: { HCCL_BUFFSIZE: 256 } }];
+  assert.ok(validate(r.presets));
+  for (const invalid of [[], [{ engine_id: " " }], [{ tp: 2 }], [{ nodes: 1 }]]) {
+    role.instances = invalid;
+    assert.equal(validate(r.presets), false);
+  }
+  delete role.instances;
+  p.points = { tuned: { label: "Tuned", roles: { decode: { instances: [
+    {}, { args: ["--max-num-seqs", "8"], remove_args: ["--max-num-seqs"] },
+  ] } } } };
+  const errors = validatePresets(r, taxonomy, r.compatible_strategies, [], strategies.pd_cluster.connectors);
+  assert.deepEqual(errors, ["presets.ascend_pd.points.tuned.roles.decode.instances[1]: --max-num-seqs is both added and removed"]);
+});
+
+test("invalid PD instance argument lists return a field error from validation and rendering", () => {
+  const r = ascendPdRecipe();
+  const preset = r.presets.ascend_pd;
+  for (const field of ["args", "remove_args"]) {
+    for (const value of [42, false, {}, "--host", null, [42]]) {
+      preset.roles.prefill.instances = [{}, { args: [], remove_args: ["--port"], [field]: value }];
+      const reason = `${field}: expected an array of strings`;
+      const errors = validatePresets(r, taxonomy, r.compatible_strategies, [], strategies.pd_cluster.connectors);
+      assert.ok(errors.includes(`presets.ascend_pd.roles.prefill.instances[1]: ${reason}`));
+      assert.throws(() => renderCommand(r, "default", "pd_cluster", preset.hardware, 1, [], strategies, taxonomy,
+        ascendPdPools(), null, "ascend_pd", undefined, true), (error) => error.message.includes(`prefill.instances[1]: ${reason}`));
+    }
+  }
+});
+
+test("shared PD points drop inherited instance lists and reject explicit instances", () => {
+  const r = ascendPdRecipe();
+  const preset = r.presets.ascend_pd;
+  preset.roles = {
+    prefill: { nodes: 1, devices: [3, 1], instances: [{}, {}] },
+    decode: { nodes: 1, instances: [{}] },
+  };
+  preset.points = { shared: { label: "Shared", shared_node: true } };
+  const errors = () => validatePresets(r, taxonomy, r.compatible_strategies, [], strategies.pd_cluster.connectors);
+  assert.deepEqual(errors(), []);
+  assert.deepEqual(effectivePreset(preset, "shared").roles, { prefill: { nodes: 1 }, decode: { nodes: 1 } });
+  assert.equal(preset.roles.prefill.instances.length, 2);
+
+  preset.points.shared.roles = { decode: { instances: [{}] } };
+  assert.deepEqual(errors(), ["presets.ascend_pd.points.shared.roles.decode.instances: independent instances require dedicated nodes"]);
+  assert.deepEqual(effectivePreset(preset, "shared").roles.decode.instances, [{}]);
+});
+
 test("preset validation", () => {
   const errs = (presets) => validatePresets({ ...recipe, presets }, taxonomy, ["single_node_tp", "pd_cluster"]);
   assert.deepEqual(errs(recipe.presets), []);
