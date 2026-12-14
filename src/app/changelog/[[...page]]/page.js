@@ -1,18 +1,43 @@
 import Link from "next/link";
+import { notFound } from "next/navigation";
 import { getAllRecipes } from "@/lib/recipes";
 import { changelog, changeUrl, commitUrl } from "@/lib/changelog";
 
-export const metadata = {
-  title: "Changelog",
-  description: "Every change to the vLLM recipes, commit by commit, across vLLM, vLLM-Omni, vLLM-Ascend, and vLLM-Metal.",
-  alternates: { canonical: "/changelog" },
-};
-
+const PAGE_SIZE = 100;
 const MAX_RECIPES = 10;
+const PAGES = Math.max(1, Math.ceil(changelog.length / PAGE_SIZE));
 
-export default function ChangelogPage() {
+// /changelog is page 1; /changelog/<n> the older ones.
+const pageHref = (n) => (n === 1 ? "/changelog" : `/changelog/${n}`);
+
+export const dynamicParams = false;
+
+export function generateStaticParams() {
+  return Array.from({ length: PAGES }, (_, i) => ({ page: i ? [String(i + 1)] : [] }));
+}
+
+async function pageNumber(params) {
+  const { page = [] } = await params;
+  if (!page.length) return 1;
+  const n = Number(page[0]);
+  if (page.length > 1 || !Number.isInteger(n) || n < 2 || n > PAGES) notFound();
+  return n;
+}
+
+export async function generateMetadata({ params }) {
+  const n = await pageNumber(params);
+  return {
+    title: n === 1 ? "Changelog" : `Changelog (page ${n})`,
+    description: "Every change to the vLLM recipes, commit by commit, across vLLM, vLLM-Omni, vLLM-Ascend, and vLLM-Metal.",
+    alternates: { canonical: pageHref(n) },
+  };
+}
+
+export default async function ChangelogPage({ params }) {
+  const n = await pageNumber(params);
   const live = new Set(getAllRecipes().map((r) => r.hf_id));
-  const days = Object.entries(Object.groupBy(changelog, (e) => e.date.slice(0, 10)));
+  const shown = changelog.slice((n - 1) * PAGE_SIZE, n * PAGE_SIZE);
+  const days = Object.entries(Object.groupBy(shown, (e) => e.date.slice(0, 10)));
 
   return (
     <main className="max-w-4xl mx-auto px-4 sm:px-6 py-8">
@@ -52,6 +77,13 @@ export default function ChangelogPage() {
           </ul>
         </section>
       ))}
+      {PAGES > 1 && (
+        <nav aria-label="Changelog pages" className="flex items-center justify-between text-sm text-muted-foreground">
+          {n > 1 ? <Link href={pageHref(n - 1)} className="text-vllm-blue hover:underline">← Newer</Link> : <span />}
+          <span>Page {n} of {PAGES}</span>
+          {n < PAGES ? <Link href={pageHref(n + 1)} className="text-vllm-blue hover:underline">Older →</Link> : <span />}
+        </nav>
+      )}
     </main>
   );
 }

@@ -5,18 +5,20 @@
  * from the pinned commit until it reaches a recorded one, so the first run
  * backfills the whole history.
  *
- *   node scripts/update-changelog.mjs [--channel <name>]
+ *   GITHUB_TOKEN=… node scripts/update-changelog.mjs [--channel <name>]
  *
- * GITHUB_TOKEN is optional but a backfill needs it (one call per commit).
+ * Each GraphQL request lists up to 100 commits of every directory at once;
+ * each new commit then costs one REST call for its files.
  */
 
 import fs from "fs";
 import path from "path";
 import { ROOT, loadLock, loadSources, parseArgs } from "./lib/content-sources.mjs";
-import { gh } from "./lib/github.mjs";
+import { gh, ghGraphql } from "./lib/github.mjs";
 
 const FILE = path.join(ROOT, "changelog.json");
 const RECIPE_FILE = /^(?:models|overlays)\/(.+)\.ya?ml$/;
+const CONCURRENCY = 10;
 
 const args = parseArgs(process.argv.slice(2));
 const { defaultChannel, channels } = loadSources();
@@ -25,20 +27,31 @@ const lock = loadLock()[channel] || {};
 const entries = fs.existsSync(FILE) ? JSON.parse(fs.readFileSync(FILE, "utf8")) : [];
 const known = new Set(entries.map((e) => `${e.repo}@${e.sha}`));
 
-// Commits that touched `dir` up to `head`, stopping at a recorded one.
-async function newCommits(repo, dir, head) {
-  const out = [];
-  for (let page = 1; ; page++) {
-    const batch = await gh(`/repos/${repo}/commits?sha=${head}&path=${encodeURIComponent(dir)}&per_page=100&page=${page}`);
-    for (const c of batch) {
-      if (known.has(`${repo}@${c.sha}`)) return out;
-      out.push(c.sha);
-    }
-    if (batch.length < 100) return out;
+// Fills each history's `shas` with the commits that touched its `dir` up to
+// `head`, stopping at a recorded one. One request pages every unfinished history.
+async function listNewCommits(histories) {
+  let pending = histories;
+  while (pending.length) {
+    const data = await ghGraphql(`{${pending.map((h, i) => {
+      const [owner, name] = h.repo.split("/").map((s) => JSON.stringify(s));
+      const after = h.after ? `, after: ${JSON.stringify(h.after)}` : "";
+      return `h${i}: repository(owner: ${owner}, name: ${name}) { object(oid: ${JSON.stringify(h.head)}) {
+        ... on Commit { history(first: 100, path: ${JSON.stringify(h.dir)}${after}) {
+          nodes { oid } pageInfo { hasNextPage endCursor } } } } }`;
+    }).join("\n")}}`);
+    pending = pending.filter((h, i) => {
+      const { nodes, pageInfo } = data[`h${i}`].object.history;
+      for (const { oid } of nodes) {
+        if (known.has(`${h.repo}@${oid}`)) return false;
+        h.shas.push(oid);
+      }
+      h.after = pageInfo.endCursor;
+      return pageInfo.hasNextPage;
+    });
   }
 }
 
-async function entry(repo, dir, sha) {
+async function entry({ repo, path: dir }, sha) {
   const c = await gh(`/repos/${repo}/commits/${sha}`);
   const [, title, pr] = c.commit.message.split("\n")[0].match(/^(.*?)(?: \(#(\d+)\))?$/);
   const recipes = [];
@@ -57,15 +70,20 @@ async function entry(repo, dir, sha) {
   };
 }
 
-for (const [name, spec] of Object.entries(channels[channel] || {})) {
-  const pinned = lock[name];
-  if (spec.local || !pinned) continue;
-  const dirs = ["models", "overlays"].map((d) => path.posix.join(pinned.path, d));
-  const shas = [...new Set((await Promise.all(dirs.map((d) => newCommits(pinned.repo, d, pinned.sha)))).flat())];
-  for (let i = 0; i < shas.length; i += 10) {
-    entries.push(...await Promise.all(shas.slice(i, i + 10).map((sha) => entry(pinned.repo, pinned.path, sha))));
+const sources = Object.entries(channels[channel] || {})
+  .filter(([name, spec]) => !spec.local && lock[name])
+  .map(([name]) => ({ name, ...lock[name] }));
+const histories = sources.flatMap((s) => ["models", "overlays"].map((d) => ({
+  source: s, repo: s.repo, head: s.sha, dir: path.posix.join(s.path, d), after: null, shas: [],
+})));
+await listNewCommits(histories);
+
+for (const s of sources) {
+  const shas = [...new Set(histories.filter((h) => h.source === s).flatMap((h) => h.shas))];
+  for (let i = 0; i < shas.length; i += CONCURRENCY) {
+    entries.push(...await Promise.all(shas.slice(i, i + CONCURRENCY).map((sha) => entry(s, sha))));
   }
-  console.log(`${name}: ${shas.length} new commit(s)`);
+  console.log(`${s.name}: ${shas.length} new commit(s)`);
 }
 
 entries.sort((a, b) => b.date.localeCompare(a.date));
