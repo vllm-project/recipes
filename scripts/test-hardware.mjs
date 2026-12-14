@@ -141,50 +141,6 @@ test("`rubin` and `nvidia` overrides apply on Rubin, `blackwell` doesn't", () =>
   assert.match(args(recipe({ hardware_overrides: blocks }), "gb300"), /--bw/);
 });
 
-test("removal-only generation overrides keep the inherited recipe, variant and NVIDIA strategy settings", () => {
-  const r = recipe({ hardware_overrides: { nvidia: { extra_args: ["--recipe"], extra_env: { KEEP: "recipe", DROP: "1" } } } });
-  r.variants.default.hardware_overrides = { hopper: { extra_args: ["--variant"], extra_env: { VARIANT: "keep" } } };
-  const overrides = { hopper: { remove_env: ["DROP"] } };
-  r.strategy_overrides = { single_node_tp: { hardware_overrides: overrides } };
-  const render = () => resolveCommand(r, "default", "single_node_tp", "h200", [], strategies, taxonomy);
-  const inherited = render();
-  assert.ok(inherited.argv.includes("--recipe"));
-  assert.ok(inherited.argv.includes("--variant"));
-  assert.equal(inherited.env.KEEP, "recipe");
-  assert.equal(inherited.env.VARIANT, "keep");
-  assert.ok(!Object.hasOwn(inherited.env, "DROP"));
-
-  // A strategy's brand-specific configuration still replaces the baseline.
-  overrides.nvidia = { extra_args: ["--strategy"], extra_env: { KEEP: "strategy", DROP: "2" } };
-  const brand = render();
-  assert.ok(brand.argv.includes("--strategy"));
-  assert.ok(!brand.argv.includes("--recipe"));
-  assert.ok(!brand.argv.includes("--variant"));
-  assert.equal(brand.env.KEEP, "strategy");
-  assert.ok(!Object.hasOwn(brand.env, "DROP"));
-});
-
-test("removal-only feature and mode hardware blocks inherit the selected flags and env", () => {
-  for (const key of ["feature", "mode"]) {
-    const layer = {
-      args: ["--general"], env: { KEEP: "general" },
-      hardware_overrides: {
-        nvidia: { args: ["--nvidia"], env: { KEEP: "nvidia", DROP: "1", DROP_TOO: "2" } },
-        hopper: { remove_env: ["DROP_TOO"] },
-        h200: { remove_env: ["DROP"] },
-      },
-    };
-    const feature = key === "feature" ? layer : { modes: { tuned: layer } };
-    const r = recipe({ features: { [key]: feature } });
-    const out = resolveCommand(r, "default", "single_node_tp", "h200", [key], strategies, taxonomy);
-    assert.ok(out.argv.includes("--nvidia"));
-    assert.ok(!out.argv.includes("--general"));
-    assert.equal(out.env.KEEP, "nvidia");
-    assert.ok(!Object.hasOwn(out.env, "DROP"));
-    assert.ok(!Object.hasOwn(out.env, "DROP_TOO"));
-  }
-});
-
 test("the schema accepts vr200 and rubin keys", () => {
   const { properties } = buildRecipeSchema({ taxonomy, strategies });
   const validate = (key, value) => new Ajv({ strict: false }).compile(properties[key])(value);
@@ -428,28 +384,48 @@ test("hardware_overrides family keys: arch > generation > brand > default; exact
   assert.equal(hardwareOverrideEntries({ intel: 1 }, profiles.h200, "h200").general, undefined);
 });
 
-test("an arch remove_env inherits its generation's command, image and install before exact GPU overrides", () => {
+test("exact Huawei removals preserve the selected family's flags, environment and install settings", () => {
   const r = hoRecipe();
   const variant = r.variants.default;
-  const hopper = {
-    extra_args: ["--max-model-len", "8192"],
-    extra_env: { ARCH_DROP: "1", EXACT_DROP: "1", RESTORE: "hopper" },
-    docker_image: "test/hopper:v1", install: { pip: false },
+  const npu = {
+    extra_args: ["--max-model-len", "8192"], extra_env: { KEEP: "1", DROP: "1" },
+    docker_image: "test/npu:v1", install: { pip: false },
   };
   variant.hardware_overrides = {
-    nvidia: { extra_args: ["--max-model-len", "4096"] }, hopper,
-    "arch:sm90": { remove_env: ["ARCH_DROP", "RESTORE"] },
-    h200: { extra_env: { RESTORE: "h200" }, remove_env: ["EXACT_DROP"] },
+    huawei: { extra_env: { FALLBACK: "brand" } }, npu,
+    ascend_910b: { remove_env: ["DROP"] },
+    ascend_910c: { remove_env: ["DROP"], extra_env: { ADD: "1" } },
   };
-  for (const [hw, expectedEnv] of [["h100", { EXACT_DROP: "1" }], ["h200", { RESTORE: "h200" }]]) {
+  for (const [hw, expected] of [
+    ["ascend_910b", { KEEP: "1" }],
+    ["ascend_910c", { KEEP: "1", ADD: "1" }],
+    ["ascend_950dt", npu.extra_env],
+  ]) {
     const profile = profiles[hw];
     for (const out of [hoOut(r, hw), resolveOmniCommand(r, "default", null, profile, hw)]) {
       assert.match(out.command, /--max-model-len 8192/);
-      assert.deepEqual(out.env, expectedEnv);
+      assert.deepEqual(out.env, expected);
     }
-    assert.equal(computeDockerMeta(r, variant, profile, hw).image, hopper.docker_image);
-    assert.deepEqual(hardwareInstall(r, variant, profile, hw), hopper.install);
+    assert.equal(computeDockerMeta(r, variant, profile, hw).image, npu.docker_image);
+    assert.deepEqual(hardwareInstall(r, variant, profile, hw), npu.install);
   }
+});
+
+test("exact variant removals reach ordinary strategy settings while assignments keep their precedence", () => {
+  const r = hoRecipe();
+  const exact = { extra_env: { LAYOUT: "variant" } };
+  r.variants.default.hardware_overrides = { ascend_910b: exact };
+  const strategy = { env: { LAYOUT: "strategy" } };
+  r.strategy_overrides = { single_node_tp: strategy };
+  const render = () => hoOut(r, "ascend_910b").env.LAYOUT;
+  assert.equal(render(), "strategy");
+  strategy.remove_env = ["LAYOUT"];
+  assert.equal(render(), "variant");
+  delete strategy.remove_env;
+  exact.remove_env = ["LAYOUT"];
+  assert.equal(render(), undefined);
+  strategy.hardware_overrides = { ascend_910b: { extra_env: { LAYOUT: "restored" } } };
+  assert.equal(render(), "restored");
 });
 
 test("a recipe-level exact GPU key applies on that GPU only, after the family key", () => {

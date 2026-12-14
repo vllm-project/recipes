@@ -440,24 +440,33 @@ variants:
         remove_env: [VLLM_SSM_CONV_STATE_LAYOUT]
 ```
 
-Names are case-sensitive shell variable names. Missing names are ignored.
-An empty list has no effect. A block containing only `remove_env` preserves
-the inherited flags and other environment variables on that hardware.
+Names are case-sensitive. Missing names and empty lists have no effect.
+Within a layer, removal wins over assignment.
 
-- Variants, strategy overrides and their PD roles can remove inherited variables.
-  Recipe, variant and strategy hardware overrides select one family entry
-  (`arch:<compute_arch>` > generation > lowercase brand > `default`) and can
-  also apply an exact hardware ID. A PD role's hardware override uses an exact ID.
-- Exact hardware removals apply after generic PD role and hardware family settings.
-  A later exact strategy or role assignment can restore a key. Presets and
-  points use the same shared and per-role layers.
-- Features and modes apply their environment changes only while selected.
-  Their hardware overrides select one entry (exact ID > generation > lowercase
-  brand > `default`). Within a layer, removal wins over assignment.
-- Synthesis then applies the selected frontend and any explicit model hub.
-  The Ascend router and SMG gRPC set `VLLM_USE_RUST_FRONTEND=0`.
-  Shared-node PD and roles with explicit `devices` set their device visibility
-  mask from the assigned device IDs after recipe environment changes.
+Under `hardware_overrides`, use `remove_env` only on an exact hardware ID
+whose brand in `taxonomy.yaml` is `Huawei`, such as `ascend_910b` or
+`ascend_910c`. Family keys (`huawei`, `npu`, `arch:…` and `default`) cannot
+remove variables. The exact entry adds to the selected family settings,
+preserving unrelated flags and variables.
+
+Outside hardware overrides, variants, strategy overrides, PD roles, presets,
+points and independent PD instances can use `remove_env` on any hardware.
+Features and modes do not support it, including in their hardware overrides.
+
+In a variant's exact hardware entry, `extra_env` is applied early, but
+`remove_env` runs after generic strategy, PD role and family settings.
+For example, if no other layer sets `LAYOUT`:
+
+- A variant's `extra_env: { LAYOUT: x }` on `ascend_910b` yields `DS` when
+  `strategy_overrides.pd_cluster.prefill.env` sets `LAYOUT: DS`. Replacing
+  that variant assignment with `remove_env: [LAYOUT]` omits the variable.
+- If the variant still sets `LAYOUT: x`, a generic strategy's
+  `remove_env: [LAYOUT]` leaves the exact hardware value `x` in place.
+  A later exact strategy or role assignment can restore a removed variable.
+
+The frontend and any explicit model hub apply their settings later. The
+Ascend router and SMG gRPC set `VLLM_USE_RUST_FRONTEND=0`. Shared-node PD
+and roles with explicit `devices` derive their visibility mask from those IDs.
 
 ## Field reference
 

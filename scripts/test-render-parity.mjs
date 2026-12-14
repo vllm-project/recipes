@@ -348,56 +348,32 @@ test("variant hardware remove_env filters both PD pools' shell, Docker and JSON 
   assert.match(md, /-e VLLM_USE_RUST_FRONTEND=0/);
 });
 
-test("variant hardware remove_env affects only the selected variant and GPU in text and Omni recipes", () => {
+test("variant hardware remove_env affects only the selected variant and device in text and Omni recipes", () => {
   for (const task of ["text", "omni"]) {
     const recipe = {
-      meta: { tasks: [task] },
+      meta: { tasks: [task], hardware: { ascend_910b: "supported", ascend_910c: "supported" } },
       model: { model_id: "example/model", base_env: { LAYOUT: "old", LAYOUT_BACKUP: "keep", ENGINE_MODE: "base" } },
       variants: { default: { precision: "bf16" }, tuned: { precision: "bf16" } },
       compatible_strategies: ["single_node_tp"],
     };
-    const render = (variant, hardware) => resolveSelection(recipe, new URLSearchParams({ variant, hardware }), strategies, taxonomy).rendering;
-    const otherVariant = render("default", "h200");
-    const otherHardware = render("tuned", "h100");
-    recipe.variants.tuned.hardware_overrides = { h200: { remove_env: ["LAYOUT", "MISSING"] } };
-    const selected = render("tuned", "h200");
+    const render = (variant, hardware) => {
+      const { selection, rendering } = resolveSelection(recipe, new URLSearchParams({ variant, hardware }), strategies, taxonomy);
+      assert.equal(selection.hardware, hardware);
+      return rendering;
+    };
+    const otherVariant = render("default", "ascend_910b");
+    const otherHardware = render("tuned", "ascend_910c");
+    recipe.variants.tuned.hardware_overrides = { ascend_910b: { remove_env: ["LAYOUT", "MISSING"] } };
+    const selected = render("tuned", "ascend_910b");
     assert.ok(!Object.hasOwn(selected.env, "LAYOUT"));
     assert.equal(selected.env.LAYOUT_BACKUP, "keep");
-    assert.deepEqual(render("default", "h200"), otherVariant);
-    assert.deepEqual(render("tuned", "h100"), otherHardware);
-    recipe.hardware_overrides = { h200: { remove_env: ["ENGINE_MODE"] } };
-    recipe.variants.tuned.hardware_overrides.h200.extra_env = { ENGINE_MODE: "tuned" };
-    assert.equal(render("default", "h200").env.ENGINE_MODE, undefined);
-    assert.equal(render("tuned", "h200").env.ENGINE_MODE, "tuned");
-    assert.equal(render("tuned", "h100").env.ENGINE_MODE, "base");
-  }
-});
-
-test("feature and mode remove_env apply only when selected", () => {
-  const recipe = {
-    model: { model_id: "example/model", base_env: { SETTING: "base", OTHER: "base" } },
-    variants: { default: { precision: "bf16" } },
-    compatible_strategies: ["single_node_tp"],
-  };
-  const render = (params) => resolveSelection(recipe, new URLSearchParams({ hardware: "h200", ...params }), strategies, taxonomy).rendering.env;
-  const remove = { remove_env: ["SETTING"] };
-  for (const layer of [remove, { hardware_overrides: { h200: remove } }]) {
-    recipe.features = { toggle: layer, choice: { modes: { drop: layer, keep: {} } } };
-    assert.equal(render({ features: "none" }).SETTING, "base");
-    assert.equal(render({ features: "toggle" }).SETTING, undefined);
-    assert.equal(render({ features: "choice", fmode: "choice:drop" }).SETTING, undefined);
-    assert.equal(render({ features: "choice", fmode: "choice:keep" }).SETTING, "base");
-  }
-  const layer = {
-    env: { FEATURE_ONLY: "fallback" }, remove_env: ["SETTING"],
-    hardware_overrides: { h200: { env: { SETTING: "hardware" }, remove_env: ["OTHER"] } },
-  };
-  recipe.features = { toggle: layer, choice: { modes: { only: layer } } };
-  for (const features of ["toggle", "choice"]) {
-    const env = render({ features });
-    assert.equal(env.SETTING, "hardware");
-    assert.equal(env.OTHER, undefined);
-    assert.equal(env.FEATURE_ONLY, undefined);
+    assert.deepEqual(render("default", "ascend_910b"), otherVariant);
+    assert.deepEqual(render("tuned", "ascend_910c"), otherHardware);
+    recipe.hardware_overrides = { ascend_910b: { remove_env: ["ENGINE_MODE"] } };
+    recipe.variants.tuned.hardware_overrides.ascend_910b.extra_env = { ENGINE_MODE: "tuned" };
+    assert.equal(render("default", "ascend_910b").env.ENGINE_MODE, undefined);
+    assert.equal(render("tuned", "ascend_910b").env.ENGINE_MODE, "tuned");
+    assert.equal(render("tuned", "ascend_910c").env.ENGINE_MODE, "base");
   }
 });
 

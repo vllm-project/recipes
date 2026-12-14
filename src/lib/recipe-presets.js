@@ -173,7 +173,8 @@ function mergeEnvDelta(out, delta, field = "env") {
     const removed = new Set(out.remove_env);
     for (const key of Object.keys(delta.env || {})) removed.delete(key);
     for (const key of delta.remove_env || []) removed.add(key);
-    out.remove_env = [...removed];
+    if (removed.size) out.remove_env = [...removed];
+    else delete out.remove_env;
   }
 }
 

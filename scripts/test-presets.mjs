@@ -270,19 +270,21 @@ test("PD presets and points can remove and restore inherited environment variabl
   const r = structuredClone(recipe);
   r.model.base_env = { SHARED: "base", BOTH_ROLES: "base" };
   r.strategy_overrides = {
-    pd_cluster: { hardware_overrides: { gb200: { extra_env: { FROM_HARDWARE: "hardware" }, remove_env: ["SHARED"] } } },
+    pd_cluster: { remove_env: ["SHARED"], hardware_overrides: { gb200: { extra_env: { FROM_HARDWARE: "hardware" } } } },
   };
   r.presets.pd = {
     ...r.presets.pd, env: { SHARED: "preset" }, remove_env: ["FROM_HARDWARE"],
     roles: { decode: { remove_env: ["SHARED"] } },
     points: {
       inherit: { label: "Inherit" },
+      restore_only: { label: "Restore only", env: { FROM_HARDWARE: "point" } },
       restore: {
         label: "Restore", env: { FROM_HARDWARE: "point" }, remove_env: ["SHARED"],
         roles: { decode: { env: { SHARED: "decode point" }, remove_env: ["BOTH_ROLES"] } },
       },
     },
   };
+  assert.ok(!Object.hasOwn(effectivePreset(r.presets.pd, "restore_only"), "remove_env"));
   const renderPoint = (preset, point) => resolveCommand(r, "default", "pd_cluster", "gb200", [], strategies, taxonomy,
     [], 1, null, {}, null, null, undefined, null, "http", null, preset, point);
   const baseline = renderPoint(BASELINE);

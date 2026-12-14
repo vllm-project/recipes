@@ -70,9 +70,8 @@ test("remove_env takes a list of environment variable names at each override lay
     Object.assign(r.variants.default, layer);
     r.hardware_overrides = layer.hardware_overrides;
     r.strategy_overrides.pd_cluster = { ...layer, prefill: layer };
-    Object.assign(r.features.tool_calling, layer, { modes: { on: layer } });
-    const point = { label: "Small", ...delta, roles: { decode: delta } };
-    r.presets = { tuned: { ...point, hardware: "ascend_910b", strategy: "pd_cluster", points: { small: point } } };
+    const point = { label: "Small", ...delta, roles: { decode: { ...delta, instances: [delta] } } };
+    r.presets = { tuned: { ...point, hardware: "h200", strategy: "pd_cluster", points: { small: point } } };
   }), []);
   for (const invalid of ["KEY", { KEY: true }, [42], ["1BAD"], ["KEY=value"], [""]]) {
     const errors = errorsFor((r) => { r.variants.default.hardware_overrides = { ascend_910b: { remove_env: invalid } }; });
@@ -80,27 +79,40 @@ test("remove_env takes a list of environment variable names at each override lay
   }
 });
 
-test("remove_env hardware selectors follow each renderer lookup", () => {
+test("hardware_overrides accepts remove_env only for exact Huawei profiles", () => {
   const delta = { remove_env: ["SHARED"] };
-  const on = (...keys) => Object.fromEntries(keys.map((k) => [k, delta]));
-  const families = on("arch:sm90", "npu", "huawei", "default", "ascend_910b");
-  assert.deepEqual(errorsFor((r) => {
-    r.hardware_overrides = families;
-    r.variants.default.hardware_overrides = families;
-    r.strategy_overrides.pd_cluster = { hardware_overrides: families, prefill: { hardware_overrides: on("ascend_910b") } };
-    const featureSelectors = on("npu", "huawei", "default", "ascend_910b");
-    r.features.tool_calling.hardware_overrides = featureSelectors;
-    r.features.tool_calling.modes = { on: { hardware_overrides: featureSelectors } };
-  }), []);
-  const roleErrors = errorsFor((r) => { r.strategy_overrides.pd_cluster = { prefill: { hardware_overrides: on("npu") } }; });
-  assert.ok(roleErrors.some((error) => error.keyword === "propertyNames" && error.params.propertyName === "npu"));
-  const arch = on("arch:sm90");
-  const featureErrors = errorsFor((r) => {
-    r.features.tool_calling.hardware_overrides = arch;
-    r.features.tool_calling.modes = { on: { hardware_overrides: arch } };
-  });
-  for (const field of ["hardware_overrides", "modes/on/hardware_overrides"]) {
-    assert.ok(featureErrors.some((error) => error.instancePath === `/features/tool_calling/${field}/arch:sm90/remove_env`));
+  const profiles = Object.entries(taxonomy.hardware_profiles);
+  const huaweiIds = profiles.filter(([, p]) => p.brand === "Huawei").map(([id]) => id);
+  assert.ok(huaweiIds.includes("ascend_910b"));
+  const otherIds = profiles.filter(([, p]) => p.brand !== "Huawei").map(([id]) => id);
+  const families = ["arch:sm90", "npu", "huawei", "default"];
+  const on = (keys, block) => Object.fromEntries(keys.map((key) => [key, block]));
+  for (const [setOverrides, acceptsFamily] of [
+    [(r, map) => { r.hardware_overrides = map; }, true],
+    [(r, map) => { r.variants.default.hardware_overrides = map; }, true],
+    [(r, map) => { r.strategy_overrides.pd_cluster = { hardware_overrides: map }; }, true],
+    [(r, map) => { r.strategy_overrides.pd_cluster = { prefill: { hardware_overrides: map } }; }, false],
+  ]) {
+    assert.deepEqual(errorsFor((r) => setOverrides(r, on(huaweiIds, delta))), []);
+    const rejected = [...otherIds, ...families];
+    const errors = errorsFor((r) => setOverrides(r, on(rejected, delta)));
+    for (const key of rejected) {
+      assert.ok(errors.some((e) => e.instancePath.endsWith(`/${key}/remove_env`)), key);
+    }
+    const envKeys = acceptsFamily ? rejected : otherIds;
+    assert.deepEqual(errorsFor((r) => setOverrides(r, on(envKeys, { extra_env: { SETTING: 1 } }))), []);
+  }
+});
+
+test("features and modes accept env and reject remove_env at both scopes", () => {
+  const setLayers = (r, delta) => {
+    const layer = { ...delta, hardware_overrides: { ascend_910b: delta } };
+    Object.assign(r.features.tool_calling, layer, { modes: { on: layer } });
+  };
+  assert.deepEqual(errorsFor((r) => setLayers(r, { env: { SETTING: 1 } })), []);
+  const errors = errorsFor((r) => setLayers(r, { remove_env: ["SETTING"] }));
+  for (const path of ["", "/hardware_overrides/ascend_910b", "/modes/on", "/modes/on/hardware_overrides/ascend_910b"]) {
+    assert.ok(errors.some((e) => e.instancePath === `/features/tool_calling${path}` && e.params.additionalProperty === "remove_env"));
   }
 });
 

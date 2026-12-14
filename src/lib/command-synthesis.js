@@ -5,7 +5,7 @@ import { poolProcessFlags, poolRoleMeta, renderAscendPoolLaunch, renderSingleEng
 import { BASELINE, applyPresetArgOps, effectivePreset, overrideCompanion, toggleOwnedFlags, matchingPresets, presetImage, presetPoints, resolvePresetKey, supportsInstanceTopology, validatePoolPreset, withPreset } from "./recipe-presets.js";
 import { isEnvPassthrough, shellEnvValue, shellQuote } from "./env-format.js";
 import { pdInstanceHostValue, pdInstanceTransfer, pdNodeHost, recordPdInstanceTransfer, setPdInstanceEngineId, validatePdInstanceDelta } from "./pd-instances.js";
-import { applyEnvLayer, hardwareOverrideLayers, removeEnvKeys } from "./recipe-env.js";
+import { applyEnvLayer, removeEnvKeys } from "./recipe-env.js";
 export { supportsAscendUb } from "./ascend-docker.js";
 
 /**
@@ -101,22 +101,6 @@ function normalizeGeneration(gen) {
   return gen;
 }
 
-function hardwareFamilyKeys(hwProfile) {
-  const gen = normalizeGeneration(hwProfile?.generation || hwProfile?.gpu_generation);
-  const brand = typeof hwProfile?.brand === "string" ? hwProfile.brand.toLowerCase() : null;
-  const arch = hwProfile?.compute_arch;
-  return [arch ? `arch:${arch}` : null, gen, brand, "default"];
-}
-
-function familyOverrideLayers(recipe, variant, hwProfile, strategyOverride) {
-  const keys = hardwareFamilyKeys(hwProfile);
-  const inherited = [
-    ...hardwareOverrideLayers(recipe.hardware_overrides, keys),
-    ...hardwareOverrideLayers(variant.hardware_overrides, keys),
-  ];
-  return hardwareOverrideLayers(strategyOverride?.hardware_overrides, keys, inherited);
-}
-
 /**
  * Auto-fit TP for single_node_tp: binary — TP=1 when the weights fit on a
  * single GPU, otherwise fan out to the full node (TP=gpu_count). Skips
@@ -157,9 +141,13 @@ function hardwareKeyedValue(map, hwProfile, hwProfileId) {
  */
 export function hardwareOverrideEntries(map, hwProfile, hwProfileId) {
   if (!map || typeof map !== "object" || Array.isArray(map)) return { general: undefined, exact: undefined };
-  // A remove_env-only block refines the environment of the inherited block.
-  // Image and install lookups still use that block's other fields.
-  const [general] = hardwareOverrideLayers(map, hardwareFamilyKeys(hwProfile));
+  const gen = normalizeGeneration(hwProfile?.generation || hwProfile?.gpu_generation);
+  const brand = typeof hwProfile?.brand === "string" ? hwProfile.brand.toLowerCase() : null;
+  const arch = hwProfile?.compute_arch;
+  const general = (arch ? map[`arch:${arch}`] : undefined)
+    ?? (gen ? map[gen] : undefined)
+    ?? (brand ? map[brand] : undefined)
+    ?? map.default;
   return { general, exact: hwProfileId != null ? map[hwProfileId] : undefined };
 }
 
@@ -1923,14 +1911,14 @@ function dynamoParserArgs(args, config, warnings) {
 export function resolveOmniCommand(recipe, variantKey, task, hwProfile, hwProfileId = null) {
   const variant = recipe.variants?.[variantKey] || recipe.variants?.default || {};
   const modelId = task?.modelId || variant.model_id || recipe.model?.model_id || "unknown";
-  const familyLayers = familyOverrideLayers(recipe, variant, hwProfile);
-  const recipeExactHo = recipe.hardware_overrides?.[hwProfileId];
-  const variantExactHo = variant.hardware_overrides?.[hwProfileId];
-
-  const env = { ...recipe.model?.base_env };
-  if (variantKey !== "default") Object.assign(env, variant.extra_env);
+  const env = {};
+  Object.assign(env, recipe.model?.base_env || {});
+  if (variantKey !== "default" && variant.extra_env) Object.assign(env, variant.extra_env);
   removeEnvKeys(env, variant.remove_env);
-  for (const layer of familyLayers) applyEnvLayer(env, layer, "extra_env");
+  const { general: ho, exact: recipeExactHo } = hardwareOverrideEntries(recipe.hardware_overrides, hwProfile, hwProfileId);
+  if (ho?.extra_env) Object.assign(env, ho.extra_env);
+  const { general: variantGenHo, exact: variantExactHo } = hardwareOverrideEntries(variant?.hardware_overrides, hwProfile, hwProfileId);
+  if (variantGenHo?.extra_env) Object.assign(env, variantGenHo.extra_env);
   applyEnvLayer(env, recipeExactHo, "extra_env");
   applyEnvLayer(env, variantExactHo, "extra_env");
 
@@ -1938,7 +1926,8 @@ export function resolveOmniCommand(recipe, variantKey, task, hwProfile, hwProfil
   args.push(...(variant.base_args ?? recipe.model?.base_args ?? []));
   if (variantKey !== "default" && variant.extra_args) args.push(...variant.extra_args);
   if (task?.extraArgs?.length) args.push(...task.extraArgs);
-  for (const layer of familyLayers) args.push(...(layer.extra_args || []));
+  if (ho?.extra_args) args.push(...ho.extra_args);
+  if (variantGenHo?.extra_args) args.push(...variantGenHo.extra_args);
   if (recipeExactHo?.extra_args) args.push(...recipeExactHo.extra_args);
   if (variantExactHo?.extra_args) args.push(...variantExactHo.extra_args);
   // `omni.port` is the recipe's port override. Emit it after the arg sources
@@ -2204,10 +2193,6 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
   // mode via `default_modes`; the mode never overrides model_id.
   const modelId = variant.model_id || recipe.model?.model_id || "unknown";
   const variantHardwareOverride = variant?.hardware_overrides?.[hwProfileId];
-  const so = recipe.strategy_overrides?.[strategyName];
-  const familyLayers = familyOverrideLayers(recipe, variant, hwProfile, so);
-  const recipeExactHo = recipe.hardware_overrides?.[hwProfileId];
-  const strategyExactHo = so?.hardware_overrides?.[hwProfileId];
 
   // Mooncake composition: `kvOffload` may name a kv_store deployment
   // (deploy_type: kv_store_lb). It does NOT replace the serving strategy —
@@ -2220,24 +2205,6 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
     ? strategies[kvOffload]
     : null;
   const kvComposing = !!kvStoreStrat && strategy.deploy_type !== "pd_cluster";
-
-  // Use the same selected feature or mode and hardware overrides for args
-  // and env on every node. A Mooncake deployment cannot launch companions.
-  const featureLayers = [];
-  const featureHardwareKeys = [hwProfileId, gen, hwProfile.brand?.toLowerCase(), "default"];
-  for (const key of enabledFeatures) {
-    const feature = recipe.features?.[key];
-    if (!feature || !isFeatureAllowedForStrategy(feature, strategyName)) continue;
-    if (!isFeatureSupportedOnHardware(feature, hwProfile, hwProfileId)) continue;
-    if (kvComposing && feature.companion?.command) continue;
-    let layer = feature;
-    if (feature.modes && typeof feature.modes === "object") {
-      const mode = resolveModeKey(feature, key, variant, variantKey, hwProfile, hwProfileId, featureModes?.[key]);
-      layer = mode && feature.modes[mode];
-      if (!layer) continue;
-    }
-    featureLayers.push({ layer, overrides: hardwareOverrideLayers(layer.hardware_overrides, featureHardwareKeys) });
-  }
 
   // PD orchestrator: "dynamo" swaps vllm-router for the strategy YAML's
   // `dynamo` block — same pools/parallelism, but each role launches through
@@ -2720,6 +2687,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
     // 4. Strategy overrides from recipe
     //    Accept both `extra_args` (recipe convention) and `vllm_args` (strategy
     //    YAML convention) — some recipes mirror the strategy's role schema.
+    const so = recipe.strategy_overrides?.[strategyName];
     if (so) {
       if (roleOverride) {
         const roleOv = so[roleOverride];
@@ -2753,13 +2721,26 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
     //    nothing. Unlike the top-level variant `extra_args` (step 2), the
     //    generation HO applies to the `default` variant too — it's hardware-
     //    conditional config, not a checkpoint delta.
-    const familyArgs = familyLayers.flatMap((layer) => layer.extra_args || []);
+    //    Family keys resolve through `hardwareOverrideEntries` (arch >
+    //    generation > brand > `default`); exact-GPU keys at every level are
+    //    additive and applied after the family layer.
+    const recipeHo = hardwareOverrideEntries(recipe.hardware_overrides, hwProfile, hwProfileId);
+    const strategyHo = hardwareOverrideEntries(so?.hardware_overrides, hwProfile, hwProfileId);
+    const familyArgs = strategyHo.general
+      ? strategyHo.general.extra_args || []
+      : [
+        ...(recipeHo.general?.extra_args || []),
+        ...(hardwareOverrideEntries(variant?.hardware_overrides, hwProfile, hwProfileId).general?.extra_args || []),
+      ];
     args.push(...familyArgs);
-    // Reapply variant flags shadowed by a family setting, then add the
-    // recipe, strategy and role entries for the exact hardware profile.
+    // Exact-GPU recipe, strategy and role tweaks are a final, additive layer.
+    // They handle exceptions within one generation without replacing its
+    // baseline. The variant's exact-GPU entry is emitted with the variant's
+    // own args in step 2; a flag of it that a family entry above set to
+    // another value is emitted again here so the exact value wins.
     args.push(...exactArgsOverFamily(variantHardwareOverride?.extra_args, familyArgs));
-    if (recipeExactHo?.extra_args) args.push(...recipeExactHo.extra_args);
-    if (strategyExactHo?.extra_args) args.push(...strategyExactHo.extra_args);
+    if (recipeHo.exact?.extra_args) args.push(...recipeHo.exact.extra_args);
+    if (strategyHo.exact?.extra_args) args.push(...strategyHo.exact.extra_args);
     const roleExactHo = roleOverride
       ? so?.[roleOverride]?.hardware_overrides?.[hwProfileId]
       : null;
@@ -2774,9 +2755,33 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
     //    brand; when present they REPLACE the feature's default args (not
     //    merged), so a recipe can ship different spec-decoding configs for
     //    hopper vs blackwell — or for one GB10 box — without dedupe gymnastics.
-    for (const { layer, overrides } of featureLayers) {
-      const featureArgs = overrides[0]?.args ?? layer.args;
-      if (featureArgs) args.push(...featureArgs);
+    for (const f of enabledFeatures || []) {
+      const feat = recipe.features?.[f];
+      if (!feat) continue;
+      if (!isFeatureAllowedForStrategy(feat, strategyName)) continue;
+      if (!isFeatureSupportedOnHardware(feat, hwProfile, hwProfileId)) continue;
+      // A companion-backed feature can't render its helper inside the
+      // Mooncake deployment shell (companion tabs are a single-node-block
+      // concept), so its args are skipped too — args and companion always
+      // gate together, never a command that references an unstarted process.
+      if (kvComposing && feat.companion?.command) continue;
+      // Single-select sub-modes: the feature declares `modes` and the user
+      // picks one (spec_decoding → MTP / DFlash / DSpark). Emit only the
+      // effective mode's args — resolveModeKey honours variant + hardware
+      // availability and falls back when the selection isn't valid here.
+      if (feat.modes && typeof feat.modes === "object") {
+        const modeKey = resolveModeKey(feat, f, variant, variantKey, hwProfile, hwProfileId, featureModes?.[f]);
+        const mode = modeKey ? feat.modes[modeKey] : null;
+        if (mode) {
+          const modeHo = hardwareKeyedValue(mode.hardware_overrides, hwProfile, hwProfileId);
+          const modeArgs = modeHo?.args ?? mode.args;
+          if (modeArgs) args.push(...modeArgs);
+        }
+        continue;
+      }
+      const featHo = hardwareKeyedValue(feat.hardware_overrides, hwProfile, hwProfileId);
+      const featArgs = featHo?.args ?? feat.args;
+      if (featArgs) args.push(...featArgs);
     }
     // A fixed pool layout can qualify a different scalar for an enabled
     // feature (e.g. a parser or a per-role speculative configuration).
@@ -3091,6 +3096,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
     }
 
     // Strategy overrides env
+    const so = recipe.strategy_overrides?.[strategyName];
     if (roleOverride) {
       applyEnvLayer(env, so);
       applyEnvLayer(env, so?.[roleOverride]);
@@ -3104,18 +3110,26 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
     // otherwise the recipe baseline applies to every variant and the variant's
     // own generation block layers on top additively (applies to `default` too).
     // An exact-GPU strategy delta is then applied last.
-    for (const layer of familyLayers) applyEnvLayer(env, layer, "extra_env");
-    applyEnvLayer(env, recipeExactHo, "extra_env");
+    const envRecipeHo = hardwareOverrideEntries(recipe.hardware_overrides, hwProfile, hwProfileId);
+    const envStrategyHo = hardwareOverrideEntries(so?.hardware_overrides, hwProfile, hwProfileId);
+    const familyEnv = envStrategyHo.general
+      ? { ...(envStrategyHo.general.extra_env || {}) }
+      : {
+        ...(envRecipeHo.general?.extra_env || {}),
+        ...(hardwareOverrideEntries(variant?.hardware_overrides, hwProfile, hwProfileId).general?.extra_env || {}),
+      };
+    Object.assign(env, familyEnv);
+    applyEnvLayer(env, envRecipeHo.exact, "extra_env");
     // Restore a variant's exact value if a broader removal cleared it, or
     // if a family assignment shadowed it. Recipe-exact assignments still win.
     for (const [key, value] of Object.entries(variantHardwareOverride?.extra_env || {})) {
-      const familySetKey = familyLayers.some((layer) => Object.hasOwn(layer.extra_env || {}, key));
-      if (!Object.hasOwn(env, key) || (familySetKey && !Object.hasOwn(recipeExactHo?.extra_env || {}, key))) {
+      const familySetKey = Object.hasOwn(familyEnv, key);
+      if (!Object.hasOwn(env, key) || (familySetKey && !Object.hasOwn(envRecipeHo.exact?.extra_env || {}, key))) {
         env[key] = value;
       }
     }
     removeEnvKeys(env, variantHardwareOverride?.remove_env);
-    applyEnvLayer(env, strategyExactHo, "extra_env");
+    applyEnvLayer(env, envStrategyHo.exact, "extra_env");
     const envRoleExactHo = roleOverride
       ? so?.[roleOverride]?.hardware_overrides?.[hwProfileId]
       : null;
@@ -3127,12 +3141,25 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
     // a feature's env and args can never disagree about whether it's on.
     // Needed by features whose documented launch line is env + flags rather
     // than flags alone, e.g. long_context's VLLM_ALLOW_LONG_MAX_MODEL_LEN=1.
-    for (const { layer, overrides } of featureLayers) {
-      // Hardware env replaces the feature or mode's entire env map. Its
-      // explicit assignments can also restore names removed by that layer.
-      if (!overrides[0]?.env) Object.assign(env, layer.env);
-      removeEnvKeys(env, layer.remove_env);
-      for (const override of overrides) applyEnvLayer(env, override);
+    for (const f of enabledFeatures || []) {
+      const feat = recipe.features?.[f];
+      if (!feat) continue;
+      if (!isFeatureAllowedForStrategy(feat, strategyName)) continue;
+      if (!isFeatureSupportedOnHardware(feat, hwProfile, hwProfileId)) continue;
+      if (kvComposing && feat.companion?.command) continue;
+      if (feat.modes && typeof feat.modes === "object") {
+        const modeKey = resolveModeKey(feat, f, variant, variantKey, hwProfile, hwProfileId, featureModes?.[f]);
+        const mode = modeKey ? feat.modes[modeKey] : null;
+        if (mode) {
+          const modeHo = hardwareKeyedValue(mode.hardware_overrides, hwProfile, hwProfileId);
+          const modeEnv = modeHo?.env ?? mode.env;
+          if (modeEnv) Object.assign(env, modeEnv);
+        }
+        continue;
+      }
+      const featHo = hardwareKeyedValue(feat.hardware_overrides, hwProfile, hwProfileId);
+      const featEnv = featHo?.env ?? feat.env;
+      if (featEnv) Object.assign(env, featEnv);
     }
 
     if (pool?.instanceCount) applyEnvLayer(env, preset.roles[roleOverride].instances[pool.currentInstance]);

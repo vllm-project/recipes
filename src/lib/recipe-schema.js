@@ -69,12 +69,12 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
   const status = { enum: ["verified", "supported", "unsupported"] };
   const dcpSizes = { type: "array", items: { type: "integer", minimum: 2 }, uniqueItems: true };
   const intOrHwMap = { anyOf: [{ type: "integer", minimum: 1 }, keyed(hwKey, { type: "integer", minimum: 1 })] };
-  const argsEnv = obj({ args: strings, env: envMap, remove_env: removeEnv });
+  const argsEnv = obj({ args: strings, env: envMap });
   const extraArgsEnv = (more = {}) => obj({ extra_args: strings, extra_env: envMap, remove_env: removeEnv, ...more });
-  // Feature and mode selectors use hardwareKeyedValue, which skips arch keys.
-  const featureOverrides = {
-    ...keyed(hwKey, argsEnv),
-    allOf: [{ patternProperties: { "^arch:": { properties: { remove_env: false } } } }],
+  // Hardware-scoped removals target one of the taxonomy's Huawei profiles.
+  const removeEnvOverrides = {
+    properties: Object.fromEntries(profileIds.filter((id) => profiles[id].brand === "Huawei").map((id) => [id, true])),
+    additionalProperties: { properties: { remove_env: false } },
   };
 
   const mode = obj({
@@ -82,10 +82,9 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
     description: { type: "string" },
     args: strings,
     env: envMap,
-    remove_env: removeEnv,
     variants: strings,
     hardware: keyed(hwKey, { enum: ["unsupported", "supported"] }),
-    hardware_overrides: featureOverrides,
+    hardware_overrides: keyed(hwKey, argsEnv),
   });
 
   const feature = obj({
@@ -93,10 +92,9 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
     label: { type: "string" },
     args: strings,
     env: envMap,
-    remove_env: removeEnv,
     strategies: { type: "array", items: strategyId },
     hardware: keyed(hwKey, { enum: ["unsupported", "supported"] }),
-    hardware_overrides: featureOverrides,
+    hardware_overrides: keyed(hwKey, argsEnv),
     default_mode: { type: "string" },
     modes: { type: "object", additionalProperties: mode },
     companion: obj({ label: { type: "string" }, description: { type: "string" }, command: { type: "string" } }, { required: ["label", "command"] }),
@@ -171,7 +169,7 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
         },
         then: { required: ["docker_image"], properties: { docker_image: { minLength: 1 } } },
       }),
-      allOf: [npuIpcOverrides, exactOnlyOverrides, ubOverrides],
+      allOf: [npuIpcOverrides, exactOnlyOverrides, ubOverrides, removeEnvOverrides],
     },
   }, { required: ["precision", "vram_minimum_gb"] });
 
@@ -191,7 +189,7 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
     remove_env: removeEnv,
     parallel_flag: { type: "string" },
     // Read only for the selected GPU's own id (presets mount here too).
-    hardware_overrides: keyed(gpuId, extraArgsEnv()),
+    hardware_overrides: { ...keyed(gpuId, extraArgsEnv()), allOf: [removeEnvOverrides] },
   });
 
   const strategyOverride = obj({
@@ -201,7 +199,7 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
     env: envMap,
     remove_env: removeEnv,
     vllm_args: strings,
-    hardware_overrides: keyed(hwKey, extraArgsEnv()),
+    hardware_overrides: { ...keyed(hwKey, extraArgsEnv()), allOf: [removeEnvOverrides] },
     prefill: pdRole,
     decode: pdRole,
     router: obj({ intra_node_data_parallel_size: { type: "integer", minimum: 1 } }),
@@ -327,7 +325,7 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
       kv_cache_strategy_hardware: keyed({ enum: kvStores }, keyed(gpuId, { const: "unsupported" })),
       kv_offload_support: keyed({ enum: kvOffload }, status),
       strategy_hardware: keyed(strategyId, keyed(hwKey, { enum: ["supported", "unsupported"] })),
-      hardware_overrides: keyed(hwKey, extraArgsEnv({ install_note: { type: "string" } })),
+      hardware_overrides: { ...keyed(hwKey, extraArgsEnv({ install_note: { type: "string" } })), allOf: [removeEnvOverrides] },
       // looked up by exact profile id
       hardware_notes: keyed(gpuId, obj({ title: { type: "string" }, body: { type: "string" }, link: obj({ href: { type: "string" }, label: { type: "string" } }) }, { required: ["body"] })),
       strategy_overrides: {
