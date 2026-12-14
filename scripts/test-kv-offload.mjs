@@ -194,6 +194,7 @@ test("setup and {tp_size} are rejected outside single-node strategies", () => {
   assert.equal(check({ strategies: ["single_node_tp"], pd: { roles: ["prefill"] }, env: { N: "{tp_size}" } }).length, 1);
   assert.equal(check({ strategies: ["single_node_tp"], hardware_overrides: { cpu: { setup: "source a.sh\n# done" } } }).length, 1, "setup ending in a comment");
   assert.deepEqual(check({ args: ["--x"] }), [], "options without setup / {tp_size} are unrestricted");
+  assert.equal(check({ args: ["--x"], replica_scaled: { a: 1 } }).length, 1, "replica_scaled without --kv-transfer-config");
 });
 
 test("HiSparse is fail-closed and sizes its host pool per data-parallel replica", () => {
@@ -224,6 +225,11 @@ test("HiSparse is fail-closed and sizes its host pool per data-parallel replica"
 
   for (const id of ["h100", "b200", "b300", "gb200", "mi355x"]) assert.ok(isKvOffloadBrandSupported(taxonomy.kv_offload.hisparse, hw(id), id), id);
   for (const id of ["rtx_pro_6000", "dgx_spark_gb10", "mi300x", "vr200"]) assert.ok(!isKvOffloadBrandSupported(taxonomy.kv_offload.hisparse, hw(id), id), id);
+
+  const tpAlias = at(r, "single_node_tp", "h200").argv;
+  assert.equal(tpAlias.includes("--tensor-parallel-size"), true);
+  const aliased = resolveCommand(r, "default", "single_node_tp", "h200", [], strategies, taxonomy, ["-tp", "2", "--tensor-parallel-size", "4"], 1, null, {}, "hisparse");
+  assert.equal(pool(aliased.argv), 512, "the last TP alias wins");
 
   const pools = { prefill: { nodes: 1 }, decode: { nodes: 1 } };
   const noPd = moe({ kv_offload_support: { hisparse: { default: "supported", pd_cluster: "unsupported" } } });

@@ -840,8 +840,15 @@ function kvOptionConfig(option) {
 function replicaDevicesPerNode(args, hwProfile) {
   const perNode = typeof hwProfile?.gpu_count === "number" ? hwProfile.gpu_count : 1;
   const width = [["--tensor-parallel-size", "-tp"], ["--pipeline-parallel-size", "-pp"], ["--prefill-context-parallel-size", "-pcp"]]
-    .reduce((n, flags) => n * flags.reduce((v, f) => lastIntFlag(args, f, v), 1), 1);
+    .reduce((n, flags) => n * lastIntFlagOf(args, flags, 1), 1);
   return Math.min(width, perNode);
+}
+
+// lastIntFlag over a flag's aliases: the last occurrence of any of them wins.
+function lastIntFlagOf(args, flags, fallback) {
+  const at = (f) => args.findLastIndex((t) => t === f || (typeof t === "string" && t.startsWith(`${f}=`)));
+  const last = flags.reduce((best, f) => (at(f) > at(best) ? f : best));
+  return lastIntFlag(args, last, fallback);
 }
 
 // The option's config with its `replica_scaled` keys sized for the replica `args` run.
@@ -859,8 +866,8 @@ function scaledKvOptionConfig(option, args, hwProfile) {
 
 function kvOptionArgs(option, args, hwProfile) {
   const own = [...(option.args || [])];
-  if (!option.replica_scaled) return own;
-  own[own.lastIndexOf("--kv-transfer-config") + 1] = JSON.stringify(scaledKvOptionConfig(option, args, hwProfile));
+  const i = own.lastIndexOf("--kv-transfer-config");
+  if (option.replica_scaled && i >= 0) own[i + 1] = JSON.stringify(scaledKvOptionConfig(option, args, hwProfile));
   return own;
 }
 
@@ -1136,7 +1143,8 @@ export function isKvOffloadInstallable(option, recipe, variant, hwProfile, hwPro
 }
 
 /**
- * Taxonomy check for the keys only single-node rendering honours: `setup`
+ * Taxonomy check: `replica_scaled` needs a `--kv-transfer-config` in the
+ * option's args. And for the keys only single-node rendering honours: `setup`
  * and `{tp_size}` (in `env`) are applied on the single-node path alone, so an
  * option using them anywhere (top level or a `hardware_overrides` entry) must
  * list only single-node `strategies` and carry no `pd` block — otherwise a
@@ -1148,6 +1156,9 @@ export function kvOffloadOptionErrors(taxonomy, strategies) {
   const errors = [];
   for (const [key, opt] of Object.entries(taxonomy?.kv_offload || {})) {
     const layers = [opt, ...Object.values(opt?.hardware_overrides || {})];
+    if (layers.some((o) => (o?.replica_scaled ?? opt.replica_scaled) && !(o?.args ?? opt.args ?? []).includes("--kv-transfer-config"))) {
+      errors.push(`kv_offload.${key}: \`replica_scaled\` sizes keys of the option's --kv-transfer-config; its args must include one`);
+    }
     const usesSetup = layers.some((o) => o?.setup);
     const usesTp = layers.some((o) => Object.values(o?.env || {}).some((v) => String(v).includes("{tp_size}")));
     if (!usesSetup && !usesTp) continue;
