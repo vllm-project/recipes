@@ -52,10 +52,8 @@ import {
   isStrategySupportedOnHardware,
   effectiveCompatibleStrategies,
   isFeatureAllowedForVariant,
-  isFrontendSupported,
   resolveFrontend,
   versionBelow,
-  FALLBACK_FRONTEND,
   kvOffloadOptionErrors,
 } from "../src/lib/command-synthesis.js";
 import { contentChannel, contentDir, loadProvenance } from "../src/lib/content-root.js";
@@ -189,40 +187,22 @@ function validateFeatureModes(recipe, sourceFile) {
   }
 }
 
-// Frontend keys under `model` are matched by exact id against
-// `taxonomy.frontends`, so a typo would silently keep a broken frontend
-// selectable (or default to one that doesn't exist). `default_frontend` must
-// name a known frontend; `<id>_frontend` may only opt a non-baseline frontend
-// out (`unsupported`), and never the one the recipe defaults to.
-function validateFrontends(recipe, sourceFile, taxonomy) {
+// The selected frontend (`taxonomy.frontends`) is the only source of
+// `VLLM_USE_RUST_FRONTEND`. A recipe that sets it in any env map would
+// override the reader's pick (an Auto command carrying `=1`).
+const FRONTEND_ENV = "VLLM_USE_RUST_FRONTEND";
+function validateFrontendEnv(recipe, sourceFile) {
   const errors = [];
-  const known = taxonomy.frontends || {};
-  const model = recipe.model || {};
-  const def = model.default_frontend;
-  if (def !== undefined && !known[def]) {
-    errors.push(`model.default_frontend: unknown frontend "${def}" (known: ${Object.keys(known).join(", ")})`);
-  }
-  for (const [key, value] of Object.entries(model)) {
-    const m = key.match(/^(.+)_frontend$/);
-    if (!m || key === "default_frontend") continue;
-    const id = m[1];
-    if (!known[id]) {
-      errors.push(`model.${key}: unknown frontend "${id}" (known: ${Object.keys(known).join(", ")})`);
-    } else if (id === FALLBACK_FRONTEND) {
-      errors.push(`model.${key}: the ${id} frontend is the fallback and can't be marked unsupported`);
-    } else if (value !== "unsupported") {
-      errors.push(`model.${key} must be "unsupported" (omit the key when the frontend works)`);
-    } else if (def === id) {
-      errors.push(`model.default_frontend is "${id}", but model.${key} marks it unsupported`);
-    }
-  }
-  for (const [key, variant] of Object.entries(recipe.variants || {})) {
-    for (const id of variant.supported_frontends || []) {
-      if (!isFrontendSupported(recipe, id)) {
-        errors.push(`variants.${key}.supported_frontends: "${id}" is unsupported by this recipe`);
+  const walk = (node, at) => {
+    if (Array.isArray(node)) node.forEach((v, i) => walk(v, `${at}[${i}]`));
+    else if (node && typeof node === "object") {
+      for (const [key, value] of Object.entries(node)) {
+        if (key === FRONTEND_ENV) errors.push(`${at}.${key}: set the frontend with model.default_frontend or a preset's select.frontend`);
+        else walk(value, at ? `${at}.${key}` : key);
       }
     }
-  }
+  };
+  walk(recipe, "");
   if (errors.length) {
     const rel = sourceRel(sourceFile);
     throw new Error(`Invalid frontend config in ${rel}:\n  - ${errors.join("\n  - ")}`);
@@ -702,7 +682,7 @@ for (const file of findYamlFiles(modelsDir)) {
     console.warn(`  ⚠ ${sourceRel(file)}: The selected model hub is process-wide; verify external draft/tokenizer availability`);
   }
   validateFeatureModes(r, file);
-  validateFrontends(r, file, taxonomy);
+  validateFrontendEnv(r, file);
   validateHardwareKeys(r, file, taxonomy, strategies);
   validateReferences(r, file, taxonomy, platformIds);
   const presetErrors = validatePresets(r, taxonomy, effectiveCompatibleStrategies(r), kvStoreIds, strategies.pd_cluster?.connectors);
@@ -832,9 +812,6 @@ for (const file of findYamlFiles(modelsDir)) {
     }
     if (variantCfg.supported_frontends) {
       model.default_frontend = resolveFrontend(r, undefined, taxonomy, variantCfg);
-      for (const id of Object.keys(taxonomy.frontends)) {
-        if (!isFrontendSupported(r, id, variantCfg)) model[`${id}_frontend`] = "unsupported";
-      }
     }
     const allowsFeature = (key) => isFeatureAllowedForVariant(variantCfg, key);
     if (variantCfg.supported_features) {
