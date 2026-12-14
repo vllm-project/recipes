@@ -191,7 +191,8 @@ test("single-engine verify and benchmark exports use the worker's served alias a
   assert.equal(clients.port, "9099");
   assert.match(clients.verify_command, /http:\/\/localhost:9099\/v1\/completions/);
   assert.match(clients.verify_command, /"model": "ds41-pool"/);
-  assert.match(clients.benchmark_command, /--model ds41-pool/);
+  assert.ok(clients.benchmark_command.includes("--model " + resolved.rendering.single_engine_pool.serve_argv[2] + " "));
+  assert.match(clients.benchmark_command, /--served-model-name ds41-pool/);
   assert.match(clients.benchmark_command, /--port 9099/);
   const page = "https://recipes.vllm.ai/" + recipe.hf_id;
   const markdown = selectionMarkdown(recipe, resolved, { strategies, taxonomy, urls: { page, json: page + ".json" } });

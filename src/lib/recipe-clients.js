@@ -6,10 +6,17 @@ export const CLIENT_ENDPOINT_PATTERN = "^/(?!/)[A-Za-z0-9._~/-]*$";
 export const CLIENT_RESERVED_BENCHMARK_ARG_PATTERN = "^(?:--(?:model|host|port|endpoint|backend|base[-_]url|dataset(?:[-_]name)?)(?:[=\\s]|$)|-m)";
 const RESERVED_BENCHMARK_ARG_RE = new RegExp(CLIENT_RESERVED_BENCHMARK_ARG_PATTERN);
 
-function singleEngineFlag(result, flag) {
-  const argv = (result?.singleEnginePool ?? result?.single_engine_pool)?.serve_argv;
-  const index = argv?.findLastIndex((arg) => arg === flag || arg.startsWith(flag + "=")) ?? -1;
-  if (index >= 0) return argv[index] === flag ? argv[index + 1] : argv[index].slice(flag.length + 1);
+export function optionValue(argv = [], flag) {
+  for (let i = argv.length - 1; i >= 0; i--) {
+    if (typeof argv[i] !== "string") continue;
+    if (argv[i] === flag) return argv[i + 1];
+    if (argv[i].startsWith(`${flag}=`)) return argv[i].slice(flag.length + 1);
+  }
+  return undefined;
+}
+
+function singleEngineArgv(result) {
+  return (result?.singleEnginePool ?? result?.single_engine_pool)?.serve_argv;
 }
 
 /** Preserve the builder's existing client routing, including routerless KV. */
@@ -20,7 +27,7 @@ export function resolveClientTarget(result, endpoints = {}) {
   const routed = isPd || hasKvRouter;
   const hostKey = routed ? "ROUTER_HOST" : deployType === "multi_node" ? "HEAD_IP" : "VLLM_HOST";
   const portKey = routed ? "ROUTER_PORT" : "VLLM_PORT";
-  const defaultPort = result?.router?.port ?? singleEngineFlag(result, "--port") ?? (isPd ? 30000 : hasKvRouter ? 30080 : 8000);
+  const defaultPort = result?.router?.port ?? optionValue(singleEngineArgv(result), "--port") ?? (isPd ? 30000 : hasKvRouter ? 30080 : 8000);
   return {
     hostKey,
     portKey,
@@ -41,7 +48,7 @@ function shellQuote(value) {
 // A proxy bound to one interface must be contacted on that interface, even locally.
 export function poolClients(recipe, result, poolInputs = {}) {
   const argv = result.prefill.processes[0].serve_argv;
-  const servedName = argv.indexOf("--served-model-name");
+  const servedModelName = optionValue(argv, "--served-model-name");
   const client = recipe.client || { endpoint: "/v1/chat/completions",
     request_body: { messages: [{ role: "user", content: "Hello" }], max_tokens: 16 },
     benchmark: { backend: "openai-chat", dataset_name: "random" } };
@@ -52,7 +59,7 @@ export function poolClients(recipe, result, poolInputs = {}) {
   const wildcard = !bind || bind === "0.0.0.0" || bind === "::";
   const host = wildcard ? poolInputs["hosts." + result.router.host + ".address"] || (bind === "::" ? "::1" : "localhost")
     : boundHost || bind;
-  return renderJsonClient({ client, modelId: servedName < 0 ? argv[2] : argv[servedName + 1],
+  return renderJsonClient({ client, modelId: argv[2], servedModelName,
     host, port: String(result.router.port), hostVariable: boundHost ? undefined : hostVariable });
 }
 
@@ -62,15 +69,19 @@ export function renderRecipeClients(recipe, variantKey, result, endpoints = {}) 
   if (!client || (recipe.meta?.tasks || []).includes("omni")) return null;
   const target = resolveClientTarget(result, endpoints);
   const modelId = resolveClientModelId(recipe, variantKey, result);
-  return renderJsonClient({ client, modelId, ...target });
+  const argv = singleEngineArgv(result) ?? result?.argv ?? result?.headArgv ?? result?.head_argv
+    ?? result?.decode?.argv ?? result?.vllm?.argv ?? result?.vllm_argv;
+  const servedModelName = optionValue(argv, "--served-model-name") ?? optionValue(result?.prefill?.argv, "--served-model-name");
+  return renderJsonClient({ client, modelId, servedModelName, ...target });
 }
 
 export function resolveClientModelId(recipe, variantKey, result) {
-  return singleEngineFlag(result, "--served-model-name") || recipe.variants?.[variantKey]?.model_id || recipe.model?.model_id || "model";
+  // Use the bound checkpoint for tokenizer loading, even if the API exposes an alias.
+  return singleEngineArgv(result)?.[2] || recipe.variants?.[variantKey]?.model_id || recipe.model?.model_id || "model";
 }
 
 /** Format a declared client using the selected checkpoint and deployment target. */
-export function renderJsonClient({ client, modelId, host, port, hostVariable }) {
+export function renderJsonClient({ client, modelId, servedModelName, host, port, hostVariable }) {
   // Also enforce the selected-target invariants for programmatic callers.
   if (Object.prototype.hasOwnProperty.call(client.request_body, "model")) {
     throw new Error("client.request_body must not declare model; the selected variant supplies it");
@@ -79,7 +90,8 @@ export function renderJsonClient({ client, modelId, host, port, hostVariable }) 
   if (extraArgs.some((arg) => RESERVED_BENCHMARK_ARG_RE.test(arg))) {
     throw new Error("client.benchmark.args must not override the selected model, target, endpoint, backend or dataset");
   }
-  const body = JSON.stringify({ model: modelId, ...client.request_body }, null, 2);
+  const requestModel = servedModelName || modelId;
+  const body = JSON.stringify({ model: requestModel, ...client.request_body }, null, 2);
   // Only a declared proxy host variable may expand. Bound addresses and request data stay literal.
   const variable = /^HOST_[A-Z0-9_]+$/.test(hostVariable ?? "") ? '"${' + hostVariable + '}"' : null;
   const urlHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
@@ -100,12 +112,13 @@ export function renderJsonClient({ client, modelId, host, port, hostVariable }) 
     ["--dataset-name", client.benchmark.dataset_name],
     ["--endpoint", client.endpoint],
     ...(extraArgs.length ? [extraArgs] : []),
+    ...(servedModelName ? [["--served-model-name", servedModelName]] : []),
   ];
   const benchmarkCommand = ["vllm bench serve", ...args.map((parts) =>
     parts[0] === "--host" && variable ? "  --host " + variable : `  ${parts.map(shellQuote).join(" ")}`)].join(" \\\n");
   return {
     endpoint: client.endpoint,
-    model_id: modelId,
+    model_id: requestModel,
     host,
     port,
     verify_command: verifyCommand,
