@@ -2,7 +2,7 @@ import { layerwisePush, poolConnector, reservePoolConnector } from "./ascend-poo
 import { ascendDeviceNodes, ascendDockerFlags, ascendHostMounts } from "./ascend-docker.js";
 import { isEnvPassthrough } from "./env-format.js";
 import { createMemcacheConfig, memoryConfigCheck, newDramCheck, checkMemcacheEndpoints } from "./ascend-memcache-config.js";
-import { supportsDcpSize } from "./context-parallel.js";
+import { supportsDcpSize } from "./instance-topology.js";
 // A process starts one command in a prepared container. Multiple commands
 // can participate in one model-parallel group or serve separate DP ranks.
 const roles = ["prefill", "decode"];
@@ -456,7 +456,7 @@ export function validateAscendPoolLaunch(preset, hardware, architecture) {
       fail(role + " requires positive TP, PP, PCP and at least one process");
     const dcp = roleDcp(preset, role);
     const pcp = cfg.pcp ?? 1;
-    if (!supportsDcpSize(cfg.tp, pcp, dcp)) {
+    if (!supportsDcpSize({ tp: cfg.tp, pcp }, dcp)) {
       fail(role + (pcp === 1 ? ": DCP must divide TP" : ": DCP must be 1, PCP or TP × PCP"));
     }
     if (role === "decode" && pcp > 1) fail("decode cannot set PCP");
@@ -514,6 +514,7 @@ export function validateAscendPoolLaunch(preset, hardware, architecture) {
       }
     }
     if (Math.max(...ranks.keys()) !== ranks.size - 1) fail(role + ": DP rank ranges must cover 0..DP-1");
+    if (cfg.dp != null && cfg.dp !== ranks.size) fail(role + ": declared dp must match the DP ranks covered by processes");
     if (ranks.size > 1 && cfg.processes.some((worker) => worker.group)) {
       // The documented --nnodes world is a single DP1 replica. A distributed
       // DP rank changes nnodes_within_dp and needs a different node mapping.

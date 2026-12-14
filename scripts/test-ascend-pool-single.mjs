@@ -33,6 +33,22 @@ function flag(argv, key, fallback) {
   return at === -1 ? fallback : argv[at + 1];
 }
 
+test("single-engine Memcache accepts structured DP and TP with one Store connector", () => {
+  const recipe = poolRecipe();
+  const preset = recipe.presets.memcache;
+  preset.dp = 4;
+  preset.args = ["--enable-expert-parallel", "--no-enable-prefix-caching"];
+  const { rendering } = select(recipe, expected.find((lane) => lane.preset === "memcache"));
+  const argv = rendering.single_engine_pool.serve_argv;
+  assert.equal(rendering.instance_topology.devicesPerNodeUsed, 16);
+  for (const key of ["--data-parallel-size", "--data-parallel-size-local", "--tensor-parallel-size"]) {
+    assert.equal(argv.filter((token) => token === key).length, 1);
+    assert.equal(flag(argv, key), "4");
+  }
+  assert.equal(argv.filter((token) => token === "--kv-transfer-config").length, 1);
+  assert.equal(JSON.parse(flag(argv, "--kv-transfer-config")).kv_connector, "AscendStoreConnector");
+});
+
 for (const lane of expected) test("single-engine nightly selection: " + lane.preset, () => {
   const recipe = poolRecipe();
   const resolved = select(recipe, lane);

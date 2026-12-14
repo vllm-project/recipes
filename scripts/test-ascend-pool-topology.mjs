@@ -274,6 +274,43 @@ for (const [hardware, width] of [["ascend_910c", 16], ["ascend_950dt_8x", 8]]) {
   });
 }
 
+test("ordinary PP + PCP and pooled PD on the same model resolve stale links independently", () => {
+  const recipe = ascendPdRecipe();
+  recipe.presets.pool = memcachePdPreset();
+  recipe.presets.ascend_pd.roles = {
+    prefill: { nodes: 4, parallelism: "dep", dp: 2, pp: 2, pcp: 2, tp: 2, data_parallel_lb: "external" },
+    decode: { nodes: 2, parallelism: "dep", dp: 2, tp: 8, args: ["--port", "7200"] },
+  };
+  const resolve = (preset) => resolveSelection(recipe, new URLSearchParams({
+    hardware: "ascend_950dt", strategy: "pd_cluster", preset, prefill_rank: "3", decode_nodes: "3",
+  }), strategies, taxonomy);
+  const ordinary = resolve("ascend_pd");
+  assert.equal(ordinary.rendering.prefill.instance_topology.nodesPerReplica, 2);
+  assert.equal(ordinary.rendering.prefill.currentNode, 3);
+  assert.equal(ordinary.rendering.decode.nodes, 2);
+  assert.deepEqual(ordinary.selection.adjusted.map((a) => a.param), ["decode_nodes"]);
+  const pooled = resolve("pool");
+  assert.equal(pooled.rendering.pd_launch.backend, "ascend_store_memcache");
+  assert.equal(pooled.rendering.prefill.instance_topology, undefined);
+  assert.equal(pooled.rendering.prefill.currentNode, 0);
+  assert.equal(pooled.rendering.decode.nodes, 1);
+  assert.deepEqual(pooled.selection.adjusted.map((a) => a.param).sort(), ["decode_nodes", "prefill_rank"]);
+});
+
+test("pooled DP counts distinct ranks across groups and validates operating point overrides", () => {
+  const recipe = kimi(), preset = recipe.presets.pool;
+  preset.roles.prefill.dp = 1; // Four PP nodes share one DP rank.
+  preset.roles.decode.dp = 4;
+  const validate = () => validatePresets(recipe, taxonomy, ["pd_cluster"], [], strategies.pd_cluster.connectors);
+  assert.deepEqual(validate(), []);
+  assert.equal(direct(recipe).decode.dpSize, 4);
+  preset.points = { invalid: { label: "Mismatched DP", roles: { decode: { dp: 2 } } } };
+  assert.ok(validate().some((message) => /points\.invalid.*decode: declared dp/.test(message)));
+  delete preset.points;
+  preset.roles.decode.dp = 8;
+  assert.throws(() => direct(recipe), /decode: declared dp must match/);
+});
+
 test("pooled Prefill can reuse the full TP × PCP group for DCP", () => {
   const recipe = kimi();
   recipe.presets.pool.roles.prefill.dcp = 16; // TP4 × PCP4
