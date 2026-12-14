@@ -3,7 +3,7 @@ import { reserveTransferPorts } from "./transfer-ports.js";
 import { resolveInstanceTopology, supportsDcpSize, validateInstanceDeviceIds, validateInstanceDeviceMask } from "./instance-topology.js";
 import { poolProcessFlags, poolRoleMeta, renderAscendPoolLaunch, renderSingleEnginePool, singleEnginePoolConnector, validateSingleEnginePool, verifyPoolProcessFlags } from "./ascend-pool-launch.js";
 import { BASELINE, applyPresetArgOps, effectivePreset, overrideCompanion, toggleOwnedFlags, matchingPresets, presetImage, presetPoints, resolvePresetKey, supportsInstanceTopology, validatePoolPreset, withPreset } from "./recipe-presets.js";
-import { isEnvPassthrough, shellEnvValue, shellQuote } from "./env-format.js";
+import { isEnvPassthrough, shellEnvAssignment, shellEnvValue, shellQuote } from "./env-format.js";
 import { pdInstanceHostValue, pdInstanceTransfer, pdNodeHost, recordPdInstanceTransfer, setPdInstanceEngineId, validatePdInstanceDelta } from "./pd-instances.js";
 export { supportsAscendUb } from "./ascend-docker.js";
 
@@ -1737,9 +1737,7 @@ export function buildDockerRun(options) {
   const { command, env, image, gpuFlags, port = null, isNpu = false, isPpu = false, isHcu = false, cmdPrefix = null, entrypoint = null, setupCommand = null, hostNetwork = false, shmSize = "16g", cacheMount = "~/.cache/huggingface:/root/.cache/huggingface" } = options;
   const extraFlags = dockerWorkerFlags(options, options.extraFlags || []);
   const envFlags = Object.entries(env || {})
-    .map(([key, value]) => isEnvPassthrough(key, value)
-      ? `-e ${key}`
-      : `-e ${key}=${options.quoteEnv ? shellEnvValue(value) : value}`)
+    .map(([key, value]) => `-e ${shellEnvAssignment(key, value, options.quoteEnv)}`)
     .join(" \\\n  ");
   const dockerRun = options.dockerRun || {};
   const modelId = command.match(/^vllm serve (\S+)/)?.[1] || "MODEL";

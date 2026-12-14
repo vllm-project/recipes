@@ -37,10 +37,25 @@ export function shellEnvValue(value) {
   return quoteWithReferences(String(value), ENV_REFERENCE);
 }
 
+function isJsonContainer(value) {
+  if (typeof value !== "string" || !/^\s*(?:\{|\[)/.test(value)) return false;
+  try {
+    JSON.parse(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function shellEnvAssignment(key, value, quoteEnv = false) {
+  if (isEnvPassthrough(key, value)) return key;
+  if (quoteEnv) return `${key}=${shellEnvValue(value)}`;
+  // Quote the original JSON text so its whitespace and double quotes survive the shell.
+  return `${key}=${isJsonContainer(value) ? shellQuote(value) : value}`;
+}
+
 export function envToExports(env, quoteEnv = false) {
-  return Object.entries(env || {}).map(([key, value]) =>
-    isEnvPassthrough(key, value)
-      ? `export ${key}`
-      : `export ${key}=${quoteEnv ? shellEnvValue(value) : value}`
-  ).join("\n");
+  return Object.entries(env || {})
+    .map(([key, value]) => `export ${shellEnvAssignment(key, value, quoteEnv)}`)
+    .join("\n");
 }
