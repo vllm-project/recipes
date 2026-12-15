@@ -147,16 +147,6 @@
   padding: 0 1rem;
 }
 
-/* Theme-aware syntax highlighting (rehype-pretty-code dual themes via CSS vars) */
-html.dark .shiki,
-html.dark .shiki span {
-  color: var(--shiki-dark);
-  background-color: var(--shiki-dark-bg);
-  font-style: var(--shiki-dark-font-style);
-  font-weight: var(--shiki-dark-font-weight);
-  text-decoration: var(--shiki-dark-text-decoration);
-}
-
 /* Restrained shell highlighting (src/lib/shell-highlight.js). */
 .sh-flag { color: var(--sh-flag); }
 .sh-string { color: var(--sh-string); }
