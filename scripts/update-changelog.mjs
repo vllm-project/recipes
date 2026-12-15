@@ -8,7 +8,7 @@
  *   GITHUB_TOKEN=… node scripts/update-changelog.mjs [--channel <name>]
  *
  * Each GraphQL request lists up to 100 commits of every directory at once;
- * each new commit then costs one REST call for its files.
+ * each new commit then costs one REST call per 300 files it changed.
  */
 
 import fs from "fs";
@@ -19,6 +19,7 @@ import { gh, ghGraphql } from "./lib/github.mjs";
 const FILE = path.join(ROOT, "changelog.json");
 const RECIPE_FILE = /^(?:models|overlays)\/(.+)\.ya?ml$/;
 const CONCURRENCY = 10;
+const FILES_PER_PAGE = 300; // the most a commit's file list returns per page
 
 const args = parseArgs(process.argv.slice(2));
 const { defaultChannel, channels } = loadSources();
@@ -40,7 +41,9 @@ async function listNewCommits(histories) {
           nodes { oid } pageInfo { hasNextPage endCursor } } } } }`;
     }).join("\n")}}`);
     pending = pending.filter((h, i) => {
-      const { nodes, pageInfo } = data[`h${i}`].object.history;
+      const history = data[`h${i}`]?.object?.history;
+      if (!history) throw new Error(`${h.repo}@${h.head}: repository or commit not found`);
+      const { nodes, pageInfo } = history;
       for (const { oid } of nodes) {
         if (known.has(`${h.repo}@${oid}`)) return false;
         h.shas.push(oid);
@@ -52,10 +55,16 @@ async function listNewCommits(histories) {
 }
 
 async function entry({ repo, path: dir }, sha) {
-  const c = await gh(`/repos/${repo}/commits/${sha}`);
+  const files = [];
+  let c;
+  for (let page = 1; ; page++) {
+    c = await gh(`/repos/${repo}/commits/${sha}?per_page=${FILES_PER_PAGE}&page=${page}`);
+    files.push(...(c.files || []));
+    if ((c.files || []).length < FILES_PER_PAGE) break;
+  }
   const [, title, pr] = c.commit.message.split("\n")[0].match(/^(.*?)(?: \(#(\d+)\))?$/);
   const recipes = [];
-  for (const f of c.files || []) {
+  for (const f of files) {
     const id = path.posix.relative(dir, f.filename).match(RECIPE_FILE)?.[1];
     if (id && !recipes.some((r) => r.id === id)) recipes.push({ id, status: f.status });
   }
