@@ -87,7 +87,7 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
     env: envMap,
     strategies: { type: "array", items: strategyId },
     hardware: keyed(hwKey, { enum: ["unsupported", "supported"] }),
-    hardware_overrides: keyed(hwKey, argsEnv),
+    hardware_overrides: keyed(hwKey, obj({ args: strings, env: envMap, kv_connector: { type: "object" } })),
     default_mode: { type: "string" },
     modes: { type: "object", additionalProperties: mode },
     companion: obj({ label: { type: "string" }, description: { type: "string" }, command: { type: "string" } }, { required: ["label", "command"] }),

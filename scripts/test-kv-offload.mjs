@@ -243,3 +243,30 @@ test("a feature's kv_connector joins the command's transfer config, sized per da
   const pdOff = resolveCommand(noPd, "default", "pd_cluster", "h200", ["hisparse"], strategies, taxonomy, [], 1, { prefill: { nodes: 1 }, decode: { nodes: 1 } }, {}, null);
   assert.deepEqual(names(cfg(pdOff.decode.argv)), ["NixlConnector"], "a strategies allowlist keeps it off P/D");
 });
+
+test("a feature's hardware override sets its connector's per-GPU values", () => {
+  const hisparse = {
+    description: "HiSparse",
+    kv_connector: { kv_connector: "HiSparseConnector", kv_role: "kv_both", kv_connector_extra_config: { keep: 1 } },
+    hardware_overrides: {
+      blackwell: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 702 } } },
+      b300: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 2063 } } },
+      h200: { args: ["--max-model-len", "1048576"], kv_connector: { kv_connector_extra_config: { host_pool_gib: 220 } } },
+    },
+  };
+  const r = recipe({ compatible_strategies: ["single_node_tp", "pd_cluster"], features: { hisparse }, opt_in_features: ["hisparse"] });
+  const extra = (argv) => {
+    const c = JSON.parse(flag(argv, "--kv-transfer-config"));
+    const hs = (c.kv_connector === "MultiConnector" ? c.kv_connector_extra_config.connectors : [c]).find((x) => x.kv_connector === "HiSparseConnector");
+    return hs.kv_connector_extra_config;
+  };
+  const at = (hwId, strategy = "single_node_tp") =>
+    resolveCommand(r, "default", strategy, hwId, ["hisparse"], strategies, taxonomy, [], 1,
+      strategy === "pd_cluster" ? { prefill: { nodes: 1 }, decode: { nodes: 1 } } : null, {}, null);
+
+  assert.deepEqual(extra(at("h200").argv), { keep: 1, host_pool_gib: 220 }, "exact GPU, merged into the base config, not scaled by TP");
+  assert.equal(flag(at("h200").argv, "--max-model-len"), "1048576", "the override's args still apply");
+  assert.equal(extra(at("b200").argv).host_pool_gib, 702, "generation key");
+  assert.equal(extra(at("b300").argv).host_pool_gib, 2063, "exact GPU over its generation key");
+  assert.equal(extra(at("b200", "pd_cluster").decode.argv).host_pool_gib, 702, "PD decode");
+});

@@ -843,10 +843,19 @@ function lastIntFlagOf(args, flags, fallback) {
   return lastIntFlag(args, last, fallback);
 }
 
-// A feature's `kv_connector` with each `replica_scaled` key (a dotted path)
-// set to its per-device amount times the devices one replica of `args` uses.
-function replicaScaledConnector(feat, args, hwProfile) {
-  const config = structuredClone(feat.kv_connector);
+function mergeObjects(base, over) {
+  if (!over || typeof over !== "object" || Array.isArray(over)) return over === undefined ? base : over;
+  const out = { ...(base && typeof base === "object" && !Array.isArray(base) ? base : {}) };
+  for (const [k, v] of Object.entries(over)) out[k] = mergeObjects(out[k], v);
+  return out;
+}
+
+// A feature's `kv_connector`, deep-merged with its hardware override's
+// `kv_connector`, with each `replica_scaled` key (a dotted path) set to its
+// per-device amount times the devices one replica of `args` uses.
+function featureConnector(feat, args, hwProfile, hwProfileId) {
+  const override = hardwareKeyedValue(feat.hardware_overrides, hwProfile, hwProfileId)?.kv_connector;
+  const config = mergeObjects(structuredClone(feat.kv_connector), structuredClone(override));
   const devices = replicaDevicesPerNode(args, hwProfile);
   for (const [path, perDevice] of Object.entries(feat.replica_scaled || {})) {
     const keys = path.split(".");
@@ -2903,7 +2912,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
         && isFeatureAllowedForStrategy(feat, strategyName)
         && isFeatureSupportedOnHardware(feat, hwProfile, hwProfileId)
         && (strategy.deploy_type !== "pd_cluster" || !feat.pd_roles || feat.pd_roles.includes(roleOverride)))
-      .map((feat) => replicaScaledConnector(feat, args, hwProfile));
+      .map((feat) => featureConnector(feat, args, hwProfile, hwProfileId));
     if (featureConnectors.length) {
       args = args.flatMap((arg) => {
         const match = /^--kv[-_]transfer[-_]config(?:=(.*))?$/s.exec(arg);
