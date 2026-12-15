@@ -91,12 +91,19 @@ jobs:
           node scripts/build-recipes-api.mjs 2>&1 | tee "$RUNNER_TEMP/validate.log"
           node --test scripts/test-overlay.mjs 2>&1 | tee -a "$RUNNER_TEMP/validate.log"
 
+      # Not fatal: the changelog catches up on the next bump.
+      - name: Update changelog
+        if: steps.sync.outputs.changed == 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/update-changelog.mjs --channel "$CHANNEL" || echo "::warning::changelog.json not updated"
+
       - name: Commit lock
         if: steps.sync.outputs.changed == 'true'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add sources.lock.json
+          git add sources.lock.json changelog.json
           git commit -s -F "$RUNNER_TEMP/commit-message.txt"
           # main may have moved while validating; the lock rarely conflicts.
           for attempt in 1 2 3; do

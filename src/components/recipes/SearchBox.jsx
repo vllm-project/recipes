@@ -84,8 +84,8 @@ export function SearchBox() {
   }, [query, recipes]);
 
   // Empty-state default — shown when the box is focused but no query yet.
-  // Top 5 recipes most recently added to the catalog so ⌘K is immediately
-  // useful for "what just landed?", plus the same Browse all footer.
+  // Top 5 recipes for the most recently released models (`date_added`) so ⌘K
+  // is immediately useful for "what just landed?", plus the same Browse all footer.
   const defaultResults = useMemo(() => {
     if (!recipes || query.trim()) return [];
     const sorted = [...recipes].sort(compareRecipesByDateAdded);

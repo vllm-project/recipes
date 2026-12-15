@@ -1,6 +1,26 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { pickLinkedVariant } from "../src/lib/command-synthesis.js";
+import { applyBuilderQueryUpdates } from "../src/lib/selection-params.js";
+
+test("builder navigation resets PD coordinates only when the deployment changes", () => {
+  const linked = "prefill_instance=1&decode_instance=2&prefill_rank=1&decode_rank=3";
+  for (const [field, value] of Object.entries({
+    hardware: "ascend_950dt", strategy: "pd_cluster", variant: "fp8", preset: "alternate", point: "high",
+  })) {
+    const params = new URLSearchParams(linked);
+    assert.equal(applyBuilderQueryUpdates(params, { [field]: value }), true, field);
+    assert.equal(params.toString(), new URLSearchParams({ [field]: value }).toString());
+    const current = new URLSearchParams(`${linked}&${params}`);
+    assert.equal(applyBuilderQueryUpdates(current, { [field]: value }), false, field);
+    assert.equal(current.get("prefill_rank"), "1");
+    assert.equal(applyBuilderQueryUpdates(current, { [field]: "" }), true, field);
+    assert.equal(current.size, 0);
+  }
+  const params = new URLSearchParams(linked);
+  assert.equal(applyBuilderQueryUpdates(params, { prefill_instance: "2", features: "mtp" }), false);
+  assert.deepEqual(Object.fromEntries(params), { prefill_instance: "2", decode_instance: "2", prefill_rank: "1", decode_rank: "3", features: "mtp" });
+});
 
 const profiles = {
   h100: {

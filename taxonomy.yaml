@@ -591,6 +591,35 @@ hardware_profiles:
     multi_node: false
     restricted: true
 
+  bw1100:
+    brand: Hygon
+    generation: hcu
+    compute_arch: gfx938
+    display_name: "BW1100"
+    description: "Hygon BW1100 · 1× HCU · 96 GB VRAM · DTK runtime"
+    gpu_count: 1
+    vram_gb: 96
+    multi_node: false
+    scalable: false
+    restricted: true
+    requires_variant_opt_in: true
+    requires_kv_offload_opt_in: true
+    install: { pip: false }
+
+  bw1100_8x:
+    brand: Hygon
+    generation: hcu
+    compute_arch: gfx938
+    display_name: "BW1100 8x"
+    description: "Hygon BW1100 · 8× HCU node · 144 GB HBM each · DTK runtime"
+    gpu_count: 8
+    vram_gb: 1152
+    multi_node: false
+    scalable: false
+    restricted: true
+    requires_kv_offload_opt_in: true
+    install: { pip: false }
+
   810e:
     brand: Zhenwu
     generation: ppu
@@ -938,12 +967,30 @@ kv_offload:
         # goes next to it. In a container, give the server the engine's GPU access
         # (--device=/dev/kfd --device=/dev/dri) and --ipc=host, and do not narrow
         # HIP_VISIBLE_DEVICES: it must see every GPU its clients use.
-        # Size UMBP_DRAM_CAPACITY (bytes) to the host DRAM you can dedicate; the
-        # pool is faulted in before the socket opens, which takes minutes for
-        # hundreds of GB on 4 KiB pages.
+        # Size UMBP_DRAM_CAPACITY (bytes) to the host DRAM you can dedicate (export
+        # it to replace the 512 GiB default); the pool is faulted in before the
+        # socket opens, which takes minutes for hundreds of GB on 4 KiB pages.
         MORI_DIR=$(python3 -c 'import mori, os; print(os.path.dirname(mori.__file__))')
         LD_LIBRARY_PATH="$MORI_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
           UMBP_STANDALONE_ADDRESS=unix:///dev/shm/umbp/standalone.grpc.sock \
-          UMBP_DRAM_CAPACITY=$((512 * 1024**3)) \
+          UMBP_DRAM_CAPACITY=${UMBP_DRAM_CAPACITY:-$((512 * 1024**3))} \
           UMBP_DRAM_USE_HUGEPAGES=0 \
           "$MORI_DIR/umbp_standalone_server" unix:///dev/shm/umbp/standalone.grpc.sock
+  ascend_store_mooncake:
+    display_name: "Ascend Store · Mooncake"
+    label: "Ascend Store · Mooncake"
+    description: "Reuse a prepared Mooncake KV pool with the model's qualified Ascend serving configuration."
+    brands: [Huawei]
+    strategies: [single_node_tp, single_node_tep, single_node_dep, pd_cluster]
+    requires_pool_preset: true
+    pd: { roles: [prefill, decode] }
+    docs_url: "https://docs.vllm.ai/projects/ascend/en/v0.32.0rc/user_guide/feature_guide/kv_cache_pool_ascend_store.html#scenario-1-mooncake-backend"
+  ascend_store_memcache:
+    display_name: "Ascend Store · Memcache"
+    label: "Ascend Store · Memcache"
+    description: "Reuse a prepared Memcache KV pool with the model's qualified Ascend serving configuration."
+    brands: [Huawei]
+    strategies: [single_node_tp, single_node_tep, single_node_dep, pd_cluster]
+    requires_pool_preset: true
+    pd: { roles: [prefill, decode] }
+    docs_url: "https://docs.vllm.ai/projects/ascend/en/v0.32.0rc/user_guide/feature_guide/kv_cache_pool_ascend_store.html#scenario-2-memcache-backend"

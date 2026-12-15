@@ -156,6 +156,7 @@ ascend:
   data_parallel_lb: external
   docker: { host_network: true }
   script: "/vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py"
+  layerwise_script: "/vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_layerwise_server_example.py"
 
 # HTTP PD keeps native vLLM workers; registration supplies NIXL metadata.
 smg:
