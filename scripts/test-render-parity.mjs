@@ -356,6 +356,8 @@ test("a pinned install advertises the pinned release, not a floor", () => {
   for (const [model, expected] of [
     [{ min_vllm_version: "0.34.0" }, "0.34.0+"],
     [{ min_vllm_version: "0.32.0", install: { pip: { command: "uv venv\nsource .venv/bin/activate\nuv pip install vllm==0.32.0\nuv pip install git+https://github.com/baidu/vLLM-ERNIE.git" } } }, "0.32.0"],
+    [{ min_vllm_version: "0.32.0", install: { pip: { command: "uv pip install vllm == 0.32.0" } } }, "0.32.0"],
+    [{ min_vllm_version: "0.32.0", install: { pip: { command: "uv pip install some-plugin-vllm==0.1.0" } } }, "0.32.0+"],
     [{ min_vllm_version: "0.32.0", install: { pip: { command: "uv pip install -U vllm --torch-backend auto" } } }, "0.32.0+"],
     [{ install: { pip: { command: "uv pip install vllm==0.32.0" } } }, ""],
     [{}, ""],

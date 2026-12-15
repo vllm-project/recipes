@@ -212,7 +212,9 @@ function ModelRow({ recipe }) {
         ))}
       </div>
 
-      <span className="text-[10px] text-muted-foreground ml-auto shrink-0 tabular-nums">v{vllmVersionText(model)}</span>
+      {vllmVersionText(model) && (
+        <span className="text-[10px] text-muted-foreground ml-auto shrink-0 tabular-nums">v{vllmVersionText(model)}</span>
+      )}
       <span className="text-muted-foreground/40 group-hover:text-vllm-blue group-hover:translate-x-0.5 transition-all">&rarr;</span>
     </Link>
   );

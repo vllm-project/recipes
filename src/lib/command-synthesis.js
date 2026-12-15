@@ -1474,7 +1474,9 @@ export function pinnedVllmVersion(model = {}) {
   const pip = model?.install?.pip;
   const command = pip && pip !== false ? pip.command : "";
   if (typeof command !== "string") return null;
-  const match = /vllm==([0-9][0-9A-Za-z.+-]*)/.exec(command);
+  // vllm has to be its own requirement, not the tail of another package name
+  // (`some-plugin-vllm==0.1.0`), and pip accepts whitespace around the operator.
+  const match = /(?:^|[\s"'])vllm\s*==\s*([0-9][0-9A-Za-z.+-]*)/.exec(command);
   return match ? match[1] : null;
 }
 
