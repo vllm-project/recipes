@@ -1,7 +1,7 @@
 import { Suspense } from "react";
 import { getAllRecipes } from "@/lib/recipes";
 import { loadTaxonomy } from "@/lib/taxonomy";
-import { isHardwareSupported, variantRunsOnHardware } from "@/lib/command-synthesis";
+import { pickLinkedVariant, variantUnavailableReason } from "@/lib/command-synthesis";
 import { BrowseList } from "@/components/recipes/BrowseList";
 import { omniOutputs } from "@/lib/recipe-utils";
 
@@ -12,7 +12,8 @@ export const metadata = {
 
 export default function BrowsePage() {
   const recipes = getAllRecipes();
-  const hardwareProfiles = Object.entries(loadTaxonomy().hardware_profiles);
+  const profiles = loadTaxonomy().hardware_profiles;
+  const hardwareProfiles = Object.entries(profiles);
   // Slim payload — drop the heavy `guide` markdown before sending to the
   // client, same shape the search box uses but with the fields BrowseList
   // needs for filtering and display.
@@ -24,11 +25,7 @@ export default function BrowsePage() {
         key,
         precision: variant.precision,
         hardware: hardwareProfiles
-          .filter(([id, profile]) =>
-            isHardwareSupported(r, id)
-            && (!profile.restricted || id in (r.meta?.hardware || {}))
-            && variantRunsOnHardware(profile, variant, id)
-          )
+          .filter(([id, profile]) => !variantUnavailableReason(r, key, id, profile))
           .map(([id]) => id),
       }));
     return {
@@ -62,6 +59,10 @@ export default function BrowsePage() {
       // would miss them. Used by BrowseList for both counts and matching.
       precisions: [...new Set(variants.map((variant) => variant.precision))],
       variants,
+      ...(r.meta.supported_variants && {
+        preferredVariants: Object.fromEntries(Object.keys(r.meta.supported_variants)
+          .map((id) => [id, pickLinkedVariant(r, null, id, profiles)])),
+      }),
     };
   });
 

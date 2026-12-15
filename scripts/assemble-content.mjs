@@ -202,6 +202,9 @@ export function assembleChannel(channel, { strict = false, overrides = {}, quiet
           || variants.length === 0 || !variants.every(([, v]) => variantInScope(v, ctx))) {
           errors.push(`${label} ${rel}: an overlay source may only own recipes whose meta.hardware and every variant's supported_hardware are in scope`);
         }
+        for (const id of Object.keys(meta.supported_variants || {})) {
+          if (!ctx.ids.has(id)) errors.push(`${label} ${rel}: meta.supported_variants.${id} is outside the overlay's hardware scope`);
+        }
       }
       owners.set(hfId, { name, spec, file, rel, sha });
     }

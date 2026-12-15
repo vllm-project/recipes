@@ -119,7 +119,7 @@ function autoFitTp(vramMinGb, perGpuVram, gpuCount) {
  * > `default`. The first key present wins; undefined when none match. Shared
  * by variant `tp` maps and `strategy_hardware` gates.
  */
-function hardwareKeyedValue(map, hwProfile, hwProfileId) {
+export function hardwareKeyedValue(map, hwProfile, hwProfileId) {
   if (!map || typeof map !== "object") return undefined;
   const gen = normalizeGeneration(hwProfile?.generation || hwProfile?.gpu_generation);
   const brand = typeof hwProfile?.brand === "string" ? hwProfile.brand.toLowerCase() : null;
@@ -1223,18 +1223,21 @@ export function resolveModeKey(feature, featureKey, variantObj, variantKey, hwPr
   return allowed[0];
 }
 
-/**
- * List hardware profiles compatible with a variant by precision constraint
- * only. VRAM is NOT a blocking constraint — users can scale out via multi-node
- * TP/DP, so any profile that satisfies the precision requirement is valid.
- */
-export function listCompatibleHardware(hwProfiles, variant, recipe) {
+// The hardware list and default picker predate variant keys. Callers with a
+// key should pass it explicitly (two YAML variants can alias the same object).
+function compatibleHardware(recipe, key, variant, id, profile) {
+  if (recipe?.meta?.supported_variants?.[id]) {
+    key ??= Object.keys(recipe.variants).find((k) => recipe.variants[k] === variant);
+    return !variantUnavailableReason(recipe, key, id, profile);
+  }
+  return isPrecisionCompatible(profile, variant)
+    && isHardwareSupported(recipe, id)
+    && isVariantHardwareSupported(variant, id, profile);
+}
+
+export function listCompatibleHardware(hwProfiles, variant, recipe, variantKey) {
   return Object.entries(hwProfiles)
-    .filter(([id, p]) =>
-      isPrecisionCompatible(p, variant)
-      && isHardwareSupported(recipe, id)
-      && isVariantHardwareSupported(variant, id, p)
-    )
+    .filter(([id, p]) => compatibleHardware(recipe, variantKey, variant, id, p))
     .map(([id]) => id);
 }
 
@@ -1304,6 +1307,31 @@ export function variantRunsOnHardware(hwProfile, variant, hwId = null) {
   return fitsSingleNode(hwProfile, variant, hwId);
 }
 
+// A hardware's list narrows the existing constraints. It can never grant
+// access to a restricted profile or override the checkpoint's own selectors.
+export function variantUnavailableReason(recipe, key, hwId, profile) {
+  const variant = recipe.variants?.[key];
+  if (!variant || !Object.hasOwn(recipe.variants, key)) return `Unknown variant "${key}".`;
+  if (!profile || !isHardwareSupported(recipe, hwId)
+      || (profile.restricted && !(hwId in (recipe.meta?.hardware || {})))) {
+    return `Hardware "${hwId}" is unavailable for this recipe.`;
+  }
+  const allowed = recipe.meta?.supported_variants?.[hwId];
+  if (Array.isArray(allowed) && !allowed.includes(key)) return `Variant "${key}" is not supported on ${hwId}.`;
+  if (!variantRunsOnHardware(profile, variant, hwId)) {
+    const why = !isPrecisionCompatible(profile, variant) ? "precision"
+      : !isVariantHardwareSupported(variant, hwId, profile) ? "supported_hardware" : "insufficient memory";
+    return `Variant "${key}" is incompatible with ${hwId} (${why}).`;
+  }
+  return null;
+}
+
+function checkVariant(recipe, key, hwId, profile) {
+  if (!recipe?.meta?.supported_variants?.[hwId]) return;
+  const reason = variantUnavailableReason(recipe, key, hwId, profile);
+  if (reason) throw new RangeError(reason);
+}
+
 /**
  * For non-scalable hardware: pick the best variant that actually runs on it —
  * precision-compatible and single-node-fitting, preferring the
@@ -1315,13 +1343,11 @@ export function variantRunsOnHardware(hwProfile, variant, hwId = null) {
  */
 export function pickFittingVariant(recipe, hwProfile, hwId = null) {
   const preferred = hardwareKeyedValue(recipe.meta?.default_variant, hwProfile, hwId);
-  const preferredVariant = preferred && recipe.variants?.[preferred];
-  if (preferredVariant && variantRunsOnHardware(hwProfile, preferredVariant, hwId)) {
-    return preferred;
-  }
-  const fitting = Object.entries(recipe.variants || {}).filter(
-    ([, v]) => variantRunsOnHardware(hwProfile, v, hwId)
-  );
+  const fits = (key) => recipe.meta?.supported_variants?.[hwId]
+    ? !variantUnavailableReason(recipe, key, hwId, hwProfile)
+    : variantRunsOnHardware(hwProfile, recipe.variants[key], hwId);
+  if (preferred && recipe.variants?.[preferred] && fits(preferred)) return preferred;
+  const fitting = Object.entries(recipe.variants || {}).filter(([key]) => fits(key));
   if (!fitting.length) return null;
   // Prefer highest-fidelity among those that fit: original footprint, not the
   // GPU-resident override (an offloaded 558 GB NVFP4 still outranks a 24 GB
@@ -1339,17 +1365,18 @@ export function pickFittingVariant(recipe, hwProfile, hwId = null) {
 export function pickLinkedVariant(recipe, requestedVariant, hwId, profiles, presetKey = null) {
   const linked = linkedVariant(recipe, requestedVariant, hwId, profiles);
   const preset = presetKey ? recipe.presets?.[presetKey] : null;
-  if (requestedVariant || preset?.hardware !== hwId || !preset.variants?.length
-    || preset.variants.includes(linked)) return linked;
+  if (requestedVariant || !preset?.variants?.length || preset.hardware !== hwId) return linked;
+  if (!recipe.meta?.supported_variants?.[hwId] && preset.variants.includes(linked)) return linked;
   return presetVariantKey(recipe, preset, profiles?.[hwId], hwId) ?? linked;
 }
 
 function linkedVariant(recipe, requestedVariant, hwId, profiles) {
-  const key = recipe.variants?.[requestedVariant] ? requestedVariant : "default";
-  const profile = profiles?.[hwId];
+  const key = Object.hasOwn(recipe.variants || {}, requestedVariant) ? requestedVariant : "default";
+  const profile = Object.hasOwn(profiles || {}, hwId) ? profiles[hwId] : null;
   if (requestedVariant || !profile
     || (profile.restricted && !(hwId in (recipe.meta?.hardware || {})))
     || !isHardwareSupported(recipe, hwId)) return key;
+  if (recipe.meta?.supported_variants?.[hwId]) return pickFittingVariant(recipe, profile, hwId);
 
   // Respect the recipe author's per-hardware recommendation when provided.
   const preferred = hardwareKeyedValue(recipe.meta?.default_variant, profile, hwId);
@@ -1374,11 +1401,14 @@ function linkedVariant(recipe, requestedVariant, hwId, profiles) {
  * numbers on this hardware, not on a checkpoint, so the builder resolves the
  * variant the same way opening that hardware without `?variant=` does.
  *
- * Returns a key, or null when the recipe has no variants at all — the caller
- * skips the preset rather than publishing a command for a checkpoint the
- * recipe may not even contain.
+ * Returns null if no checkpoint can be selected. On listed hardware, a
+ * preset's own list is intersected with the recipe's supported variants.
  */
 export function presetVariantKey(recipe, p, hwProfile, hwId) {
+  if (recipe.meta?.supported_variants?.[hwId]) {
+    if (!p?.variants?.length) return pickFittingVariant(recipe, hwProfile, hwId);
+    return p.variants.find((key) => !variantUnavailableReason(recipe, key, hwId, hwProfile)) ?? null;
+  }
   if (p?.variants?.length) return p.variants[0];
   // The variant that hardware link opens on (`meta.default_variant` first),
   // so the published preset file and `?hardware=&preset=` render alike.
@@ -1427,15 +1457,14 @@ export function pdFitsSingleNode(hwProfile, variant, hwProfileId = null) {
  * API's `recommended_command`. The API has neither of those signals, so
  * `default_hardware` is the only way an author can steer it.
  */
-export function pickDefaultHardware(hwProfiles, variant, recipe) {
+export function pickDefaultHardware(hwProfiles, variant, recipe, variantKey, allowVariantFallback = false) {
   const constraint = precisionHardwareConstraint(variant);
   const declared = recipe?.meta?.hardware || {};
   const compatible = Object.entries(hwProfiles).filter(
-    ([id, p]) =>
-      matchesConstraint(p, constraint)
-      && isHardwareSupported(recipe, id)
-      && isVariantHardwareSupported(variant, id, p)
-      && (!p.restricted || id in declared)
+    ([id, p]) => (!p.restricted || id in declared)
+      && (allowVariantFallback && recipe?.meta?.supported_variants?.[id]
+        ? pickFittingVariant(recipe, p, id) != null
+        : compatibleHardware(recipe, variantKey, variant, id, p))
   );
 
   // Author's pick wins over the generic heuristic below: it knows which GPU the
@@ -1460,7 +1489,26 @@ export function pickDefaultHardware(hwProfiles, variant, recipe) {
     if (ba !== bb) return ba - bb;
     return a[0].localeCompare(b[0]);
   });
-  return compatible[0]?.[0] || "h200";
+  return compatible[0]?.[0] ?? (recipe?.meta?.supported_variants ? null : "h200");
+}
+
+// Shared URL initialization for the builder, dynamic API and static parent.
+// Keep an explicit pair intact on a listed profile so the caller can report
+// an invalid request before any of the legacy hardware fallbacks run.
+export function pickLinkedSelection(recipe, requestedVariant, requestedHardware, profiles, presetPick) {
+  const lists = recipe.meta?.supported_variants;
+  const preset = recipe.presets?.[presetPick];
+  const linkedHw = requestedHardware || (lists?.[preset?.hardware] ? preset.hardware : null);
+  let variantKey = pickLinkedVariant(recipe, requestedVariant, linkedHw, profiles, presetPick);
+  const variant = recipe.variants?.[variantKey] || {};
+  const profile = Object.hasOwn(profiles, linkedHw) ? profiles[linkedHw] : null;
+  const available = profile && (!profile.restricted || linkedHw in (recipe.meta?.hardware || {}));
+  if ((profile && lists?.[linkedHw]) || (available && compatibleHardware(recipe, variantKey, variant, linkedHw, profile))) {
+    return { hwId: linkedHw, variantKey };
+  }
+  const hwId = pickDefaultHardware(profiles, variant, recipe, variantKey, !requestedVariant);
+  if (!requestedVariant && lists?.[hwId]) variantKey = pickLinkedVariant(recipe, null, hwId, profiles);
+  return { hwId, variantKey };
 }
 
 // Resolve the Docker image / GPU flags / brand key for the active hardware.
@@ -2024,6 +2072,7 @@ function dynamoParserArgs(args, config, warnings) {
  *   - `recipe.omni.port` overrides the rendered `--port` flag (default 8000).
  */
 export function resolveOmniCommand(recipe, variantKey, task, hwProfile, hwProfileId = null) {
+  checkVariant(recipe, variantKey, hwProfileId, hwProfile);
   const variant = recipe.variants?.[variantKey] || recipe.variants?.default || {};
   const modelId = task?.modelId || variant.model_id || recipe.model?.model_id || "unknown";
   const env = {};
@@ -2168,6 +2217,7 @@ function applyDcpSize(args, size, commBackend) {
 export function resolveCommand(...params) {
   const dcpOut = {};
   const [recipe, variantKey, strategyName, hwProfileId, , strategies, taxonomy] = params;
+  checkVariant(recipe, variantKey, hwProfileId, taxonomy?.hardware_profiles?.[hwProfileId]);
   const pick = resolvePresetKey(recipe, hwProfileId, strategyName, params[17], variantKey);
   const candidate = recipe?.presets?.[pick];
   const backend = candidate?.select?.kv_offload;

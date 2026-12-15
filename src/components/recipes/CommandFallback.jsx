@@ -22,7 +22,7 @@ export function CommandFallback({ hfId, summary, rendering }) {
   return (
     <div className="rounded-2xl border border-border overflow-hidden bg-[var(--command-bg)]">
       <div className="px-4 pt-3 text-xs text-muted-foreground">
-        Default configuration: {summary}
+        {summary ? <>Default configuration: {summary}</> : "Checking hardware and variant…"}
       </div>
       {command && (
         <pre className="px-4 py-3 text-[13px] text-[var(--command-fg)] font-mono leading-relaxed whitespace-pre overflow-x-auto">

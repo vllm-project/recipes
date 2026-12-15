@@ -1,7 +1,7 @@
 import { Suspense } from "react";
 import Link from "next/link";
 import { notFound, redirect } from "next/navigation";
-import { getAllRecipes, getAllRoutablePairs, findVariantRedirect, getRecipeByHfId } from "@/lib/recipes";
+import { checkpointVariantKey, getAllRecipes, getAllRoutablePairs, findVariantRedirect, getRecipeByHfId } from "@/lib/recipes";
 import { omniOutputs, recipeHref, toBuilderRecipe } from "@/lib/recipe-utils";
 import { siteUrl } from "@/lib/site-url";
 import { changeUrl, recipeChanges } from "@/lib/changelog";
@@ -13,7 +13,7 @@ import { CommandBuilder } from "@/components/recipes/CommandBuilder";
 import { CommandFallback } from "@/components/recipes/CommandFallback";
 import { CopyPage } from "@/components/recipes/CopyPage";
 import { resolveSelection } from "@/lib/recipe-render";
-import { vllmVersionLink } from "@/lib/command-synthesis";
+import { presetVariantKey, vllmVersionLink } from "@/lib/command-synthesis";
 import { GuideLinks } from "@/components/recipes/GuideLinks";
 import { ReferenceTabs } from "@/components/recipes/ConfigSections";
 import { whenLabels } from "@/lib/recipe-context";
@@ -131,6 +131,21 @@ export default async function RecipePage({ params, searchParams }) {
   const recipe = getRecipeByHfId(org, repo);
   if (!recipe) {
     const v = findVariantRedirect(org, repo);
+    if (v?.parent.meta.supported_variants) {
+      // Keep both the checkpoint identity (even "default") and the hardware
+      // the reader requested. Dropping either can select a sibling variant.
+      const query = new URLSearchParams(await searchParams);
+      const modelId = v.parent.variants[v.variantKey].model_id;
+      const key = checkpointVariantKey(v.parent, modelId, query, loadTaxonomy().hardware_profiles);
+      if (!key) return (
+        <main className="py-6 space-y-3">
+          <p role="alert">Variant “{query.get("variant")}” does not identify checkpoint {modelId}.</p>
+          <Link className="underline" href={`/${modelId}`}>Open {modelId}</Link>
+        </main>
+      );
+      query.set("variant", key);
+      redirect(`/${v.parent.hf_id}?${query}`);
+    }
     // `?variant=default` is redundant — the builder already opens on the
     // default variant, so a default-variant checkpoint lands on a clean URL.
     if (v) {
@@ -161,7 +176,9 @@ export default async function RecipePage({ params, searchParams }) {
     description: p.description || null, default: !!p.default, source: p.source || null,
     variants: (p.variants || []).map((v) => recipe.variants?.[v]?.label || recipe.variants?.[v]?.precision?.toUpperCase() || v),
     // The no-JS / new-tab "Use this preset" link, from the full preset.
-    linkQuery: presetLinkQuery(key, p),
+    linkQuery: recipe.meta.supported_variants?.[p.hardware]
+      && !presetVariantKey(recipe, p, taxonomy.hardware_profiles[p.hardware], p.hardware)
+      ? null : presetLinkQuery(key, p),
     points: Object.entries(p.points || {}).map(([k, pt]) => ({ key: k, label: pt.label, concurrency: pt.concurrency ?? null })),
     image: typeof p.image === "string" ? { vllm: p.image } : (p.image || null),
     runbook: p.runbook ? <GuideMarkdown prefix={`preset-${key}-`}>{p.runbook}</GuideMarkdown> : null,
@@ -265,7 +282,7 @@ export default async function RecipePage({ params, searchParams }) {
               </a>
             </div>
           </div>
-          <CopyPage hfId={recipe.hf_id} labels={copyPageLabels} />
+          <CopyPage hfId={recipe.hf_id} labels={copyPageLabels} requireSelection={!!recipe.meta.supported_variants} />
         </div>
 
         {/* Tags — single row, no duplication */}
@@ -372,7 +389,9 @@ export default async function RecipePage({ params, searchParams }) {
 
       {/* ── Command Builder ── */}
       <section id="recipe-builder" className="mb-10 scroll-mt-20">
-        <Suspense fallback={<CommandFallback hfId={recipe.hf_id} summary={fallbackSummary} rendering={fallback.rendering} />}>
+        <Suspense fallback={recipe.meta.supported_variants
+          ? <CommandFallback hfId={recipe.hf_id} />
+          : <CommandFallback hfId={recipe.hf_id} summary={fallbackSummary} rendering={fallback.rendering} />}>
           <CommandBuilder recipe={toBuilderRecipe(recipe)} strategies={strategies} taxonomy={taxonomy} contextNotes={notes} />
         </Suspense>
       </section>
