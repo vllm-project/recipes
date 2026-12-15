@@ -3304,7 +3304,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
       throw new RangeError("pd_launch requires Ascend PD and the Mooncake transfer connector");
     if (dcpSize != null && dcpSize !== poolRoleMeta(preset, "decode").dcp)
       throw new RangeError("pd_launch: DCP conflicts with the fixed decode role");
-    return renderAscendPoolLaunch({ preset, pdNodes, poolInputs, architecture: recipe.model?.architecture, proxy: ascend, selectedConnector: pdConnectorSel,
+    return renderAscendPoolLaunch({ preset, pdNodes, poolInputs, architecture: recipe.model?.architecture, proxy: ascend, selectedConnector: pdConnectorSel, modelId,
       build: (role, poolProcess) => ({ argv: formatArgv(buildArgsRaw(role, null, 0, { poolProcess })), env: { ...buildEnv(role), ...poolProcess.env } }),
     });
   }

@@ -361,7 +361,7 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
           setup_url: { type: "string", pattern: "^https://[^\\s<>]+$", description: "Pool prerequisites in the model's deployment guide" },
           memcache_storage: { enum: ["ssd", "dram"] },
           memcache_client_only: { type: "boolean", description: "Require zero capacity in embedded Memcache clients served by standalone providers" },
-          model_path: { type: "string", minLength: 1, description: "Prepared model location inside the serving container" },
+          model_path: { type: "string", minLength: 1, description: "Prepared model location inside the serving container; supports {model_id} and {model_name} placeholders" },
           unset_env: { type: "array", uniqueItems: true, items: { type: "string", pattern: "^[A-Za-z_][A-Za-z0-9_]*$" } },
           container: obj({
             host_prep: { type: "string", description: "Run on the host before docker run" },

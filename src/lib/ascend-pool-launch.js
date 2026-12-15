@@ -14,6 +14,30 @@ const tcpPort = (x) => (positive(x) || (typeof x === "string" && /^[0-9]+$/.test
 const unique = (values) => [...new Set(values)];
 const fail = (message) => { throw new RangeError(`pd_launch: ${message}`); };
 const isText = (value) => typeof value === "string" && value.trim().length > 0;
+const modelPathPlaceholder = /(?<!\$)\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
+const modelPathPlaceholders = new Set(["model_id", "model_name"]);
+function modelPathFields(path) {
+  if (typeof path !== "string") return [];
+  return [...path.matchAll(modelPathPlaceholder)].map((match) => match[1]);
+}
+function validateModelPath(path) {
+  if (typeof path !== "string" || !/^(?:\/|\$\{[A-Za-z_][A-Za-z0-9_]*\}(?:\/|$))/.test(path))
+    fail("model_path must be absolute or start with a container variable");
+  for (const name of modelPathFields(path))
+    if (!modelPathPlaceholders.has(name)) fail(`model_path has an unknown placeholder {${name}}`);
+}
+function resolveModelPath(path, modelId) {
+  if (path == null) return null;
+  const fields = modelPathFields(path);
+  if (!fields.length) return path;
+  if (!modelId) fail("model_path placeholders require a model id");
+  const name = String(modelId).split("/").at(-1);
+  return path.replace(modelPathPlaceholder, (match, field) => {
+    if (field === "model_id") return modelId;
+    if (field === "model_name") return name;
+    return match;
+  });
+}
 
 export const poolHostVariable = (host) => "HOST_" + host.toUpperCase();
 export const isAscendPoolOption = (key) => Object.hasOwn(backends, key);
@@ -421,9 +445,7 @@ export function validateAscendPoolLaunch(preset, hardware, architecture) {
       fail("roles." + role + ".instances declares independent services; use processes for a pooled role");
   }
   validatePoolSteps(preset, backends[selection.kv_offload]);
-  if (layout.model_path != null && (typeof layout.model_path !== "string"
-      || !/^(?:\/|\${[A-Za-z_][A-Za-z0-9_]*}(?:\/|$))/.test(layout.model_path)))
-    fail("model_path must be absolute or start with a container variable");
+  if (layout.model_path != null) validateModelPath(layout.model_path);
   const unset = layout.unset_env || [];
   if (!Array.isArray(unset) || unset.some((name) => typeof name !== "string" || !envName.test(name)) || unique(unset).length !== unset.length)
     fail("unset_env must contain unique environment names");
@@ -847,7 +869,7 @@ export function renderSingleEnginePool(preset, argv, env, poolInputs = {}) {
       inputs, preflight_command: preflight, launch_command: launch, serve_argv: argv.map((arg) => template(arg, bindings)) } };
 }
 
-export function renderAscendPoolLaunch({ preset, pdNodes, poolInputs = {}, build, proxy, selectedConnector, architecture }) {
+export function renderAscendPoolLaunch({ preset, pdNodes, poolInputs = {}, build, proxy, selectedConnector, architecture, modelId }) {
   const layout = preset.pd_launch, backend = backends[preset.select.kv_offload];
   const configPath = backend === "memcache" ? "MMC_LOCAL_CONFIG_PATH" : "MOONCAKE_CONFIG_PATH";
   const hasMemcacheSteps = backend === "memcache" && !!(layout.pool_config?.length || layout.pool_service?.length);
@@ -899,6 +921,7 @@ export function renderAscendPoolLaunch({ preset, pdNodes, poolInputs = {}, build
     return names.filter((name) => defaults.has(name) && !Object.hasOwn(vars, name))
       .map((name) => "export " + name + '="${' + name + ":-" + defaults.get(name) + '}"');
   }
+  const modelPath = resolveModelPath(layout.model_path, modelId);
   const workers = [], localFiles = new Map(layout.hosts.map((host) => [host, new Map()]));
   function addLocalFile(host, path, storage = "ssd") {
     collectSiteFields(host, [path]);
@@ -912,7 +935,7 @@ export function renderAscendPoolLaunch({ preset, pdNodes, poolInputs = {}, build
   for (const role of roles) for (const worker of preset.roles[role].processes) {
     const base = build(role, worker);
     const serve = [...base.argv];
-    if (layout.model_path != null) serve[2] = layout.model_path;
+    if (modelPath != null) serve[2] = modelPath;
     const at = serve.lastIndexOf("--kv-transfer-config");
     if (at < 0) fail(role + "." + worker.id + ": missing transfer connector");
     const connector = poolConnector(backend, role, worker, JSON.parse(serve[at + 1]), topology, protocols, storeWorkers);
@@ -1118,7 +1141,7 @@ export function renderAscendPoolLaunch({ preset, pdNodes, poolInputs = {}, build
   const script = layout.proxy.mode === "layerwise" ? proxy.layerwise_script : proxy.script;
   if (!script) fail("missing proxy script for the selected mode");
   const proxyArgv = ["python", script, "--host", bind, "--port", String(preset.router_port), ...endpointArgs, ...(layout.proxy.args || [])];
-  const pdLaunch = { ...layout, ...(poolMode && { pool_mode: poolMode, can_create_pool: canCreatePool }),
+  const pdLaunch = { ...layout, ...(modelPath != null && { model_path: modelPath }), ...(poolMode && { pool_mode: poolMode, can_create_pool: canCreatePool }),
     backend: preset.select.kv_offload, preflight, inputs, steps };
   if (poolMode === "existing") {
     delete pdLaunch.pool_config;
