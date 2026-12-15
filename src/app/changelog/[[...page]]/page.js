@@ -7,20 +7,21 @@ const PAGE_SIZE = 100;
 const MAX_RECIPES = 10;
 const PAGES = Math.max(1, Math.ceil(changelog.length / PAGE_SIZE));
 
-// /changelog is page 1; /changelog/<n> the older ones.
-const pageHref = (n) => (n === 1 ? "/changelog" : `/changelog/${n}`);
+// /changelog is page 1; /changelog/page/<n> the older ones (two segments
+// would match the recipe-page rewrites in next.config.mjs).
+const pageHref = (n) => (n === 1 ? "/changelog" : `/changelog/page/${n}`);
 
 export const dynamicParams = false;
 
 export function generateStaticParams() {
-  return Array.from({ length: PAGES }, (_, i) => ({ page: i ? [String(i + 1)] : [] }));
+  return Array.from({ length: PAGES }, (_, i) => ({ page: i ? ["page", String(i + 1)] : [] }));
 }
 
 async function pageNumber(params) {
   const { page = [] } = await params;
   if (!page.length) return 1;
-  const n = Number(page[0]);
-  if (page.length > 1 || !Number.isInteger(n) || n < 2 || n > PAGES) notFound();
+  const n = Number(page[1]);
+  if (page.length !== 2 || page[0] !== "page" || !Number.isInteger(n) || n < 2 || n > PAGES) notFound();
   return n;
 }
 
