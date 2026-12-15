@@ -125,6 +125,18 @@ test("vocabulary and status values are checked", () => {
   assert.deepEqual(errorsFor((r) => { r.meta.hardware.dgx_spark_gb10 = "supported"; }), []);
 });
 
+test("meta.supported_variants maps exact hardware ids to non-empty lists of distinct variant keys", () => {
+  const errors = (map) => errorsFor((r) => { r.meta.supported_variants = map; });
+  assert.deepEqual(errors({ h200: ["default", "fp8"], ascend_910c: ["default"] }), []);
+  assert.ok(errors({}).length);
+  for (const key of ["h999", "default", "hopper", "nvidia", "arch:sm90", "npu"]) {
+    assert.ok(errors({ [key]: ["default"] }).length, key);
+  }
+  for (const value of ["default", [], [""], [1], ["default", "default"]]) {
+    assert.ok(errors({ h200: value }).length, JSON.stringify(value));
+  }
+});
+
 test("build rejects inconsistent variant feature and frontend references", () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "recipes-variant-validation-"));
   try {

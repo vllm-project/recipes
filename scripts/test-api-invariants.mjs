@@ -12,10 +12,13 @@
 // Run after `node scripts/build-recipes-api.mjs` (reads public/).
 
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { getAllRecipes } from "../src/lib/recipes.js";
+import yaml from "js-yaml";
+import { checkpointVariantKey, getAllRecipes } from "../src/lib/recipes.js";
 import { loadTaxonomy } from "../src/lib/taxonomy.js";
 import { loadStrategies } from "../src/lib/strategies.js";
 import { resolveSelection } from "../src/lib/recipe-render.js";
@@ -51,7 +54,7 @@ function* publishedRenderings(recipe) {
       for (const [point, rendering] of Object.entries(doc.points)) {
         yield { rel: `${rel}#${point}`, rendering, preset: doc };
       }
-    } else if (doc?.argv || doc?.head_argv || doc?.prefill?.argv) {
+    } else if (doc?.argv || doc?.head_argv || doc?.prefill?.argv || doc?.vllm_argv) {
       yield { rel, rendering: doc, preset: null };
     }
   }
@@ -64,9 +67,10 @@ const flagValue = (argv, flag) => {
 
 // The argv a rendering launches with: `argv` for a single-node deployment,
 // `head_argv` for multi-node, the prefill pool's for a PD cluster (both pools
-// serve the same checkpoint, so either answers the question).
+// serve the same checkpoint, so either answers the question), or a Mooncake
+// deployment's vLLM engine.
 function launchArgv(rendering) {
-  return rendering.argv || rendering.head_argv || rendering.prefill?.argv || [];
+  return rendering.argv || rendering.head_argv || rendering.prefill?.argv || rendering.vllm_argv || [];
 }
 
 // Every command a multi-node rendering launches: the head plus each follower
@@ -107,13 +111,203 @@ test("every published rendering runs the variant it declares, on the hardware it
       // vram budget and no precision to check it against. Don't fall back to
       // the `default` config — that would test a variant nobody published.
       if (!cfg) wrong.push(`${rel}: declares variant "${variant}", which ${recipe.hf_id} does not define`);
-      else if (!variantRunsOnHardware(profile, cfg, hardware)) {
+      else if (recipe.meta?.supported_variants?.[hardware] && !recipe.meta.supported_variants[hardware].includes(variant)) {
+        wrong.push(`${rel}: variant "${variant}" excluded by meta.supported_variants.${hardware}`);
+      } else if (!variantRunsOnHardware(profile, cfg, hardware)) {
         wrong.push(`${rel}: variant "${variant}" does not run on ${hardware} by the recipe's own rules`);
       }
     }
   }
   assert.ok(checked > 500, `only ${checked} renderings checked`);
   assert.deepEqual(wrong, [], `${wrong.length}/${checked} renderings contradict their recipe:\n  ${wrong.slice(0, 15).join("\n  ")}`);
+});
+
+function checkpointBuild(t) {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), "recipes-supported-variants-"));
+  t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
+  const root = path.resolve(import.meta.dirname, "..");
+  const input = path.join(temp, "input");
+  const output = path.join(temp, "public");
+  fs.mkdirSync(path.join(input, "models/example"), { recursive: true });
+  for (const name of ["taxonomy.yaml", "strategies", "kv_store"]) {
+    fs.cpSync(path.join(root, name), path.join(input, name), { recursive: true });
+  }
+  const recipe = yaml.load(fs.readFileSync(path.join(root, "templates/recipe.yaml"), "utf8"));
+  recipe.model.model_id = "example/Family";
+  recipe.meta.default_hardware = "h200";
+  recipe.meta.default_variant = { h100: "default" };
+  const variant = (name, ...ids) => ({
+    model_id: `example/${name}`, precision: "bf16", vram_minimum_gb: 10, supported_hardware: ids,
+  });
+  recipe.variants = {
+    default: variant("Base", "h100", "h200", "b200"),
+    small: variant("Small", "h200", "b200"),
+    other: variant("Small", "h100"),
+    future: variant("Future", "h100"),
+  };
+  recipe.presets = {
+    tuned: { label: "Tuned", hardware: "h200", args: ["--enforce-eager"] },
+    base: { label: "Base", hardware: "h100", variants: ["default"], args: ["--enforce-eager"] },
+  };
+  const build = (source = recipe, error) => {
+    fs.writeFileSync(path.join(input, "models/example/Family.yaml"), yaml.dump(source));
+    const run = spawnSync(process.execPath, ["scripts/build-recipes-api.mjs"], {
+      cwd: root, encoding: "utf8",
+      env: { ...process.env, RECIPES_CONTENT_DIR: input, RECIPES_PUBLIC_DIR: output },
+    });
+    assert.ifError(run.error);
+    if (error) {
+      assert.notEqual(run.status, 0, String(error));
+      assert.match(run.stderr, error);
+    } else assert.equal(run.status, 0, run.stderr);
+  };
+  const read = (name) => readJson(path.join(output, name));
+  const exists = (name) => fs.existsSync(path.join(output, name));
+  return { recipe, build, read, exists };
+}
+
+test("hardware lists reject invalid references, defaults, constraints and presets at build time", (t) => {
+  const { recipe, build } = checkpointBuild(t);
+  recipe.meta.supported_variants = { h200: ["small"] };
+  for (const [mutate, error] of [
+    [(r) => { r.meta.supported_variants.h200 = ["typo"]; }, /supported_variants\.h200: Unknown variant "typo"/],
+    [(r) => { r.meta.hardware.h200 = "unsupported"; }, /supported_variants\.h200: .*unavailable/],
+    [(r) => { r.meta.supported_variants.h200 = ["other"]; }, /supported_variants\.h200: .*incompatible/],
+    [(r) => { r.variants.small.precision = "nvfp4"; }, /supported_variants\.h200: .*incompatible/],
+    [(r) => { r.meta.supported_variants.h200.push("default"); }, /supported_variants\.h200: .*require a meta\.default_variant/],
+    [(r) => { r.meta.default_variant.h200 = "default"; }, /supported_variants\.h200: .*not listed/],
+    [(r) => { r.meta.default_variant.hopper = "default"; }, /supported_variants\.h200: .*not listed/],
+    [(r) => { r.presets.tuned.variants = ["small", "default"]; }, /presets\.tuned\.variants: .*excluded by meta\.supported_variants\.h200/],
+    [(r) => {
+      r.strategy_hardware = Object.fromEntries(r.compatible_strategies.map((s) => [s, { h200: "unsupported" }]));
+    }, /supported_variants\.h200: no renderable strategy/],
+  ]) {
+    const broken = structuredClone(recipe);
+    mutate(broken);
+    build(broken, error);
+  }
+});
+
+test("listed hardware publishes only applicable preset strategies", (t) => {
+  const { recipe, build, read, exists } = checkpointBuild(t);
+  recipe.meta.supported_variants = { h200: ["small"] };
+  recipe.compatible_strategies = ["single_node_tp", "multi_node_tp"];
+  recipe.strategy_hardware = { single_node_tp: { h200: "unsupported" } };
+  recipe.presets.single = { ...recipe.presets.tuned, strategy: "single_node_tp" };
+  build();
+  assert.equal(read("example/Family/presets/tuned.json").strategy, "multi_node_tp");
+  assert.equal(read("example/Family.json").presets.single.json, undefined);
+  assert.ok(!exists("example/Family/presets/single.json"));
+});
+
+test("hardware lists constrain static strategies, presets and promoted checkpoints", (t) => {
+  const { recipe, build, read, exists } = checkpointBuild(t);
+  build();
+  assert.ok(exists("example/Future.json"));
+  assert.ok(exists("example/Base/hw/h200.json"));
+  recipe.meta.supported_variants = { h100: ["default", "other"], h200: ["small"], b200: ["default"] };
+  build();
+
+  const family = read("example/Family.json");
+  assert.equal(family.recommended_command.hardware, "h200");
+  assert.equal(family.recommended_command.variant, "small");
+  assert.equal(read("example/Family/presets/tuned.json").points.default.variant, "small");
+  assert.equal(family.variants.future.json, undefined);
+  assert.ok(!exists("example/Future.json"));
+  assert.ok(!exists("example/Future/hw/h100.json"));
+  assert.ok(!read("models.json").some((m) => m.hf_id === "example/Future"));
+  assert.ok(!exists("example/Base/hw/h200.json"));
+  assert.ok(!exists("example/Small/hw/b200.json"));
+  const small = read("example/Small.json");
+  assert.equal(family.variants.small.json, "/example/Small.json");
+  assert.equal(family.variants.other.json, family.variants.small.json);
+  assert.deepEqual(small.meta.supported_variants, { h100: ["other"], h200: ["default"] });
+  assert.deepEqual(small.variants.default.supported_hardware, ["h200", "b200"]);
+  assert.deepEqual(small.variants.other.supported_hardware, ["h100"]);
+  assert.equal(small.meta.hardware.b200, "unsupported");
+  assert.equal(small.presets.base, undefined);
+  assert.equal(read("example/Base.json").presets.tuned, undefined);
+  assert.deepEqual(Object.keys(small.recommended_command.by_hardware).sort(), ["h100", "h200"]);
+  const explicit = new URLSearchParams({ hardware: "h100", variant: "small" });
+  const conflict = new URLSearchParams({ hardware: "h100", variant: "future" });
+  assert.equal(checkpointVariantKey(recipe, "example/Small", conflict, profiles), null);
+  assert.equal(resolveSelection(recipe, conflict, strategies, taxonomy, { checkpoint: "example/Small" }).error.code, "checkpoint_mismatch");
+  assert.equal(checkpointVariantKey(recipe, "example/Small", explicit, profiles), "small");
+  assert.equal(resolveSelection(recipe, explicit, strategies, taxonomy).error.code, "unsupported_variant");
+  // "default" is a stable alias for "small". Omitting the parameter below
+  // is the only way to auto-select "other" on H100.
+  const alias = new URLSearchParams({ hardware: "h100", variant: "default" });
+  assert.equal(checkpointVariantKey(recipe, "example/Small", alias, profiles), "small");
+  for (const [id, key] of [["h100", "other"], ["h200", "small"]]) {
+    const query = new URLSearchParams({ hardware: id });
+    assert.equal(checkpointVariantKey(recipe, "example/Small", query, profiles), key);
+    const rec = read(small.recommended_command.by_hardware[id]);
+    assert.ok(rec.alternatives.multi_node_tp);
+    for (const rendering of [rec, ...Object.values(rec.alternatives).map(read)]) {
+      assert.equal(rendering.variant, key);
+      assert.equal(rendering.hardware, id);
+      assert.equal(servedCheckpoint(rendering), "example/Small");
+    }
+  }
+});
+
+test("a shared checkpoint retains unlisted hardware defaults and per-variant metadata", (t) => {
+  const { recipe, build, read } = checkpointBuild(t);
+  recipe.meta.supported_variants = { h200: ["small", "other"] };
+  recipe.meta.default_variant = { h200: "small", h100: "other" };
+  recipe.model.default_frontend = "rust";
+  Object.assign(recipe.variants.small, {
+    supported_hardware: ["h100", "h200"], supported_features: ["tool_calling"],
+    supported_frontends: ["python"], min_vllm_version: "0.34.0",
+    install: { pip: { command: "uv pip install small" } }, base_args: ["--enforce-eager"],
+  });
+  recipe.variants.other.supported_hardware = ["h100", "h200"];
+  recipe.variants.other.supported_features = ["reasoning"];
+  recipe.features.tool_calling = {
+    description: "Parser choices",
+    default_mode: "base",
+    modes: {
+      base: { variants: ["default", "future"], args: [] },
+      small: { variants: ["small"], args: ["--enable-auto-tool-choice"] },
+    },
+  };
+  recipe.notes = [
+    { when: { variants: ["small", "default"] }, body: "Small only" },
+    { when: { variants: ["other"], features: ["reasoning"] }, body: "Other only" },
+    { when: { variants: ["future"] }, body: "Unrelated" },
+  ];
+  recipe.troubleshooting = [{ title: "Other", body: "Fix", when: { variants: ["other"] } }];
+  recipe.presets.tuned.variants = ["other"];
+  build();
+
+  const small = read("example/Small.json");
+  assert.deepEqual(small.meta.default_variant, { h200: "default", h100: "other" });
+  assert.deepEqual(small.meta.supported_variants, { h200: ["default", "other"] });
+  assert.equal(read(small.recommended_command.by_hardware.h100).variant, "other");
+  assert.equal(small.model.default_frontend, "rust");
+  assert.equal(small.model.rust_frontend, undefined);
+  assert.equal(small.model.min_vllm_version, recipe.model.min_vllm_version);
+  assert.deepEqual(small.model.base_args, recipe.model.base_args);
+  assert.deepEqual(small.model.install, read("example/Family.json").model.install);
+  assert.deepEqual(small.variants.default.install, recipe.variants.small.install);
+  assert.deepEqual(small.features.reasoning, recipe.features.reasoning);
+  assert.deepEqual(small.features.tool_calling.modes.small.variants, ["default"]);
+  assert.equal(small.features.tool_calling.modes.base, undefined);
+  assert.equal(small.features.tool_calling.default_mode, undefined);
+  assert.deepEqual(small.notes.map((n) => n.when.variants), [["default"], ["other"]]);
+  assert.deepEqual(small.troubleshooting, recipe.troubleshooting);
+  const query = new URLSearchParams({ hardware: "h200", preset: "tuned" });
+  assert.equal(checkpointVariantKey(recipe, small.hf_id, query, profiles), "other");
+  query.set("variant", "default");
+  assert.equal(checkpointVariantKey(recipe, small.hf_id, query, profiles), "small");
+
+  // Even a parent key named "default" can be excluded everywhere.
+  recipe.variants.default.model_id = small.hf_id;
+  recipe.variants.default.supported_hardware = ["h200"];
+  delete recipe.presets.base;
+  build();
+  assert.equal(read("example/Small.json").meta.variant, "small");
+  assert.equal(checkpointVariantKey(recipe, small.hf_id, query, profiles), "small");
 });
 
 test("a published rendering serves the checkpoint its variant names", () => {

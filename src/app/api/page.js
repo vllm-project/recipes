@@ -44,6 +44,8 @@ curl -s "${page}.json?hardware=h100&strategy=multi_node_tp&nodes=2" | jq -r '.he
 
 The same ones the page URL uses. Values the recipe can't run fall back to its defaults, and \`selection.adjusted\` (JSON) or a note under the Configuration line (Markdown) says what changed and why.
 
+For hardware listed in \`meta.supported_variants\`, an unsupported variant or a preset that excludes the requested hardware or variant returns **HTTP 422** in both formats, with no commands. JSON preserves the requested selection and includes \`error.code\`, \`error.message\` and \`error.supported_variants\`. Omit the variant to use the hardware recommendation or the selected preset's checkpoint. Strategy and node-count conflicts use the normal fallback rules. This restriction also applies to \`preset=baseline\` and direct checkpoint URLs.
+
 | Parameter | Value |
 |---|---|
 | \`hardware\` | A hardware profile id, e.g. \`h200\`, \`b200\`, \`gb300\`, \`mi355x\` ([taxonomy](${siteUrl}/taxonomy.json)) |

@@ -86,15 +86,20 @@ export function validatePoolPreset(preset, hardware, architecture) {
   validateAscendPoolLaunch(preset, hardware, architecture);
 }
 
-const presetApplies = (p, hwId, strategyName, variantKey) =>
-  p?.hardware === hwId
-  && (!p.strategy || p.strategy === strategyName)
-  && (!p.variants?.length || variantKey == null || p.variants.includes(variantKey));
+function presetApplies(recipe, p, hwId, strategyName, variantKey) {
+  if (p?.hardware !== hwId || (p.strategy && p.strategy !== strategyName)) return false;
+  const allowed = recipe.meta?.supported_variants?.[hwId];
+  if (variantKey == null) {
+    return !allowed || !p.variants?.length || p.variants.some((key) => allowed.includes(key));
+  }
+  return (!allowed || allowed.includes(variantKey))
+    && (!p.variants?.length || p.variants.includes(variantKey));
+}
 
 /** Presets that apply to this hardware + strategy (+ variant), strategy-specific first. */
 export function matchingPresets(recipe, hwId, strategyName, variantKey) {
   const all = Object.entries(recipe?.presets || {})
-    .filter(([, p]) => presetApplies(p, hwId, strategyName, variantKey));
+    .filter(([, p]) => presetApplies(recipe, p, hwId, strategyName, variantKey));
   return [
     ...all.filter(([, p]) => p.strategy),
     ...all.filter(([, p]) => !p.strategy),
@@ -325,7 +330,7 @@ const argOps = (d) => (d?.remove_args?.length || d?.json_args ? { remove_args: d
  */
 export function withPreset(recipe, key, hwId, strategyName, opts = {}) {
   const raw = key && key !== BASELINE ? recipe?.presets?.[key] : null;
-  if (!raw || !presetApplies(raw, hwId, strategyName, opts.variantKey)) return recipe;
+  if (!raw || !presetApplies(recipe, raw, hwId, strategyName, opts.variantKey)) return recipe;
   const p = opts.effectivePreset ?? effectivePreset(raw, opts.point);
   const so = { ...(recipe.strategy_overrides?.[strategyName] || {}) };
   if (p.dp !== undefined) {
@@ -365,6 +370,7 @@ export function withPreset(recipe, key, hwId, strategyName, opts = {}) {
   if (image || tp) {
     out.variants = { ...(recipe.variants || {}) };
     for (const vk of raw.variants?.length ? raw.variants : Object.keys(out.variants)) {
+      if (!presetApplies(recipe, raw, hwId, strategyName, vk)) continue;
       let v = out.variants[vk];
       if (!v) continue;
       if (image) v = { ...v, hardware_overrides: { ...(v.hardware_overrides || {}), [hwId]: { ...(v.hardware_overrides?.[hwId] || {}), docker_image: image } } };
@@ -516,8 +522,12 @@ export function validatePresets(recipe, taxonomy, strategyIds, kvStoreIds = [], 
     if (p.strategy && !strategyIds.includes(p.strategy)) {
       errors.push(`${where}.strategy: "${p.strategy}" is not offered by this recipe`);
     }
+    const allowed = recipe.meta?.supported_variants?.[p.hardware];
     for (const v of p.variants || []) {
       if (!recipe.variants?.[v]) errors.push(`${where}.variants: no variant "${v}"`);
+      if (allowed && !allowed.includes(v)) {
+        errors.push(`${where}.variants: "${v}" is excluded by meta.supported_variants.${p.hardware}`);
+      }
     }
     const isPd = p.strategy === "pd_cluster";
     if (p.single_engine_pool) {

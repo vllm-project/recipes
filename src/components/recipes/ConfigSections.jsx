@@ -71,6 +71,7 @@ function Runbook({ preset }) {
 
 function PresetCard({ hfId, p, hardware, strategyLabels, active, showHardware = true }) {
   const id = `preset-${p.key}`;
+  const disabled = p.linkQuery === null;
   // The no-JS / new-tab path (shared with the Markdown's preset links).
   const builderHref = `?${p.linkQuery}#recipe-builder`;
   // Apply in the builder without moving the reader: they are often comparing
@@ -92,7 +93,7 @@ function PresetCard({ hfId, p, hardware, strategyLabels, active, showHardware = 
   // path). Clicks on its own controls — links, the runbook, copy-link — and
   // text selections keep their behaviour.
   const onCardClick = (e) => {
-    if (active || e.target.closest("a, button, summary, details, input")) return;
+    if (disabled || active || e.target.closest("a, button, summary, details, input")) return;
     if (window.getSelection()?.toString()) return;
     apply();
   };
@@ -100,7 +101,7 @@ function PresetCard({ hfId, p, hardware, strategyLabels, active, showHardware = 
     <div
       ref={card}
       onClick={onCardClick}
-      className={`rounded-lg border px-4 py-3 transition-colors ${active ? "border-vllm-blue/50 bg-vllm-blue/[0.04]" : "cursor-pointer border-foreground/10 hover:border-vllm-blue/40 hover:bg-vllm-blue/[0.02]"}`}
+      className={`rounded-lg border px-4 py-3 transition-colors ${disabled ? "border-foreground/10" : active ? "border-vllm-blue/50 bg-vllm-blue/[0.04]" : "cursor-pointer border-foreground/10 hover:border-vllm-blue/40 hover:bg-vllm-blue/[0.02]"}`}
     >
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
         {showHardware && <span className="rounded-md border border-foreground/15 px-1.5 py-0.5 font-mono text-xs text-muted-foreground">{hardware[p.hardware]?.display_name || p.hardware}</span>}
@@ -117,7 +118,9 @@ function PresetCard({ hfId, p, hardware, strategyLabels, active, showHardware = 
       {p.description && <p className="mt-1.5 text-sm">{p.description}</p>}
       <PresetFacts p={p} />
       <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs">
-        {active ? (
+        {disabled ? (
+          <span className="text-muted-foreground">No supported variant for this preset on this hardware.</span>
+        ) : active ? (
           <a href="#recipe-builder" className="font-medium text-vllm-blue hover:underline">View command ↑</a>
         ) : (
           <a href={builderHref} onClick={use} className="rounded-md border border-vllm-blue/40 px-2 py-0.5 font-medium text-vllm-blue hover:bg-vllm-blue/10">
