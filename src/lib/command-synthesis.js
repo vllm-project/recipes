@@ -828,6 +828,45 @@ function validateNixlPcp(prefillArgs, decodeArgs, prefill, decode) {
   }
 }
 
+// Devices one data-parallel replica of `args` occupies on a node.
+function replicaDevicesPerNode(args, hwProfile) {
+  const perNode = typeof hwProfile?.gpu_count === "number" ? hwProfile.gpu_count : 1;
+  const width = [["--tensor-parallel-size", "-tp"], ["--pipeline-parallel-size", "-pp"], ["--prefill-context-parallel-size", "-pcp"]]
+    .reduce((n, flags) => n * lastIntFlagOf(args, flags, 1), 1);
+  return Math.min(width, perNode);
+}
+
+// lastIntFlag over a flag's aliases: the last occurrence of any of them wins.
+function lastIntFlagOf(args, flags, fallback) {
+  const at = (f) => args.findLastIndex((t) => t === f || (typeof t === "string" && t.startsWith(`${f}=`)));
+  const last = flags.reduce((best, f) => (at(f) > at(best) ? f : best));
+  return lastIntFlag(args, last, fallback);
+}
+
+// A feature's `kv_connector` with each `replica_scaled` key (a dotted path)
+// set to its per-device amount times the devices one replica of `args` uses.
+function replicaScaledConnector(feat, args, hwProfile) {
+  const config = structuredClone(feat.kv_connector);
+  const devices = replicaDevicesPerNode(args, hwProfile);
+  for (const [path, perDevice] of Object.entries(feat.replica_scaled || {})) {
+    const keys = path.split(".");
+    const parent = keys.slice(0, -1).reduce((o, k) => (o[k] ??= {}), config);
+    parent[keys.at(-1)] = perDevice * devices;
+  }
+  return config;
+}
+
+// `base` (a command's --kv-transfer-config, or null) with feature connectors
+// added: alone when there is no base, else as MultiConnector children after a
+// PD transfer connector (the first child) and before any other connector.
+function withFeatureConnectors(base, connectors, pd) {
+  if (!base) return connectors.length === 1 ? connectors[0] : multiConnector(connectors);
+  const multi = base.kv_connector === "MultiConnector" ? structuredClone(base) : multiConnector([base]);
+  const children = multi.kv_connector_extra_config.connectors;
+  children.splice(pd ? 1 : 0, 0, ...connectors);
+  return multi;
+}
+
 // A KV-offload option's --kv-transfer-config as an object, to compose it.
 function kvOptionConfig(option) {
   const args = option?.args || [];
@@ -2854,6 +2893,23 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
       && kvOpt?.pd?.roles?.includes(roleOverride) ? kvOptionConfig(kvOpt) : null;
     if (pdTier) {
       args.push("--kv-transfer-config", JSON.stringify(multiConnector([pdTransferConfig(roleOverride), pdTier])));
+    }
+
+    // 9. A feature's `kv_connector` (HiSparse) joins the --kv-transfer-config
+    //    built above instead of replacing it: after the PD transfer connector,
+    //    before any KV offload tier. Under PD it joins its `pd_roles` (default all).
+    const featureConnectors = (enabledFeatures || []).map((f) => recipe.features?.[f])
+      .filter((feat) => feat?.kv_connector
+        && isFeatureAllowedForStrategy(feat, strategyName)
+        && isFeatureSupportedOnHardware(feat, hwProfile, hwProfileId)
+        && (strategy.deploy_type !== "pd_cluster" || !feat.pd_roles || feat.pd_roles.includes(roleOverride)))
+      .map((feat) => replicaScaledConnector(feat, args, hwProfile));
+    if (featureConnectors.length) {
+      args = args.flatMap((arg) => {
+        const match = /^--kv[-_]transfer[-_]config(?:=(.*))?$/s.exec(arg);
+        return match ? (match[1] === undefined ? ["--kv-transfer-config"] : ["--kv-transfer-config", match[1]]) : [arg];
+      });
+      args.push("--kv-transfer-config", JSON.stringify(withFeatureConnectors(rawTransferConfigOf(args), featureConnectors, strategy.deploy_type === "pd_cluster")));
     }
 
     // Dynamo workers serve no HTTP of their own (the frontend does), so drop

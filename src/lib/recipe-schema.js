@@ -91,7 +91,12 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
     default_mode: { type: "string" },
     modes: { type: "object", additionalProperties: mode },
     companion: obj({ label: { type: "string" }, description: { type: "string" }, command: { type: "string" } }, { required: ["label", "command"] }),
+    kv_connector: { type: "object", required: ["kv_connector"], properties: { kv_connector: { type: "string" } } },
+    replica_scaled: { type: "object", additionalProperties: { type: "number", exclusiveMinimum: 0 } },
+    pd_roles: { type: "array", items: { enum: ["prefill", "decode"] }, minItems: 1 },
   }, { required: ["description"] });
+  // Sizing and PD roles qualify the feature's own connector.
+  feature.dependencies = { replica_scaled: ["kv_connector"], pd_roles: ["kv_connector"] };
 
   const installTab = { anyOf: [{ type: "boolean" }, { type: "null" }, obj({ command: { type: "string" }, note: { type: "string" } })] };
   const install = obj({ pip: installTab, docker: installTab });
