@@ -249,3 +249,67 @@ test("HCU runtime changes do not alter the NVIDIA/AMD Docker paths", () => {
     assert.equal(argv.includes("--device=/dev/kfd"), id === "mi355x");
   }
 });
+
+test("BW1100 8x is a restricted 8x 144 GB HCU node profile that serves shared multi-vendor FP8 variants at TP8", () => {
+  const nodeProfile = taxonomy.hardware_profiles.bw1100_8x;
+  assert.ok(nodeProfile);
+  assert.equal(nodeProfile.brand, "Hygon");
+  assert.equal(nodeProfile.generation, "hcu");
+  assert.equal(nodeProfile.compute_arch, "gfx938");
+  assert.equal(nodeProfile.gpu_count, 8);
+  assert.equal(nodeProfile.vram_gb, 1152);
+  assert.equal(nodeProfile.multi_node, false);
+  assert.equal(nodeProfile.scalable, false);
+  assert.equal(nodeProfile.restricted, true);
+  assert.equal(nodeProfile.requires_variant_opt_in, undefined);
+  assert.equal(nodeProfile.requires_kv_offload_opt_in, true);
+  assert.equal(isPipInstallAvailable({ model: {} }, {}, nodeProfile, "bw1100_8x"), false);
+
+  const dtkImage = "harbor.sourcefind.cn:5443/dcu/admin/base/vllm:0.18.1-ubuntu22.04-dtk26.04-py3.10";
+  const multiVendorRecipe = {
+    hf_id: "zai-org/GLM-5.3",
+    meta: {
+      title: "GLM-5.3",
+      slug: "glm-5.3",
+      provider: "GLM (Z-AI)",
+      tasks: ["text"],
+      description: "Frontier MoE",
+      date_updated: "2026-12-14",
+      default_hardware: "h200",
+      hardware: { h200: "verified", bw1100_8x: "verified" },
+    },
+    model: { model_id: "zai-org/GLM-5.3", architecture: "moe", parameter_count: "743B", min_vllm_version: "0.29.0", base_args: [] },
+    variants: {
+      default: {
+        precision: "fp8",
+        vram_minimum_gb: 893,
+        hardware_overrides: {
+          bw1100_8x: {
+            docker_image: dtkImage,
+            docker_serve_command: "vllm serve",
+            install: { pip: false, docker: { vllm_version: "0.18.1" } },
+            extra_env: { VLLM_HCU_USE_FLASHMLA: "1" },
+          },
+        },
+      },
+      bf16: { precision: "bf16", vram_minimum_gb: 1786 },
+    },
+    compatible_strategies: ["single_node_tp"],
+    guide: "## Prerequisites\n\nNone.\n\n## References\n\n- https://example.com\n",
+  };
+
+  for (const [key, option] of Object.entries(taxonomy.kv_offload)) {
+    assert.equal(isKvOffloadBrandSupported(option, nodeProfile, "bw1100_8x"), false, key);
+    const kvRes = resolveSelection(multiVendorRecipe, new URLSearchParams({ hardware: "bw1100_8x", kv_offload: key }), strategies, taxonomy);
+    assert.equal(kvRes.rendering.argv.includes("--kv-transfer-config"), false, key);
+  }
+
+  const sel = resolveSelection(multiVendorRecipe, new URLSearchParams({ hardware: "bw1100_8x" }), strategies, taxonomy);
+  assert.equal(sel.selection.hardware, "bw1100_8x");
+  assert.equal(sel.selection.variant, "default");
+  assert.equal(sel.rendering.docker_image, dtkImage);
+  assert.equal(sel.rendering.docker_vllm_version, "0.18.1");
+  assert.equal(sel.rendering.argv[sel.rendering.argv.indexOf("--tensor-parallel-size") + 1], "8");
+  assert.ok(sel.rendering.docker_argv.includes("/opt/hyhal:/opt/hyhal:ro"));
+  assert.equal(sel.rendering.docker_argv.includes("--gpus"), false);
+});
