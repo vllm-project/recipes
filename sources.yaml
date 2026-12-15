@@ -47,8 +47,10 @@ channels:
     # Ascend content of the vLLM recipes, merged into them (add-only, Huawei
     # hardware keys only), plus recipes that run only on Ascend.
     vllm-ascend:
-      repo: vllm-project/vllm-ascend
-      ref: main
+      # Preview only: pinned at the PR branch carrying the 950DT 1214 recipe
+      # changes demoed by vllm-project/recipes#1339.
+      repo: troubadourHUI/vllm-ascend
+      ref: recipes/dsv41-950dt-1214-support
       path: recipes
       role: overlay
       scope: { brands: [Huawei] }
