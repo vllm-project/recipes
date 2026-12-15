@@ -149,6 +149,36 @@ const declaredClient = {
   },
 };
 
+test("cURL brackets IPv6 addresses once and Bench keeps the original host", () => {
+  const [image, video] = resolveOmniTasks({ omni: { tasks: ["t2i", "t2v"] } });
+  for (const [options, endpoint] of [
+    [{}, "/v1/chat/completions"],
+    [{ argv: ["--convert=embed"] }, "/v1/embeddings"],
+    [{ tasks: ["embedding"], modelId: "org/reranker" }, "/v1/rerank"],
+    [{ client: declaredClient }, declaredClient.endpoint],
+    [{ omniTask: image }, "/v1/images/generations"],
+    [{ omniTask: video }, "/v1/videos/sync"],
+  ]) {
+    const { verifyCmd, benchCmd } = resolveClientCommands({
+      ...client, modelId: "org/model", host: "2001:db8::1", ...options,
+    });
+    assert.ok(verifyCmd.includes(`'http://[2001:db8::1]:8123${endpoint}'`), verifyCmd);
+    assert.match(benchCmd, /--host 2001:db8::1 /);
+  }
+  for (const host of ["[::1]", "127.0.0.1", "localhost"]) {
+    const { verifyCmd } = resolveClientCommands({ ...client, modelId: "org/model", host });
+    assert.ok(verifyCmd.includes(`http://${host}:8123/v1/chat/completions`), verifyCmd);
+  }
+});
+
+test("generated cURL examples preserve shell references in the target", () => {
+  const { verifyCmd } = resolveClientCommands({
+    modelId: "org/model", host: "$HEAD_IP", port: "${VLLM_PORT}",
+  });
+  assert.ok(verifyCmd.includes('"$HEAD_IP"'));
+  assert.ok(verifyCmd.includes('"${VLLM_PORT}"'));
+});
+
 test("a declared client overrides recognized pooling examples with the selected model and target", () => {
   for (const [modelId, host, port, argv] of [
     ["Qwen/Qwen3-Reranker-0.6B", "router.example", "31000", ["--runner", "pooling"]],
