@@ -855,7 +855,7 @@ function mergeObjects(base, over) {
 // per-device amount times the devices one replica of `args` uses.
 function featureConnector(feat, args, hwProfile, hwProfileId) {
   const override = hardwareKeyedValue(feat.hardware_overrides, hwProfile, hwProfileId)?.kv_connector;
-  const config = mergeObjects(structuredClone(feat.kv_connector), structuredClone(override));
+  const config = mergeObjects(structuredClone(feat.kv_connector), override);
   const devices = replicaDevicesPerNode(args, hwProfile);
   for (const [path, perDevice] of Object.entries(feat.replica_scaled || {})) {
     const keys = path.split(".");
