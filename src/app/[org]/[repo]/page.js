@@ -4,6 +4,7 @@ import { notFound, redirect } from "next/navigation";
 import { getAllRecipes, getAllRoutablePairs, findVariantRedirect, getRecipeByHfId } from "@/lib/recipes";
 import { omniOutputs, recipeHref, toBuilderRecipe } from "@/lib/recipe-utils";
 import { siteUrl } from "@/lib/site-url";
+import { changeUrl, recipeChanges } from "@/lib/changelog";
 import { loadStrategies } from "@/lib/strategies";
 import { loadTaxonomy } from "@/lib/taxonomy";
 import { resolveRecipePlatforms } from "@/lib/platforms";
@@ -204,6 +205,7 @@ export default async function RecipePage({ params, searchParams }) {
   const related = (recipe.meta.related_recipes || [])
     .map((s) => allRecipes.find((r) => r.hf_id === s || r.meta.slug === s))
     .filter(Boolean);
+  const changes = recipeChanges(recipe.hf_id);
 
   // JSON-LD @graph: TechArticle is the spec'd primary type (PROD-8), but
   // SoftwareApplication carries useful schema (softwareRequirements, sameAs
@@ -370,6 +372,21 @@ export default async function RecipePage({ params, searchParams }) {
               </span>
             ))}
           </span>
+        )}
+        {changes.length > 0 && (
+          <div className="basis-full mt-1">
+            Recent changes:
+            <ul className="mt-1 space-y-0.5">
+              {changes.slice(0, 5).map((e) => (
+                <li key={e.sha}>
+                  {e.date.slice(0, 10)}{" "}
+                  <a href={changeUrl(e)} className="hover:text-foreground transition-colors">
+                    {e.title}{e.pr && ` #${e.pr}`}
+                  </a>
+                </li>
+              ))}
+            </ul>
+          </div>
         )}
       </footer>
     </main>
