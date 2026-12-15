@@ -1083,8 +1083,12 @@ existing defaults.
   Decode-first proxy. Set `proxy.bind` to an address reachable from Decode for
   its callback. This proxy supports `--max-retries` and runs a single worker.
   A layerwise **Store** alone does not change the proxy. An optional `model_path` points to mounted
-  weights. Otherwise each role uses the variant's checkpoint. Use `unset_env`
-  to clear inherited environment variables.
+  weights. Otherwise each role uses the variant's checkpoint. `model_path` may
+  include `{model_id}` (the selected variant's full repository id) or
+  `{model_name}` (its last path component) so one preset can serve several
+  checkpoints from per-checkpoint directories, e.g.
+  `${MODEL_ROOT}/{model_name}`. Use `unset_env` to clear inherited environment
+  variables.
 - In each role, set `tp`, optional `pp` and `dcp`, and one `processes` entry
   per launch command. For example, Prefill processes `p0` through `p7` in a
   single DP8 service share one DP address and use `dp_start` 0 through 7.

@@ -204,3 +204,34 @@ for (const mode of ["fail", "signal"]) test("multi-worker node handles " + mode 
     }
   }
 });
+
+test("model_path placeholders resolve from the selected checkpoint", () => {
+  const preset = layout();
+  preset.pd_launch.model_path = "${MODEL_ROOT}/{model_name}";
+  validateAscendPoolLaunch(preset, { brand: "Huawei", gpu_count: 8 });
+  const result = renderAscendPoolLaunch({ preset, modelId: "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+    selectedConnector: "mooncake_ascend", proxy: { script: "proxy.py", display_name: "Proxy" },
+    build(role) {
+      const transfer = { kv_connector: "MooncakeConnectorV2", kv_role: role === "prefill" ? "kv_producer" : "kv_consumer" };
+      return { env: { MOONCAKE_CONFIG_PATH: "$MOONCAKE_CONFIG_PATH" }, argv: ["vllm", "serve", "id", "--kv-transfer-config", JSON.stringify(transfer)] };
+    },
+  });
+  assert.equal(result.pdLaunch.model_path, "${MODEL_ROOT}/DeepSeek-V4.1-Flash-1214");
+  assert.equal(result.prefill.processes[0].serve_argv[2], "${MODEL_ROOT}/DeepSeek-V4.1-Flash-1214");
+  assert.match(result.prefill.processes[0].command, /vllm serve "\$\{MODEL_ROOT\}"\/DeepSeek-V4\.1-Flash-1214/);
+  preset.pd_launch.model_path = "${MODEL_ROOT}/{model_id}";
+  const byId = renderAscendPoolLaunch({ preset, modelId: "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+    selectedConnector: "mooncake_ascend", proxy: { script: "proxy.py", display_name: "Proxy" },
+    build(role) {
+      const transfer = { kv_connector: "MooncakeConnectorV2", kv_role: role === "prefill" ? "kv_producer" : "kv_consumer" };
+      return { env: { MOONCAKE_CONFIG_PATH: "$MOONCAKE_CONFIG_PATH" }, argv: ["vllm", "serve", "id", "--kv-transfer-config", JSON.stringify(transfer)] };
+    },
+  });
+  assert.equal(byId.prefill.processes[0].serve_argv[2], "${MODEL_ROOT}/deepseek-ai/DeepSeek-V4.1-Flash-1214");
+  preset.pd_launch.model_path = "${MODEL_ROOT}/{variant}";
+  assert.throws(() => validateAscendPoolLaunch(preset, { brand: "Huawei", gpu_count: 8 }), /unknown placeholder \{variant\}/);
+  preset.pd_launch.model_path = "${MODEL_ROOT}/{model_name}";
+  assert.throws(() => renderAscendPoolLaunch({ preset, selectedConnector: "mooncake_ascend",
+    proxy: { script: "proxy.py", display_name: "Proxy" }, build: () => ({ env: { MOONCAKE_CONFIG_PATH: "$MOONCAKE_CONFIG_PATH" }, argv: ["vllm", "serve", "id", "--kv-transfer-config", "{}"] }) }),
+    /placeholders require a model id/);
+});
