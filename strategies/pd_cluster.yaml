@@ -18,7 +18,7 @@ hardware_match:
 # CUDA_VISIBLE_DEVICES is set per-rank when running one `vllm serve` per GPU
 # (data parallel); omit it if your launcher already pins GPUs.
 # The KV transfer wiring (--kv-transfer-config and its env) comes from the
-# selected entry of `connectors` below, emitted after each role's vllm_args.
+# selected entry of `connectors` below, with preset json_args edits applied last.
 prefill:
   vllm_args:
     - "--port"
@@ -50,7 +50,8 @@ decode:
 #                    is its default), bootstrap_port (listed after each
 #                    prefill endpoint), discovery_port (workers register via
 #                    --vllm-discovery-address instead of being listed)
-#   install        — extra pip steps (the vLLM images ship them)
+#   install        — extra pip steps (the vLLM images ship them); a
+#                    { nvidia, amd } map when the brands need different wheels
 #   docker         — host_network / extra runtime flags for the workers
 connectors:
   nixl:
@@ -76,9 +77,9 @@ connectors:
 
   mooncake:
     display_name: "Mooncake"
-    description: "Mooncake push transfer over RDMA: prefill writes KV into decode. The router queries each prefill's bootstrap server for its engines. Set WITH_NVIDIA_PEERMEM=0 on hosts without the nvidia-peermem module (GB200)."
+    description: "Mooncake push transfer over RDMA: prefill writes KV into decode. The router queries each prefill's bootstrap server for its engines. On NVIDIA hosts without the nvidia-peermem module (e.g. GB200), set WITH_NVIDIA_PEERMEM=0."
     docs: "https://docs.vllm.ai/en/latest/features/mooncake_connector_usage.html"
-    brands: [NVIDIA]
+    brands: [NVIDIA, AMD]
     prefill:
       config: { kv_connector: MooncakeConnector, kv_role: kv_producer, kv_load_failure_policy: fail }
       env:
@@ -87,9 +88,36 @@ connectors:
       config: { kv_connector: MooncakeConnector, kv_role: kv_consumer, kv_load_failure_policy: fail }
     router: { kv_connector: mooncake, bootstrap_port: 8998 }
     install:
-      - note: "Mooncake transfer engine on every prefill / decode node (CUDA 12: mooncake-transfer-engine)"
-        command: "uv pip install mooncake-transfer-engine-cuda13"
+      nvidia:
+        - note: "Mooncake transfer engine on every prefill / decode node (CUDA 12: mooncake-transfer-engine)"
+          command: "uv pip install mooncake-transfer-engine-cuda13"
+      amd:
+        - note: "Mooncake transfer engine on every prefill / decode node (the ROCm image ships it)"
+          command: "uv pip install mooncake-transfer-engine-rocm"
     docker: { host_network: true, flags: ["--ulimit", "memlock=-1"] }
+  mooncake_ascend:
+    display_name: "Mooncake (Ascend)"
+    description: "Ascend Mooncake KV transfer: V2 defaults, with implementation and settings overridable by model presets."
+    docs: "https://docs.vllm.ai/projects/ascend/en/latest/tutorials/features/pd_disaggregation_mooncake_multi_node.html"
+    brands: [Huawei]
+    routers: [ascend]
+    prefill:
+      config:
+        kv_connector: MooncakeConnectorV2
+        kv_role: kv_producer
+        kv_port: "36000"
+        kv_connector_extra_config:
+          prefill: { dp_size: "{prefill_dp_size}", tp_size: "{prefill_tp_size}", pp_size: "{prefill_pp_size}" }
+          decode: { dp_size: "{decode_dp_size}", tp_size: "{decode_tp_size}", pp_size: "{decode_pp_size}" }
+    decode:
+      config:
+        kv_connector: MooncakeConnectorV2
+        kv_role: kv_consumer
+        kv_port: "36100"
+        kv_connector_extra_config:
+          prefill: { dp_size: "{prefill_dp_size}", tp_size: "{prefill_tp_size}", pp_size: "{prefill_pp_size}" }
+          decode: { dp_size: "{decode_dp_size}", tp_size: "{decode_tp_size}", pp_size: "{decode_pp_size}" }
+    docker: { host_network: true }
   moriio:
     display_name: "MoRI-IO"
     description: "ROCm MoRI-IO transfer over RDMA. Workers register with the router (proxy_ip / proxy_ping_port), which discovers them instead of listing endpoints; WRITE mode by default, READ with read_mode."
@@ -119,6 +147,16 @@ parallel_flag: "--tensor-parallel-size"
 
 router:
   policy: round_robin
+
+ascend:
+  display_name: "Ascend Router"
+  description: "Ascend proxy with a TP/PP head endpoint or one external-DP endpoint per rank."
+  brands: [Huawei]
+  docs: "https://docs.vllm.ai/projects/ascend/en/latest/tutorials/features/pd_disaggregation_mooncake_multi_node.html"
+  data_parallel_lb: external
+  docker: { host_network: true }
+  script: "/vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py"
+  layerwise_script: "/vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_layerwise_server_example.py"
 
 # HTTP PD keeps native vLLM workers; registration supplies NIXL metadata.
 smg:

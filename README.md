@@ -127,6 +127,7 @@ Each recipe is a structured YAML file at `models/<hf_org>/<hf_repo>.yaml`, kept 
 ```mermaid
 flowchart LR
   vllm["vllm-project/vllm<br/>recipes/models/"] --> sync
+  metal["vllm-metal<br/>recipes/overlays/"] --> sync
   omni["vllm-project/vllm-omni<br/>recipes/models/"] --> sync
   ascend["vllm-ascend<br/>overlays/"] -.-> sync
   self["this repo<br/>taxonomy · strategies · kv_store"] --> assemble
@@ -138,6 +139,7 @@ flowchart LR
 | --- | --- | --- |
 | Model recipes served by vLLM | [`vllm-project/vllm` → `recipes/models/`](https://github.com/vllm-project/vllm/tree/main/recipes) | Owned by vLLM; a merge there reaches recipes.vllm.ai in about 30 minutes. Copies stay in this repo's `models/` until they are synced to vLLM and removed; they aren't rendered |
 | Omni recipes (image, video, audio generation) | [`vllm-project/vllm-omni` → `recipes/models/`](https://github.com/vllm-project/vllm-omni/tree/main/recipes/models) | Owned by vLLM-Omni, reaching recipes.vllm.ai the same way. Copies stay in this repo's `models/` until they are removed; they aren't rendered |
+| Apple Silicon variants | `vllm-project/vllm-metal` → `recipes/overlays/` | Metal adds variants to the original model pages; `featured.yaml` controls its own docs only |
 | Ascend NPU content | [`vllm-project/vllm-ascend` → `recipes/overlays/`](https://github.com/vllm-project/vllm-ascend/tree/main/recipes/overlays) | Owned by vLLM Ascend; merged into the vLLM recipes, whose source rejects Huawei hardware |
 | Schema, hardware profiles, serving strategies, KV-store deployments, platforms | This repo (`taxonomy.yaml`, `strategies/`, `kv_store/`, `platforms.yaml`) | Owned here |
 | Command synthesis, site, JSON API | This repo (`src/`, `scripts/`) | Owned here |
@@ -154,6 +156,7 @@ How the pieces fit:
   3. Commits the lock, which redeploys the site.
 
   If validation fails, the lock stays on the last good commit, so the site keeps serving the previous content, and a `sources-bump-failed` issue is opened. There is one issue per failure, not one per run, and it closes itself on the next successful run.
+- **Hiding recipes.** A recipe stays off the site while its Hugging Face ID is listed in the deployment's `RECIPES_HIDDEN` environment variable (`org/repo,org/repo`). It is read at build time: remove the ID and redeploy to show the recipe. A deployment that doesn't set the variable renders every recipe.
 - **Provenance.** Every recipe page links "Edit recipe" to the repository that owns the file. Every recipe JSON carries a `source` field (repo, commit, path) for tracing a command back to its YAML.
 
 ## Contributing

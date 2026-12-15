@@ -3,18 +3,20 @@
 // marked authoritative; the guide comes last as background, since its
 // hand-written examples may target another configuration.
 
-import { hardwareInstall, hwPipOverride, isFeatureSupportedOnHardware } from "./command-synthesis.js";
+import { maxVersion, hardwareInstall, hwPipOverride, isFeatureSupportedOnHardware, isPipInstallAvailable, pdPoolModes, resolveInstall } from "./command-synthesis.js";
 import { whenMatches } from "./recipe-context.js";
+import { pdNodeHost } from "./pd-instances.js";
 import { SELECTION_PARAMS, defaultFeaturesFor, synthesizeInstall } from "./recipe-render.js";
+import { envToExports } from "./env-format.js";
+import { formatInstanceTopology } from "./instance-topology.js";
+import { poolConfigView, poolProcessDescription, poolLaunchGroups } from "./pool-stage-view.js";
 
 const fence = (code, lang = "bash") => {
   const ticks = /```/.test(code) ? "````" : "```";
   return `${ticks}${lang}\n${code.trimEnd()}\n${ticks}`;
 };
 
-const envExports = (env) => Object.entries(env || {}).map(([k, v]) => `export ${k}=${v}`).join("\n");
-
-const withEnv = (env, command) => [envExports(env), command].filter(Boolean).join("\n");
+const withEnv = (env, command, quoteEnv = false) => [envToExports(env, quoteEnv), command].filter(Boolean).join("\n");
 
 function labelVariant(recipe, key) {
   const v = recipe.variants?.[key] || {};
@@ -32,6 +34,7 @@ function configLine(recipe, resolved, strategies) {
   if (!resolved.omni) {
     parts.push(`strategy \`${selection.strategy}\` (${strategies[selection.strategy]?.display_name || selection.strategy})`);
     if (rendering?.deploy_type === "multi_node" || rendering?.deploy_type === "kv_store_lb") parts.push(`${rendering.node_count} node${rendering.node_count === 1 ? "" : "s"}${rendering.deploy_type === "kv_store_lb" ? " per instance" : ""}`);
+    if (rendering?.prefill?.instances || rendering?.decode?.instances) parts.push(`${rendering.node_count} nodes total`);
   }
   parts.push(`variant \`${selection.variant}\` (${labelVariant(recipe, selection.variant)})`);
   if (selection.task) parts.push(`task \`${selection.task}\``);
@@ -47,6 +50,8 @@ function configLine(recipe, resolved, strategies) {
 
 function serveSection(r) {
   const out = [];
+  if (r.instance_topology) out.push(formatInstanceTopology(r.instance_topology), "");
+  else if (r.pcp > 1) out.push(`Tensor parallel size ${r.tp} · Prefill context parallel size ${r.pcp}.`, "");
   const dockerNote = (cmd) => cmd ? ["", "Docker equivalent:", "", fence(cmd)] : [];
   if (r.deploy_type === "multi_node") {
     const workers = r.worker_commands || [r.worker_command];
@@ -57,8 +62,42 @@ function serveSection(r) {
     return out;
   }
   if (r.deploy_type === "pd_cluster") {
+    if (r.pd_launch) {
+      const { container, config = [], service = [] } = r.pd_launch.steps || {};
+      const containers = (container?.hosts || []).filter((host) => host.command);
+      if (r.pd_launch.pool_mode) out.push(r.pd_launch.pool_mode === "new"
+        ? "Prepare the configuration files for the selected Memcache deployment."
+        : "Connect to the existing Memcache pool using its approved LocalService files and running endpoints.", "");
+      out.push(containers.length
+        ? "Start one container on each host. The remaining steps run inside those containers, in a separate shell for each process."
+        : "Use a separate shell for each process in the prepared containers.");
+      for (const host of containers) out.push("", `### Container on ${host.host} (on the host)`, "", fence(host.command));
+      for (const step of config) {
+        const view = poolConfigView(step);
+        out.push("", `### Pool config: ${step.label} on ${step.host}`, "",
+          ...(step.warning ? [`**${step.warning}**`, ""] : []),
+          view.description, "", fence(view.text, view.language));
+        if (step.memcache_template) out.push("", `<details><summary>${view.helper} (optional)</summary>`,
+          "", fence(step.command), "", "</details>");
+      }
+      for (const step of service) out.push("", `### ${step.label} on ${step.host}`, "",
+        ...(step.description ? [step.description, ""] : []), fence(step.command));
+      for (const { processes, hint, waits } of poolLaunchGroups(r.pd_launch, r.prefill, r.decode, r.router)) {
+        for (const p of processes) {
+          const label = p.role === "proxy" ? (r.router.label || "Router")
+            : (p.role === "prefill" ? "Prefill" : "Decode") + (p.id === p.host ? "" : " · " + p.id);
+          out.push("", `### ${label} on ${p.host}`, "");
+          if (p === processes[0] && hint) out.push(hint, "");
+          if (p.devices) out.push(poolProcessDescription(p), "");
+          out.push(fence(p.command));
+        }
+        for (const wait of waits) out.push("", wait);
+      }
+      return out;
+    }
     const mc = r.mooncake;
     out.push(`Disaggregated prefill/decode${r.pd_connector ? ` (KV transfer: \`${r.pd_connector}\`)` : ""}. ${mc || r.infra ? "Start in this order" : "Start both pools, then the router"}.`);
+    if (r.shared_node) out.push("", "Run Prefill and Decode in separate shells on the same host, `$PD_WORKER_HOST`.");
     const step = (title, description, command) => {
       out.push("", `### ${title}`, "");
       if (description) out.push(description, "");
@@ -78,18 +117,39 @@ function serveSection(r) {
     for (const role of ["prefill", "decode"]) {
       const p = r[role];
       if (!p?.command) continue;
-      const nodes = p.nodes ?? 1;
-      const scope = nodes > 1
-        ? ` — pool spans ${nodes} nodes; this is node ${p.currentNode ?? 0}'s command (add \`${role}_rank=<n>\` to the query for another)`
-        : "";
-      out.push("", `### ${role === "prefill" ? "Prefill" : "Decode"}${scope}`, "", fence(withEnv(p.env, p.command)));
+      out.push("", `### ${role === "prefill" ? "Prefill" : "Decode"}`, "", r.shared_node
+        ? `Local devices: ${p.devices.join(", ")}.`
+        : "Run each command on its named node. Ranks differ; do not repeat one command on every node.");
+      if (!r.shared_node && p.devices) out.push("", `Devices on each ${role} node: ${p.devices.join(", ")}.`);
+      if (p.instance_topology) {
+        out.push("", `${formatInstanceTopology(p.instance_topology)} · ${p.instance_topology.nodesPerReplica} node(s) per replica.`);
+      } else if (r.prefill.pcp > 1) {
+        const ranks = p.parallelism === "dep" ? ` (${p.dpLocal} local ranks per node)` : "";
+        out.push("", `TP ${p.tp}${p.pp > 1 ? ` · PP ${p.pp}` : ""} · PCP ${p.pcp} · DP ${p.dpSize}${ranks}.`);
+      }
+      const groups = p.instances ?? [{ instance_index: 0, node_commands: p.node_commands || [{ ...p, node_rank: p.currentNode ?? 0 }] }];
+      for (const group of groups) {
+        if (p.instances) {
+          const id = group.engine_id == null ? "" : ` · engine_id ${JSON.stringify(group.engine_id)}`;
+          out.push("", `#### Instance ${group.instance_index + 1}${id}`);
+        }
+        for (const node of group.node_commands) {
+          if (!r.shared_node) {
+            const host = pdNodeHost(role, { nodes: p.nodes, currentInstance: group.instance_index }, node.node_rank);
+            out.push("", `${p.instances ? "#####" : "####"} ${host} (node rank ${node.node_rank})`);
+          }
+          out.push("", fence(withEnv(node.env, node.command, !!(r.prefill.instances || r.decode.instances))), ...dockerNote(node.docker_command));
+        }
+      }
     }
+    const defaultPort = r.router?.port === undefined ? "" : 'export ROUTER_PORT="${ROUTER_PORT:-' + r.router.port + '}"\n';
     if (r.router?.command) {
       out.push("", `### ${r.router.label || "Router"}`, "");
       if (r.router.install && !(r.orchestrator_install || []).some((i) => i.command === r.router.install)) out.push(fence(r.router.install), "");
-      out.push(fence(withEnv(r.router.env, r.router.command)));
+      const command = withEnv(r.router.env, r.router.command);
+      out.push(fence(defaultPort + command));
     }
-    if (r.registration) step(r.registration.label || "Register workers", r.registration.description, r.registration.command);
+    if (r.registration) step(r.registration.label || "Register workers", r.registration.description, defaultPort + r.registration.command);
     return out;
   }
   if (r.deploy_type === "kv_store_lb") {
@@ -109,7 +169,7 @@ function serveSection(r) {
     if (r.router?.command && (r.instances ?? 1) > 1) out.push("", `### ${step++}. Router`, "", fence(r.router.command));
     return out;
   }
-  out.push(fence([envExports(r.env), r.setup, r.command].filter(Boolean).join("\n")));
+  out.push(fence(r.single_engine_pool ? r.command : [envToExports(r.env), r.setup, r.command].filter(Boolean).join("\n")));
   for (const c of r.companions || []) {
     out.push("", `### ${c.label}${c.after ? " (start after vLLM)" : ""}`, "");
     if (c.description) out.push(c.description, "");
@@ -119,22 +179,31 @@ function serveSection(r) {
   return out;
 }
 
-function installSection(recipe, resolved) {
+function installSection(recipe, resolved, taxonomy) {
   const { hwProfile, rendering, selection } = resolved;
+  const variant = recipe.variants?.[selection?.variant] || {};
   const out = [];
-  const min = recipe.model?.min_vllm_version;
-  const hwInstall = hardwareInstall(recipe, recipe.variants?.[selection?.variant], hwProfile, selection?.hardware);
+  const min = maxVersion(recipe.model?.min_vllm_version, variant.min_vllm_version);
+  const nightly = variant.nightly_required || recipe.model?.nightly_required;
+  const hwInstall = hardwareInstall(recipe, variant, hwProfile, selection?.hardware);
   const hwPip = hwPipOverride(hwInstall);
+  const hub = taxonomy?.model_hubs?.[rendering?.hub];
+  if (hub && rendering.hub !== "huggingface" && rendering.checkpoint_url) {
+    out.push(`Checkpoint: [${hub.label}](${rendering.checkpoint_url}).`, "");
+    if (hub.note) out.push(hub.note, "");
+  }
   if (hwPip) {
     // This hardware's own install: the recipe's vLLM floor describes the stock one.
     if (hwPip.note) out.push(hwPip.note, "");
     out.push(fence(hwPip.command), "");
-  } else if (min) out.push(`Requires vLLM >= ${min}${recipe.model?.nightly_required && hwInstall?.pip !== false ? " (not released yet — nightly wheel)" : ""}.`, "");
-  const install = synthesizeInstall(recipe);
-  if (!hwPip && hwProfile.brand === "NVIDIA" && install?.pip && hwInstall?.pip !== false) {
+  } else if (rendering?.docker_vllm_version) out.push(`Docker build: vLLM ${rendering.docker_vllm_version}.`, "");
+  else if (min) out.push(`Requires vLLM >= ${min}${nightly && hwInstall?.pip !== false ? " (not released yet — nightly wheel)" : ""}.`, "");
+  const install = synthesizeInstall(recipe, variant);
+  if (!hwPip && (hwProfile.brand === "NVIDIA" || resolveInstall(recipe, variant).pip?.command) && install?.pip && isPipInstallAvailable(recipe, variant, hwProfile, selection?.hardware)) {
     if (install.pip.note) out.push(install.pip.note, "");
     out.push(fence(install.pip.command), "");
   }
+  if (rendering?.hub_install) out.push(`${rendering.hub_install.note} (pip):`, "", fence(rendering.hub_install.command), "");
   if (rendering?.docker_image) {
     if (hwInstall?.docker?.note) out.push(hwInstall.docker.note, "");
     out.push(`Docker image: \`${rendering.docker_image}\``, "");
@@ -231,6 +300,36 @@ function presetOptions(recipe, strategies) {
   ];
 }
 
+function pdOptions(recipe, resolved, strategies) {
+  if (!resolved.options.strategies.includes("pd_cluster")) return [];
+  if (resolved.rendering?.pd_launch) return [
+    "- This pool preset fixes the physical hosts, devices, role sizes, Ascend proxy, and transfer connector.",
+    ...(resolved.rendering.pd_launch.can_create_pool ? ["- `pool_mode=existing` checks an existing Memcache pool. `pool_mode=new` prepares fresh configurations for the selected deployment."] : []),
+    "- `prefill_rank` and `decode_rank` select the displayed role node. `node_commands[]` includes all hosts and their processes.",
+  ];
+  const pd = strategies.pd_cluster;
+  const routers = ["vllm", ...["dynamo", "smg", "ascend"].filter((key) => pd?.[key])];
+  const values = (keys) => keys.map((key) => `\`${key}\``).join(", ");
+  const hasInstances = resolved.rendering?.prefill?.instances || resolved.rendering?.decode?.instances;
+  return [
+    resolved.rendering?.shared_node
+      ? "- This preset fixes both pools to one shared node, with node rank zero for each role."
+      : hasInstances ? "- `prefill_nodes`, `decode_nodes`: dedicated nodes per instance in each role."
+      : "- `prefill_nodes`, `decode_nodes`: dedicated node counts for each pool under `strategy=pd_cluster`.",
+    `- \`prefill_mode\`, \`decode_mode\`: ${values(pdPoolModes(recipe))}.`,
+    ...(hasInstances ? [
+      "- `prefill_instance`, `decode_instance`: zero-based instance index in the preset's role list. `instances[].node_commands[]` includes every instance and node.",
+      "- `prefill_rank`, `decode_rank`: zero-based node index within the selected instance. `node_commands[]` includes that instance's nodes.",
+    ] : ["- `prefill_rank`, `decode_rank`: zero-based node indices (`0` to the pool's node count minus one). These select the singular command; `node_commands[]` always includes every node."]),
+    ...(hasInstances ? [
+      `- This preset uses \`pd_router=${resolved.rendering.pd_router}\` and \`pd_connector=${resolved.rendering.pd_connector}\` for its instance lists.`,
+    ] : [
+      `- \`pd_router\`: ${values(routers)}. Hardware and pool compatibility applies.`,
+      `- \`pd_connector\`: ${values(Object.keys(pd?.connectors || {}))}. Select independently of the router; catalog hardware/router compatibility still applies.`,
+    ]),
+  ];
+}
+
 function presetSection(recipe, rendering, strategies, origin) {
   const key = rendering?.preset;
   const p = key && recipe.presets?.[key];
@@ -276,6 +375,8 @@ function presetSection(recipe, rendering, strategies, origin) {
 // resolved: resolveSelection's result; urls: { page, md, json } (absolute).
 export function selectionMarkdown(recipe, resolved, { strategies, taxonomy, urls }) {
   const { rendering, options, selection } = resolved;
+  const pool = rendering?.pd_launch || rendering?.single_engine_pool;
+  const poolSetupUrl = pool?.setup_url || taxonomy.kv_offload?.[rendering?.kv_offload]?.docs_url;
   const hardwareProfiles = taxonomy.hardware_profiles || {};
   const origin = new URL(urls.page).origin;
   const defaultFeatures = defaultFeaturesFor(recipe, selection.hardware, selection.variant);
@@ -287,7 +388,10 @@ export function selectionMarkdown(recipe, resolved, { strategies, taxonomy, urls
     `Configuration: ${configLine(recipe, resolved, strategies)}`,
     "",
     ...(selection.adjusted?.length ? [
-      ...selection.adjusted.map((a) => `> **Note:** requested \`${a.param}=${a.requested}\` is ${a.reason}; rendered \`${a.used}\` instead.`),
+      ...selection.adjusted.map(({ param, requested, reason, used }) => {
+        const replacement = used == null ? "." : `; rendered \`${used}\` instead.`;
+        return `> **Note:** requested \`${param}=${requested}\` is ${reason}${replacement}`;
+      }),
       "",
     ] : []),
     `- Interactive page: ${urls.page}`,
@@ -304,11 +408,16 @@ export function selectionMarkdown(recipe, resolved, { strategies, taxonomy, urls
     options.strategies.length ? `- \`strategy\`: ${options.strategies.map((s) => `\`${s}\``).join(", ")} (multi-node strategies also need \`nodes=<n>\`)` : null,
     options.tasks?.length ? `- \`task\`: ${options.tasks.map((t) => `\`${t}\``).join(", ")}` : null,
     options.features.length ? `- \`features\`: comma-separated list of ${options.features.map((f) => `\`${f}\``).join(", ")} (default: ${defaultFeatures.map((f) => `\`${f}\``).join(", ") || "none"}). Use \`features=none\` to turn them all off.` : null,
+    ...pdOptions(recipe, resolved, strategies),
     ...presetOptions(recipe, strategies),
     "",
     "## Install",
     "",
-    ...installSection(recipe, resolved),
+    ...(pool ? [rendering.pd_launch?.steps?.container?.hosts?.some((host) => host.command)
+      ? "Start the container on each host as shown under Serve, then continue with the pool configuration and service."
+      : "Run the serve command in the prepared container" + (rendering.docker_image ? " using `" + rendering.docker_image + "`" : "") + ".",
+      ...(poolSetupUrl ? ["", "[Pool setup guide](<" + poolSetupUrl + ">)"] : []), ""] :
+      installSection(recipe, resolved, taxonomy)),
     "## Serve",
     "",
   ].filter((l) => l !== null);
@@ -319,6 +428,13 @@ export function selectionMarkdown(recipe, resolved, { strategies, taxonomy, urls
     lines.push("vLLM-Omni recipe — the generation endpoints and request examples are in the guide below.", "", fence(withEnv(rendering.env, rendering.command)), "");
   } else {
     lines.push(...serveSection(rendering), "");
+    if (rendering.clients) {
+      lines.push(
+        "## Verify", "", fence(rendering.clients.verify_command), "",
+        "## Benchmark", "", fence(rendering.clients.benchmark_command), "",
+        rendering.pd_launch ? "Run these clients on the proxy host (" + rendering.router.host + ") or bind its address in the interactive page for a remote client." : "These clients use the default target for this deployment. Host and port saved in the interactive page's Endpoints controls are local to that browser and are not carried by shared Markdown/JSON links.", "",
+      );
+    }
   }
   lines.push(...presetSection(recipe, rendering, strategies, origin));
 
@@ -348,6 +464,27 @@ export function selectionMarkdown(recipe, resolved, { strategies, taxonomy, urls
     );
   }
   return lines.join("\n");
+}
+
+export function recipeAgentPrompt({ hfId, summary, markdownUrl, pooled }) {
+  const steps = pooled
+    ? 'Fetch the recipe. Follow the steps under "Serve" in order, using the host or container specified for each step.'
+    : 'Fetch it, check that the GPUs here match that configuration, then run the commands under "Install" and "Serve".';
+  return [
+    `Deploy ${hfId} with vLLM${pooled ? "" : " on this machine"}, following this recipe${summary ? ` (rendered for ${summary})` : ""}:`,
+    markdownUrl,
+    "",
+    `${steps} If the hardware differs, change the URL's query string (the recipe lists the options under "Other configurations") and fetch it again.`,
+  ].join("\n");
+}
+
+// The builder omits the guide from its initial payload. Fetch it only on copy,
+// keeping site-specific inputs in the locally resolved commands.
+export async function copySelectionMarkdown(recipe, resolved, options) {
+  const response = await fetch(`/${recipe.hf_id}.json`);
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  const { guide } = await response.json();
+  return selectionMarkdown({ ...recipe, guide }, resolved, options);
 }
 
 // The `.md` / `.json` twin of a page URL: same path + extension, same query

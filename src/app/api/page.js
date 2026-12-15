@@ -27,7 +27,7 @@ ${page}.md${q}      ← that configuration as Markdown
 ${page}.json${q}    ← that configuration as JSON
 \`\`\`
 
-Adding the extension to the end of the whole URL (\`…&strategy=single_node_dep.md\`) works too. The **Copy page** menu on every recipe page links both forms for the current selection.
+Adding the extension to the end of the whole URL (\`…&strategy=single_node_dep.md\`) works too. The **Copy page** menu on every recipe page links both forms for the current selection. An assistant fetching a recipe page URL for its user (ChatGPT-User, Claude-User, Perplexity-User, MistralAI-User), or any request sending \`Accept: text/markdown\`, gets the Markdown form for that URL's query directly.
 
 - **Markdown** leads with the rendered command (marked authoritative), then the notes and known issues that apply to this configuration, the tuned preset in effect, and the guide as background — the form to hand to an AI assistant.
 - **JSON** has the same shape as the static per-hardware renderings below, plus \`selection\` (what was rendered), \`page_url\` and \`markdown_url\`.
@@ -52,10 +52,33 @@ The same ones the page URL uses. Values the recipe can't run fall back to its de
 | \`nodes\` | Node count for a multi-node strategy (nodes per instance under Mooncake) |
 | \`features\` | Comma-separated feature keys to turn on (\`tool_calling,reasoning\`, …). Use \`features=none\` to turn them all off. Omit it to use the recipe defaults. |
 | \`preset\`, \`point\` | A tuned preset and its operating point; \`preset=baseline\` drops a default preset |
+| \`pool_mode\` | Ascend Memcache pool steps: \`existing\` checks the running pool (default); \`new\` prepares fresh files when the preset supplies configurations for the selected deployment |
 | \`kv_offload\` | A KV offload option (\`simple\`, \`lmcache\`, … — \`kv_offload\` in the [taxonomy](${siteUrl}/taxonomy.json)) or a Mooncake topology (\`kv_store_distributed_mooncake\`, \`kv_store_centralized_mooncake\`) |
 | \`prefill_nodes\`, \`decode_nodes\`, \`prefill_mode\`, \`decode_mode\`, \`pd_router\`, \`pd_connector\` | Prefill/decode disaggregation (\`strategy=pd_cluster\`) |
+| \`prefill_instance\`, \`decode_instance\` | Zero-based service index for a preset with independent PD instances |
+| \`prefill_rank\`, \`decode_rank\` | Zero-based node index within the selected Prefill or Decode instance |
 
 Each recipe's Markdown lists the values it accepts under **Other configurations**.
+
+Select the PD router and KV connector independently, subject to catalog compatibility.
+For Ascend, \`pd_router=ascend\` selects Ascend Router; \`pd_connector=mooncake_ascend\`
+selects Mooncake (Ascend). Each choice requires Ascend hardware, PD disaggregation
+and an active model preset that explicitly declares it in \`select\`.
+The catalog defaults to \`MooncakeConnectorV2\` with pool-size placeholders.
+Recipes can override the implementation and settings through existing named preset
+\`json_args\` edits, including when KV offload is composed; there is no name allowlist.
+
+For a PD role without an instance list, \`node_commands[]\` covers every node in that role.
+Each entry includes \`node_rank\`, \`command\`, \`argv\`, \`env\`, and Docker equivalents. Run each on its named node;
+the singular role \`command\` remains the node selected by \`prefill_rank\` / \`decode_rank\`.
+A PD rendering with \`shared_node: true\` uses one physical host (\`node_count: 1\`).
+Run both role commands on \`$PD_WORKER_HOST\`. Each role's \`devices\` array lists
+its local devices, and each role has one entry in \`node_commands[]\` at rank zero.
+A dedicated role can also publish a \`devices\` array when its preset selects
+specific devices. The IDs apply in order on every node in that role's pool.
+For a role declaring independent instances,
+\`instances[].node_commands[]\` contains all launches for that role, while role-level \`node_commands[]\`
+contains the selected instance's launches.
 
 ## Static files
 

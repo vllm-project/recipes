@@ -8,6 +8,9 @@
 // Cross-field rules (mode references, hardware semantics, frontends) stay in
 // the build script's validators. SCHEMA.md documents every field.
 
+import { CLIENT_ENDPOINT_PATTERN, CLIENT_RESERVED_BENCHMARK_ARG_PATTERN } from "./recipe-clients.js";
+import { supportsAscendUb } from "./command-synthesis.js";
+
 const strings = { type: "array", items: { type: "string" } };
 const envValue = { type: ["string", "number", "boolean"] };
 const envMap = {
@@ -90,12 +93,38 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
     companion: obj({ label: { type: "string" }, description: { type: "string" }, command: { type: "string" } }, { required: ["label", "command"] }),
   }, { required: ["description"] });
 
+  const installTab = { anyOf: [{ type: "boolean" }, { type: "null" }, obj({ command: { type: "string" }, note: { type: "string" } })] };
+  const install = obj({ pip: installTab, docker: installTab });
+
+  // Docker IPC opt-in is read from an exact NPU profile of the selected variant.
+  const npuIpcOverrides = {
+    properties: Object.fromEntries(profileIds.filter((id) => profiles[id].generation === "npu").map((id) => [id, true])),
+    additionalProperties: { properties: { docker_ipc: false } },
+  };
+  const ubOverrides = {
+    properties: Object.fromEntries(profileIds.filter(supportsAscendUb).map((id) => [id, true])),
+    additionalProperties: { properties: { docker_ub: false } },
+  };
+
+  // Synthesis reads these only from the selected GPU's own entry, never from a
+  // generation, brand, arch or `default` key, where they would be ignored.
+  const exactOnlyOverrides = {
+    properties: Object.fromEntries(profileIds.map((id) => [id, true])),
+    additionalProperties: { properties: { vram_minimum_gb: false, docker_shm_size: false } },
+  };
+
+  const dockerImage = { anyOf: [{ type: "string" }, { type: "object", additionalProperties: { type: "string" }, not: { required: ["ppu"] } }] };
   const variant = obj({
     precision: { type: "string", description: "bf16 | fp16 | fp8 | int8 | awq | gptq | int4 | nvfp4 | fp4 | mxfp4 | mxfp8 | …" },
     vram_minimum_gb: { type: "number", minimum: 0 },
     description: { type: "string" },
     label: { type: "string" },
     model_id: { type: "string", pattern: "^[^/\\s]+/[^/\\s]+$" },
+    hub: { enum: Object.keys(taxonomy?.model_hubs || {}) },
+    base_args: strings,
+    install,
+    supported_features: strings,
+    supported_frontends: { type: "array", items: { enum: frontends } },
     extra_args: strings,
     extra_env: envMap,
     docker_image: { type: "string" },
@@ -105,31 +134,57 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
     supported_hardware: { type: "array", items: { anyOf: [gpuId, { pattern: `^arch:(${archs.join("|")})$` }] } },
     precision_hardware: obj({ brand: { enum: brands }, generation: { enum: generations } }),
     default_modes: { type: "object", additionalProperties: { type: "string" } },
-    // Generation keys carry extra_args/extra_env; exact GPU ids may also pin an
-    // image, a GPU-resident VRAM budget, or state the install paths: hide pip or
-    // Docker, or give this GPU its own pip command.
-    hardware_overrides: keyed(hwKey, extraArgsEnv({
-      vram_minimum_gb: { type: "number", minimum: 0 },
-      docker_image: { type: "string" },
-      docker_serve_command: { type: "string" },
-      install: obj({
-        pip: { anyOf: [{ type: "boolean" }, obj({ command: { type: "string" }, note: { type: "string" } }, { required: ["command"] })] },
-        docker: { type: "boolean" },
+    // Generation and exact GPU keys can both set args, env, and Docker or
+    // install overrides. A Docker version belongs beside its image pin.
+    hardware_overrides: {
+      ...keyed(hwKey, {
+        ...extraArgsEnv({
+          vram_minimum_gb: { type: "number", minimum: 0 },
+          docker_image: { type: "string" },
+          docker_ipc: { const: "host" },
+          docker_ub: { const: true },
+          docker_shm_size: { type: "string", pattern: "^[0-9]+(?:\\.[0-9]+)?[bkmgBKMG]?$" },
+          docker_serve_command: { type: "string" },
+          docker_entrypoint: { type: "string", pattern: "^\\S+$", description: "Single executable passed as docker run --entrypoint; docker_serve_command supplies its CMD prefix." },
+          docker_run: obj({
+            detach: { type: "boolean" },
+          }),
+          install: obj({
+            pip: { anyOf: [{ type: "boolean" }, obj({ command: { type: "string" }, note: { type: "string" } }, { required: ["command"] })] },
+            docker: { anyOf: [{ type: "boolean" }, obj({ note: { type: "string" }, vllm_version: { type: "string", pattern: "^[0-9]+\\.[0-9]+\\.[0-9]+$" } })] },
+          }),
+        }),
+        if: {
+          required: ["install"],
+          properties: {
+            install: {
+              required: ["docker"],
+              properties: { docker: { type: "object", required: ["vllm_version"] } },
+            },
+          },
+        },
+        then: { required: ["docker_image"], properties: { docker_image: { minLength: 1 } } },
       }),
-    })),
+      allOf: [npuIpcOverrides, exactOnlyOverrides, ubOverrides],
+    },
   }, { required: ["precision", "vram_minimum_gb"] });
 
-  const installTab = { anyOf: [{ type: "boolean" }, { type: "null" }, obj({ command: { type: "string" }, note: { type: "string" } })] };
-
   const pdMode = { enum: ["tp", "tep", "dep"] };
+  const pdDpLb = { enum: ["internal", "external"] };
   const pdRole = obj({
     nodes: intOrHwMap,
     parallelism: { anyOf: [pdMode, keyed(hwKey, pdMode)] },
-    tp: { type: "integer", minimum: 1 },
+    // Explicit DP on vLLM or Ascend Router, or inferred DEP on Ascend Router.
+    data_parallel_lb: { anyOf: [pdDpLb, keyed(hwKey, pdDpLb)] },
+    dp: intOrHwMap,
+    tp: intOrHwMap,
+    pp: intOrHwMap,
+    pcp: intOrHwMap,
     vllm_args: strings,
     env: envMap,
     parallel_flag: { type: "string" },
-    hardware_overrides: keyed(hwKey, extraArgsEnv()),
+    // Read only for the selected GPU's own id (presets mount here too).
+    hardware_overrides: keyed(gpuId, extraArgsEnv()),
   });
 
   const strategyOverride = obj({
@@ -174,6 +229,9 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
     type: "object",
     required: ["meta", "model", "variants", "compatible_strategies", "guide"],
     additionalProperties: false,
+    // Omni already owns its task-specific request/benchmark declarations.
+    if: { properties: { meta: { properties: { tasks: { contains: { const: "omni" } } } } } },
+    then: { not: { required: ["client"] } },
     properties: {
       meta: obj({
         title: { type: "string" },
@@ -203,9 +261,9 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
           base_args: strings,
           base_env: envMap,
           default_frontend: { enum: frontends },
-          docker_image: { anyOf: [{ type: "string" }, { type: "object", additionalProperties: { type: "string" } }] },
+          docker_image: dockerImage,
           docker_source: obj({ mount_path: { type: "string" } }),
-          install: obj({ pip: installTab, docker: installTab }),
+          install,
           nightly_required: { type: "boolean" },
           flashinfer_autotune: { type: "boolean" },
           smg_grpc: obj({ reasoning_parser: { type: "string" }, tool_call_parser: { type: "string" } }),
@@ -214,6 +272,21 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
         // `<frontend>_frontend: unsupported` opts a non-default frontend out.
         patternProperties: { [`^(${frontends.join("|")})_frontend$`]: { const: "unsupported" } },
       },
+
+      client: obj({
+        endpoint: { type: "string", pattern: CLIENT_ENDPOINT_PATTERN },
+        request_body: {
+          type: "object",
+          minProperties: 1,
+          propertyNames: { not: { const: "model" } },
+          additionalProperties: true,
+        },
+        benchmark: obj({
+          backend: { type: "string", minLength: 1 },
+          dataset_name: { type: "string", minLength: 1 },
+          args: { type: "array", items: { type: "string", not: { pattern: CLIENT_RESERVED_BENCHMARK_ARG_PATTERN } } },
+        }, { required: ["backend", "dataset_name"] }),
+      }, { required: ["endpoint", "request_body", "benchmark"] }),
 
       dependencies: {
         type: "array",
@@ -249,17 +322,87 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
       hardware_overrides: keyed(hwKey, extraArgsEnv({ install_note: { type: "string" } })),
       // looked up by exact profile id
       hardware_notes: keyed(gpuId, obj({ title: { type: "string" }, body: { type: "string" }, link: obj({ href: { type: "string" }, label: { type: "string" } }) }, { required: ["body"] })),
-      strategy_overrides: keyed(strategyId, strategyOverride),
+      strategy_overrides: {
+        ...keyed(strategyId, strategyOverride),
+        properties: Object.fromEntries(["single_node_tp", "multi_node_tp"].map((id) => [
+          id, obj({ ...strategyOverride.properties, pcp: intOrHwMap }),
+        ])),
+      },
       // Tuned presets (recipe-presets.js): a named delta for one exact GPU,
       // optionally one strategy. Keys are lowercase ids; `baseline` is reserved.
       presets: (() => {
         const jsonArgs = keyed({ pattern: "^--" }, { type: "object" }, "edits to JSON-valued flags: keys to set, null deletes");
         const delta = { args: strings, env: envMap, remove_args: { type: "array", items: { type: "string", pattern: "^--" } }, json_args: jsonArgs };
-        const role = obj({ ...delta, nodes: { type: "integer", minimum: 1 }, parallelism: pdMode });
+        const id = { type: "string", pattern: "^[a-z][a-z0-9_]*$" };
+        const ids = { type: "array", minItems: 1, uniqueItems: true, items: id };
+        const port = { type: "integer", minimum: 1, maximum: 65535 };
+        const poolProcess = obj({
+          id, host: id,
+          group: id, node_rank: { type: "integer", minimum: 0 }, headless: { type: "boolean" },
+          args: strings, env: envMap,
+          devices: { type: "array", minItems: 1, uniqueItems: true, items: { type: "integer", minimum: 0 } },
+          dp_start: { type: "integer", minimum: 0 }, local_dp: { type: "integer", minimum: 1 },
+          http_port: port, kv_port: { anyOf: [port, { type: "string", pattern: "^[0-9]{1,5}$" }] },
+          http_ports: { type: "array", minItems: 1, uniqueItems: true, items: port },
+          lookup_id: { anyOf: [{ type: "integer", minimum: 0 }, { type: "string", pattern: "^[A-Za-z0-9_.-]+$" }] },
+        }, { required: ["id", "host", "devices", "dp_start", "local_dp"] });
+        const stage = obj({
+          start: ids,
+          wait: { anyOf: [
+            { const: "http_ready" },
+            obj({ http_ready: ids }, { required: ["http_ready"] }),
+            obj({ process: id, log_contains: { type: "string", minLength: 1 } }, { required: ["process", "log_contains"] }),
+          ] },
+        });
+        // Pool step ids may contain hyphens; host ids may not.
+        const stepId = { type: "string", pattern: "^[a-z][a-z0-9_-]*$" };
+        const pdLaunch = obj({
+          hosts: ids,
+          setup_url: { type: "string", pattern: "^https://[^\\s<>]+$", description: "Pool prerequisites in the model's deployment guide" },
+          memcache_storage: { enum: ["ssd", "dram"] },
+          memcache_client_only: { type: "boolean", description: "Require zero capacity in embedded Memcache clients served by standalone providers" },
+          model_path: { type: "string", minLength: 1, description: "Prepared model location inside the serving container" },
+          unset_env: { type: "array", uniqueItems: true, items: { type: "string", pattern: "^[A-Za-z_][A-Za-z0-9_]*$" } },
+          container: obj({
+            host_prep: { type: "string", description: "Run on the host before docker run" },
+            reuse_host_prep: { type: "string", description: "Read-only host checks when connecting to an existing Memcache pool" },
+            note: { type: "string" },
+            name: { type: "string", minLength: 1 },
+            shm_size: { type: "string", pattern: "^[0-9]+[kKmMgG]?[bB]?$" },
+            ipc: { const: "host" },
+            volumes: { ...strings, description: "Extra -v mounts beyond the hardware defaults" },
+            devices: { ...strings, description: "Extra --device mappings, such as a dedicated SSD" },
+            passthrough_env: { type: "array", uniqueItems: true, items: { type: "string", pattern: "^[A-Za-z_][A-Za-z0-9_]*$" } },
+          }, { description: "One container per host before any other step" }),
+          pool_config: { type: "array", minItems: 1, items: obj({
+            id: stepId, label: { type: "string" }, host: id,
+            roles: { type: "array", minItems: 1, uniqueItems: true, items: { enum: ["prefill", "decode"] } },
+            path: { type: "string", minLength: 1 }, default: { type: "string", minLength: 1 }, note: { type: "string" },
+            content: { type: ["object", "array"] }, text: { type: "string" },
+            memcache_template: { enum: ["mmc-meta.conf", "mmc-local.conf", false], description: "Image INI template to override, or false when text supplies the complete Memcache configuration" },
+          }, { required: ["id", "path"] }) },
+          pool_service: { type: "array", minItems: 1, items: obj({
+            id: stepId, label: { type: "string" }, host: id, description: { type: "string" }, note: { type: "string" },
+            command: { type: "string", minLength: 1 },
+            memcache_config: stepId, memcache_storage: { enum: ["dram", "ssd"] },
+            ready_when: { type: "string", minLength: 1 },
+          }, { required: ["id", "host", "command"] }) },
+          proxy: obj({ host: id, bind: { type: "string", minLength: 1 }, mode: { enum: ["standard", "layerwise"] }, args: strings }, { required: ["host"] }),
+          stages: { type: "array", minItems: 1, items: { ...stage, minProperties: 1 } },
+        }, { required: ["hosts", "proxy"] });
+        const instance = obj({ ...delta, engine_id: { type: "string", pattern: "\\S" } });
+        const size = { type: "integer", minimum: 1 };
+        const widths = { dp: size, tp: size, pp: size, pcp: size };
+        const role = obj({ ...delta, nodes: { type: "integer", minimum: 1 }, parallelism: pdMode,
+          instances: { type: "array", minItems: 1, items: instance },
+          processes: { type: "array", minItems: 1, items: poolProcess }, rank_arg: { enum: ["rank", "start_rank"] },
+          data_parallel_lb: pdDpLb,
+          devices: { type: "array", minItems: 1, uniqueItems: true, items: { type: "integer", minimum: 0 } },
+          ...widths, dcp: size });
         const roles = obj({ prefill: role, decode: role });
         const select = obj({
           nodes: { type: "integer", minimum: 1 },
-          pd_router: { enum: ["vllm", "dynamo", "smg"] },
+          pd_router: { enum: ["vllm", "dynamo", "smg", "ascend"] },
           pd_connector: { enum: Object.keys(strategies?.pd_cluster?.connectors || {}) },
           frontend: { enum: frontends },
           features: keyed({ type: "string" }, { anyOf: [{ type: "boolean" }, { type: "string" }] }, "true/false toggles a feature; a string picks that mode (and turns it on)"),
@@ -270,30 +413,57 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
           { type: "string" },
           obj({ vllm: { type: "string" }, dynamo: { type: "string" }, pip: strings, model_revision: { type: "string" } }),
         ] };
+        const routerPort = { type: "integer", minimum: 1, maximum: 65535 };
+        // Reconfigure a companion process, keyed by its id: a feature key,
+        // `kv_offload:<option>` or `strategy:<strategy>` (`companions[].feature`).
+        const companionOverrides = keyed({ pattern: "^((kv_offload|strategy):)?[a-z0-9][a-z0-9_]*$" }, {
+          ...obj({
+            command: { type: "string", minLength: 1 },
+            description: { type: "string" },
+            env: { type: "object", propertyNames: { pattern: "^[A-Za-z_][A-Za-z0-9_]*$" }, additionalProperties: { anyOf: [envValue, { type: "null" }] } },
+          }),
+          minProperties: 1,
+        }, "single_node_* presets: replace a companion's command / description, or add env exports (null drops an inherited one)");
         const point = obj({
+          pd_launch: obj(Object.fromEntries(["memcache_storage", "container", "pool_config", "pool_service"]
+            .map((field) => [field, pdLaunch.properties[field]])), { minProperties: 1 }),
+          shared_node: { type: "boolean" },
+          router_port: routerPort,
           label: { type: "string" },
           concurrency: { type: "integer", minimum: 1 },
           description: { type: "string" },
           default: { type: "boolean" },
           ...delta,
-          tp: { type: "integer", minimum: 1 },
+          ...widths,
           roles,
           select,
           image,
+          companion_overrides: companionOverrides,
         }, { required: ["label"] });
         return keyed({ pattern: "^[a-z0-9][a-z0-9_]*$" }, obj({
           label: { type: "string" },
+          pd_launch: pdLaunch,
+          single_engine_pool: obj({
+            setup_url: pdLaunch.properties.setup_url,
+            memcache_storage: pdLaunch.properties.memcache_storage,
+            extra_config: { type: "object", properties: { use_layerwise: { type: "boolean" } },
+              propertyNames: { not: { const: "backend" } } },
+          }),
           hardware: gpuId,
           strategy: strategyId,
+          data_parallel_lb: { const: "internal" },
+          shared_node: { type: "boolean" },
+          router_port: routerPort,
           variants: { type: "array", minItems: 1, items: { type: "string" } },
           workload: { type: "string" },
           description: { type: "string" },
           default: { type: "boolean" },
           ...delta,
-          tp: { type: "integer", minimum: 1 },
+          ...widths,
           roles,
           select,
           image,
+          companion_overrides: companionOverrides,
           points: keyed({ pattern: "^[a-z0-9][a-z0-9_]*$" }, point),
           source: obj({ label: { type: "string" }, href: { type: "string" }, key: { type: "string" }, revision: { type: "string" } }, { required: ["href"] }),
           runbook: { type: "string" },
