@@ -904,9 +904,16 @@ export function resolveSelection(recipe, query, strategies, taxonomy, { poolInpu
       const fallback = (sharedNode || selectedDeviceRoles.length) && available.includes(defPar) ? defPar : (available[0] || "tp");
       const parallelism = fixedRoleModes[r] || (r === "prefill" && pcpDeployment?.prefillMode)
         || (available.includes(par0) ? par0 : fallback);
+      // `0` is a request, not an absent one: synthesis reads it as a pool that
+      // shares its node (half the devices, so TP4 rather than TP8), and the
+      // published preset renderings use exactly that shape for a pool that fits
+      // one node. Treating a requested 0 as unset sized the pool from VRAM and
+      // rendered the dedicated layout instead, so the `.json?preset=&point=`
+      // link a static file documents disagreed with the file itself.
       const reqNodes = parseIntParam(get(`${r}_nodes`));
-      const nodes0 = reqNodes > 0 ? Math.min(MAX_NODES, reqNodes) : pdPoolDefaultNodes(pdRecipe, r, hwProfile, hwId, variant, devices);
-      const nodesFor = (mode) => sharedNode ? 1 : Math.max(nodes0, nodesForStrategy(recipe, mode, devicesPerNode, hwId));
+      const nodes0 = reqNodes != null && reqNodes >= 0 ? Math.min(MAX_NODES, reqNodes)
+        : pdPoolDefaultNodes(pdRecipe, r, hwProfile, hwId, variant, devices);
+      const nodesFor = (mode) => sharedNode ? 1 : nodes0 === 0 ? 0 : Math.max(nodes0, nodesForStrategy(recipe, mode, devicesPerNode, hwId));
       if (r === "decode" && pcpDeployment?.router === "ascend") {
         decodeOptions = { modes: fixedRoleModes.decode ? [fixedRoleModes.decode] : available, defaultMode: defPar, nodesFor };
       }
