@@ -1,4 +1,5 @@
 [
+{"date":"2026-12-16T13:19:54Z","repo":"vllm-project/vllm","sha":"f1d78f980dfdf314084b7ef23513a699abeb49be","title":"[Doc][Recipe] Ring-1T-FP8: replace removed use_inductor with backend","pr":64587,"author":"namgyu-yun","recipes":[{"id":"inclusionAI/Ring-1T-FP8","status":"modified"}]},
 {"date":"2026-12-16T08:38:54Z","repo":"vllm-project/vllm","sha":"e6722ee298fe73ea2328737dc92056d0c9112480","title":"[Recipe][ROCm] DeepSeek-V4.1-Flash: MI355X AgentX presets on the main nightly (InferenceX #5603)","pr":74797,"author":"whx-sjtu","recipes":[{"id":"deepseek-ai/DeepSeek-V4.1-Flash","status":"modified"}]},
 {"date":"2026-12-16T07:01:34Z","repo":"vllm-project/vllm-ascend","sha":"b2ab03ee263eb80ac06d6bbc7a896b613b93bd67","title":"[Doc][Recipe] Update Qwen4-35B-A3B A3/950DT single-host 1P1D overlays (W4A8C8)","pr":26183,"author":"dypforever","recipes":[{"id":"Qwen/Qwen4-35B-A3B","status":"modified"}]},
 {"date":"2026-12-16T05:35:20Z","repo":"vllm-project/vllm","sha":"33717ad8b784b4c4805eae0804d33dffc747158f","title":"[Recipe] Ergo: add GB300 AgentX TP8/EP8 c1 and Dynamo PD presets","pr":74768,"author":"sawsa307","recipes":[{"id":"Amazon-FMR/Ergo","status":"modified"}]},
