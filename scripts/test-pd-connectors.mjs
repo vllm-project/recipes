@@ -1082,6 +1082,27 @@ test("PD query selection selects one launch and publishes all instance launches 
   assert.deepEqual(first.router.argv, resolved.rendering.router.argv);
 });
 
+test("remove_env affects every node of just the selected PD instance and respects role topology", () => {
+  const fixture = instanceRecipe(2, 2);
+  const preset = fixture.presets.ascend_pd;
+  preset.env = { ...preset.env, HCCL_CONNECT_TIMEOUT: "600" };
+  const instance = preset.roles.prefill.instances[1];
+  instance.remove_env = ["HCCL_CONNECT_TIMEOUT"];
+  const result = renderAscendPreset(fixture);
+  for (const node of result.prefill.instances[1].node_commands) {
+    assert.ok(!Object.hasOwn(node.env, "HCCL_CONNECT_TIMEOUT"));
+    assert.ok(!node.docker_argv.includes("HCCL_CONNECT_TIMEOUT=600"));
+    assert.equal(node.env.HCCL_BUFFSIZE, "256");
+  }
+  for (const sibling of [result.prefill.instances[0], ...result.decode.instances]) {
+    for (const node of sibling.node_commands) assert.equal(node.env.HCCL_CONNECT_TIMEOUT, "600");
+  }
+  for (const key of ["HCCL_IF_IP", "ASCEND_RT_VISIBLE_DEVICES", "VLLM_DP_RANK"]) {
+    instance.remove_env = [key];
+    assert.throws(() => renderAscendPreset(fixture), /prefill\.instances\[1\].*remove_env.*role topology/);
+  }
+});
+
 test("strict rendering validates an unselected instance against its role topology", () => {
   const fixture = instanceRecipe(2, 2);
   fixture.presets.ascend_pd.roles.decode.instances[1].args.push("--tensor-parallel-size", "2");

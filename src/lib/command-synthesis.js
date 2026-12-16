@@ -5,6 +5,7 @@ import { poolProcessFlags, poolRoleMeta, renderAscendPoolLaunch, renderSingleEng
 import { BASELINE, applyPresetArgOps, effectivePreset, overrideCompanion, toggleOwnedFlags, matchingPresets, presetImage, presetPoints, resolvePresetKey, supportsInstanceTopology, validatePoolPreset, withPreset } from "./recipe-presets.js";
 import { isEnvPassthrough, shellEnvAssignment, shellEnvValue, shellQuote } from "./env-format.js";
 import { pdInstanceHostValue, pdInstanceTransfer, pdNodeHost, recordPdInstanceTransfer, setPdInstanceEngineId, validatePdInstanceDelta } from "./pd-instances.js";
+import { applyEnvLayer, removeEnvKeys } from "./recipe-env.js";
 export { supportsAscendUb } from "./ascend-docker.js";
 
 /**
@@ -1992,12 +1993,13 @@ export function resolveOmniCommand(recipe, variantKey, task, hwProfile, hwProfil
   const env = {};
   Object.assign(env, recipe.model?.base_env || {});
   if (variantKey !== "default" && variant.extra_env) Object.assign(env, variant.extra_env);
+  removeEnvKeys(env, variant.remove_env);
   const { general: ho, exact: recipeExactHo } = hardwareOverrideEntries(recipe.hardware_overrides, hwProfile, hwProfileId);
   if (ho?.extra_env) Object.assign(env, ho.extra_env);
   const { general: variantGenHo, exact: variantExactHo } = hardwareOverrideEntries(variant?.hardware_overrides, hwProfile, hwProfileId);
   if (variantGenHo?.extra_env) Object.assign(env, variantGenHo.extra_env);
-  if (recipeExactHo?.extra_env) Object.assign(env, recipeExactHo.extra_env);
-  if (variantExactHo?.extra_env) Object.assign(env, variantExactHo.extra_env);
+  applyEnvLayer(env, recipeExactHo, "extra_env");
+  applyEnvLayer(env, variantExactHo, "extra_env");
 
   const args = [];
   args.push(...(variant.base_args ?? recipe.model?.base_args ?? []));
@@ -3128,24 +3130,21 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
     const pool = roleOverride && strategy.deploy_type === "pd_cluster" ? roleMeta(roleOverride, pick) : null;
     const spansNodes = pool ? pool.nodes > 1 : strategy.deploy_type === "multi_node" && nodeCount > 1;
     const env = spansNodes ? { ...hwProfile.multi_node_env } : {};
-
-    // Base env
-    Object.assign(env, recipe.model?.base_env || {});
-
-    // Variant env
-    if (variant.extra_env) Object.assign(env, variant.extra_env);
-    if (variantHardwareOverride?.extra_env) {
-      Object.assign(env, variantHardwareOverride.extra_env);
-    }
+    Object.assign(env, recipe.model?.base_env);
+    applyEnvLayer(env, variant, "extra_env");
+    // Keep the existing precedence for assignments. Exact hardware removals
+    // also cover generic strategy, PD role and generation defaults below.
+    Object.assign(env, variantHardwareOverride?.extra_env);
 
     // Strategy env
     if (strategy.deploy_type !== "pd_cluster") {
-      Object.assign(env, strategy.env || {});
+      applyEnvLayer(env, strategy);
     } else if (roleOverride) {
-      Object.assign(env, strategy[roleOverride]?.env || {});
+      removeEnvKeys(env, strategy.remove_env);
+      applyEnvLayer(env, strategy[roleOverride]);
       Object.assign(env, pdConnector?.[roleOverride]?.env || {});
     }
-    if (dynamo && roleOverride) Object.assign(env, dynamo.env || {});
+    if (dynamo && roleOverride) applyEnvLayer(env, dynamo);
     // Composing-option env, after the strategy's so the option wins (under
     // PD only on the roles it joins).
     if (kvOpt?.env && (strategy.deploy_type !== "pd_cluster" || kvOpt.pd?.roles?.includes(roleOverride))) {
@@ -3194,10 +3193,12 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
 
     // Strategy overrides env
     const so = recipe.strategy_overrides?.[strategyName];
-    if (so) {
-      if (so.env) Object.assign(env, so.env);
-      if (roleOverride && so[roleOverride]?.env) Object.assign(env, so[roleOverride].env);
-      if (!roleOverride && so.extra_env) Object.assign(env, so.extra_env);
+    if (roleOverride) {
+      applyEnvLayer(env, so);
+      applyEnvLayer(env, so?.[roleOverride]);
+    } else {
+      Object.assign(env, so?.env);
+      applyEnvLayer(env, so, "extra_env");
     }
 
     // Hardware overrides env — same three-layer precedence as the args block:
@@ -3214,17 +3215,21 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
         ...(hardwareOverrideEntries(variant?.hardware_overrides, hwProfile, hwProfileId).general?.extra_env || {}),
       };
     Object.assign(env, familyEnv);
-    // The variant's exact-GPU env (applied with the variant's env above) wins
-    // over a family entry that set the same variable.
-    for (const [k, v] of Object.entries(variantHardwareOverride?.extra_env || {})) {
-      if (k in familyEnv) env[k] = v;
+    applyEnvLayer(env, envRecipeHo.exact, "extra_env");
+    // Restore a variant's exact value if a broader removal cleared it, or
+    // if a family assignment shadowed it. Recipe-exact assignments still win.
+    for (const [key, value] of Object.entries(variantHardwareOverride?.extra_env || {})) {
+      const familySetKey = Object.hasOwn(familyEnv, key);
+      if (!Object.hasOwn(env, key) || (familySetKey && !Object.hasOwn(envRecipeHo.exact?.extra_env || {}, key))) {
+        env[key] = value;
+      }
     }
-    if (envRecipeHo.exact?.extra_env) Object.assign(env, envRecipeHo.exact.extra_env);
-    if (envStrategyHo.exact?.extra_env) Object.assign(env, envStrategyHo.exact.extra_env);
+    removeEnvKeys(env, variantHardwareOverride?.remove_env);
+    applyEnvLayer(env, envStrategyHo.exact, "extra_env");
     const envRoleExactHo = roleOverride
       ? so?.[roleOverride]?.hardware_overrides?.[hwProfileId]
       : null;
-    if (envRoleExactHo?.extra_env) Object.assign(env, envRoleExactHo.extra_env);
+    applyEnvLayer(env, envRoleExactHo, "extra_env");
 
     // Feature env — the mirror of the feature args block in buildArgs (step 7),
     // applied after every override layer so an enabled feature wins, and gated
@@ -3253,7 +3258,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
       if (featEnv) Object.assign(env, featEnv);
     }
 
-    if (pool?.instanceCount) Object.assign(env, preset.roles[roleOverride].instances[pool.currentInstance].env);
+    if (pool?.instanceCount) applyEnvLayer(env, preset.roles[roleOverride].instances[pool.currentInstance]);
 
     // NVL4-only env vars are meaningful only on GB200/GB300/VR200 trays. Drop them
     // for any other hardware regardless of where they came from (strategy YAML
@@ -3674,7 +3679,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
               `    --http-port $ROUTER_PORT \\`,
               `    --router-mode ${dynamo.frontend?.router_mode || "round-robin"}`,
             ].join("\n"),
-            env: { ...(dynamo.env || {}) },
+            env: applyEnvLayer({}, dynamo),
             install: dynamoInstallSteps(dynamo)[0]?.command,
           }
         : smg ? {

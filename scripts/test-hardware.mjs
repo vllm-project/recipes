@@ -384,6 +384,50 @@ test("hardware_overrides family keys: arch > generation > brand > default; exact
   assert.equal(hardwareOverrideEntries({ intel: 1 }, profiles.h200, "h200").general, undefined);
 });
 
+test("exact Huawei removals preserve the selected family's flags, environment and install settings", () => {
+  const r = hoRecipe();
+  const variant = r.variants.default;
+  const npu = {
+    extra_args: ["--max-model-len", "8192"], extra_env: { KEEP: "1", DROP: "1" },
+    docker_image: "test/npu:v1", install: { pip: false },
+  };
+  variant.hardware_overrides = {
+    huawei: { extra_env: { FALLBACK: "brand" } }, npu,
+    ascend_910b: { remove_env: ["DROP"] },
+    ascend_910c: { remove_env: ["DROP"], extra_env: { ADD: "1" } },
+  };
+  for (const [hw, expected] of [
+    ["ascend_910b", { KEEP: "1" }],
+    ["ascend_910c", { KEEP: "1", ADD: "1" }],
+    ["ascend_950dt", npu.extra_env],
+  ]) {
+    const profile = profiles[hw];
+    for (const out of [hoOut(r, hw), resolveOmniCommand(r, "default", null, profile, hw)]) {
+      assert.match(out.command, /--max-model-len 8192/);
+      assert.deepEqual(out.env, expected);
+    }
+    assert.equal(computeDockerMeta(r, variant, profile, hw).image, npu.docker_image);
+    assert.deepEqual(hardwareInstall(r, variant, profile, hw), npu.install);
+  }
+});
+
+test("exact variant removals reach ordinary strategy settings while assignments keep their precedence", () => {
+  const r = hoRecipe();
+  const exact = { extra_env: { LAYOUT: "variant" } };
+  r.variants.default.hardware_overrides = { ascend_910b: exact };
+  const strategy = { env: { LAYOUT: "strategy" } };
+  r.strategy_overrides = { single_node_tp: strategy };
+  const render = () => hoOut(r, "ascend_910b").env.LAYOUT;
+  assert.equal(render(), "strategy");
+  strategy.remove_env = ["LAYOUT"];
+  assert.equal(render(), "variant");
+  delete strategy.remove_env;
+  exact.remove_env = ["LAYOUT"];
+  assert.equal(render(), undefined);
+  strategy.hardware_overrides = { ascend_910b: { extra_env: { LAYOUT: "restored" } } };
+  assert.equal(render(), "restored");
+});
+
 test("a recipe-level exact GPU key applies on that GPU only, after the family key", () => {
   const r = hoRecipe({
     hardware_overrides: {
