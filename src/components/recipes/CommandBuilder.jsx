@@ -938,6 +938,11 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
   const availableFeatures = Object.entries(recipe.features || {}).filter(([key]) =>
     isFeatureAllowedForVariant(currentVariant, key)
   );
+  // A feature that adds a KV connector (HiSparse) sits with the KV Offload row
+  // as its own toggle: it composes with every offload option rather than
+  // replacing one, so it can't be a pill on that single-select row.
+  const kvConnectorFeatures = availableFeatures.filter(([, f]) => f?.kv_connector);
+  const generalFeatures = availableFeatures.filter(([, f]) => !f?.kv_connector);
 
   const hub = taxonomy.model_hubs?.[currentVariant.hub];
   const variantLink = checkpointLink(recipe, currentVariant, taxonomy);
@@ -1954,6 +1959,26 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
     setFeatures(next);
     syncUrl({ features: featuresToUrl(next, hwId, variant) });
     saveRecipeState(recipe.hf_id, { features: next });
+  };
+
+  // Whether a feature's toggle can be used here, and the tooltip saying why
+  // not. Synthesis applies the same gates, so the command agrees either way.
+  const featureToggleState = (key, f) => {
+    // Companion-backed features can't render their helper tab inside the
+    // Mooncake deployment shell.
+    const kvBlocked = kvInstancesActive && !!f?.companion?.command;
+    const grpcBlocked = isSmgGrpc && key === "thinking_always_on";
+    const hwBlocked = !isFeatureSupportedOnHardware(f, hwProfile, hwId);
+    const allowed = isFeatureAllowedForStrategy(f, activeStrategy) && !kvBlocked && !grpcBlocked && !hwBlocked;
+    const title = grpcBlocked ? "Set thinking_mode per request through chat_template_kwargs in gRPC mode."
+      : !allowed
+      ? hwBlocked
+        ? `Not available on ${hwProfile?.display_name || "this hardware"}`
+        : kvBlocked
+        ? "Needs its companion process, which isn't rendered inside a Mooncake deployment — set KV Offload to Off to use it."
+        : "Not available with this strategy"
+      : f?.description;
+    return { allowed, title };
   };
 
   // Pick a sub-mode for a single-select feature (spec_decoding → MTP/DFlash/…).
@@ -3510,6 +3535,28 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
                 }
                 return pills.sort((a, b) => a.order - b.order).map((p) => p.el);
               })()}
+              {kvConnectorFeatures.length > 0 && (
+                <span className="w-px self-stretch bg-border mx-1.5" aria-hidden />
+              )}
+              {kvConnectorFeatures.map(([key, f]) => {
+                const { allowed, title } = featureToggleState(key, f);
+                const on = features.includes(key) && allowed;
+                return (
+                  <Pill
+                    key={key}
+                    active={on}
+                    pressed={on}
+                    disabled={!allowed}
+                    onClick={() => allowed && toggleFeature(key)}
+                    title={title}
+                  >
+                    {on
+                      ? <Check size={12} className="inline-block mr-1 -mt-0.5" />
+                      : <span className="mr-1 text-muted-foreground" aria-hidden>+</span>}
+                    <span className="font-semibold">{f.label || key}</span>
+                  </Pill>
+                );
+              })}
             </PillGroup>
             {/* Active option's description below the pills — same pattern as
                 the Strategy row's text. Composing options read the taxonomy
@@ -3525,8 +3572,16 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
                 : opt?.description || (isKvStoreActive ? MOONCAKE_BACKGROUND : null);
               const docs = poolLayout?.setup_url || opt?.docs_url || (isKvStoreActive ? MOONCAKE_DOCS_URL : null);
               const pdRoles = activeServingStrategy === "pd_cluster" ? kvOffloadOptions[activeKvOffload]?.pd?.roles : null;
-              return text ? (
-                <p className="text-[11px] text-muted-foreground mt-2 leading-snug">
+              const connectorNotes = kvConnectorFeatures
+                .filter(([key, f]) => features.includes(key) && featureToggleState(key, f).allowed)
+                .map(([key, f]) => (
+                  <p key={key} className="text-[11px] text-muted-foreground mt-2 leading-snug">
+                    <span className="font-medium text-foreground/80">{f.label || key}:</span> {f.description}
+                  </p>
+                ));
+              return text || connectorNotes.length ? (
+                <>
+                {text && <p className="text-[11px] text-muted-foreground mt-2 leading-snug">
                   {text}
                   {pdRoles && ` Under Prefill/Decode it joins the ${pdRoles.join(" and ")} role's KV transfer connector in a MultiConnector.`}
                   {docs && (
@@ -3537,7 +3592,9 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
                       </a>
                     </>
                   )}
-                </p>
+                </p>}
+                {connectorNotes}
+                </>
               ) : null;
             })()}
           </ConfigRow>
@@ -3822,40 +3879,20 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
           )}
 
           {/* Features */}
-          {availableFeatures.length > 0 && (
+          {generalFeatures.length > 0 && (
             <ConfigRow label="Features">
               <PillGroup>
-                {availableFeatures.map(([key, f]) => {
-                  // Strategy-gated feature (feature declares `strategies: [...]`):
-                  // struck-through + disabled on excluded strategies, same
-                  // treatment as unsupported hardware pills. The toggle state is
-                  // kept, so switching back to an allowed strategy restores it —
-                  // synthesis independently skips gated features, so the emitted
-                  // command is correct either way.
-                  // Companion-backed features can't render their helper tab
-                  // inside the Mooncake deployment shell — synthesis skips
-                  // their args too, so the pill disables to match.
-                  const kvBlocked = kvInstancesActive && !!f?.companion?.command;
-                  const grpcBlocked = isSmgGrpc && key === "thinking_always_on";
-                  // Feature-level hardware gate (`hardware: { <gen_or_id>:
-                  // unsupported }`) — struck-through + disabled, same as the
-                  // strategy gate; synthesis skips its args either way.
-                  const hwBlocked = !isFeatureSupportedOnHardware(f, hwProfile, hwId);
-                  const allowed = isFeatureAllowedForStrategy(f, activeStrategy) && !kvBlocked && !grpcBlocked && !hwBlocked;
+                {generalFeatures.map(([key, f]) => {
+                  // A gated pill renders struck through and keeps its toggle
+                  // state, so returning to an allowed strategy or GPU restores it.
+                  const { allowed, title } = featureToggleState(key, f);
                   return (
                   <Pill
                     key={key}
                     active={features.includes(key) && allowed}
                     disabled={!allowed}
                     onClick={() => allowed && toggleFeature(key)}
-                    title={grpcBlocked ? "Set thinking_mode per request through chat_template_kwargs in gRPC mode."
-                      : !allowed
-                      ? hwBlocked
-                        ? `Not available on ${hwProfile?.display_name || "this hardware"}`
-                        : kvBlocked
-                        ? "Needs its companion process, which isn't rendered inside a Mooncake deployment — set KV Offload to Off to use it."
-                        : "Not available with this strategy"
-                      : f?.description}
+                    title={title}
                   >
                     {key === "spec_decoding" && (
                       <Zap size={11} className="inline-block mr-1 -mt-0.5 text-vllm-yellow" fill="currentColor" />
