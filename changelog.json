@@ -1,4 +1,5 @@
 [
+{"date":"2026-12-16T07:01:34Z","repo":"vllm-project/vllm-ascend","sha":"b2ab03ee263eb80ac06d6bbc7a896b613b93bd67","title":"[Doc][Recipe] Update Qwen4-35B-A3B A3/950DT single-host 1P1D overlays (W4A8C8)","pr":26183,"author":"dypforever","recipes":[{"id":"Qwen/Qwen4-35B-A3B","status":"modified"}]},
 {"date":"2026-12-16T05:35:20Z","repo":"vllm-project/vllm","sha":"33717ad8b784b4c4805eae0804d33dffc747158f","title":"[Recipe] Ergo: add GB300 AgentX TP8/EP8 c1 and Dynamo PD presets","pr":74768,"author":"sawsa307","recipes":[{"id":"Amazon-FMR/Ergo","status":"modified"}]},
 {"date":"2026-12-16T00:23:49Z","repo":"vllm-project/vllm","sha":"578202e8f07de1bd36d80a48c68dd68568ec3328","title":"[Recipe][ROCm] Ergo MI355X AgentX: amd_kernels routes + monokernel image","pr":74750,"author":"Fangzhou-Ai","recipes":[{"id":"Amazon-FMR/Ergo","status":"modified"}]},
 {"date":"2026-12-15T21:47:37Z","repo":"vllm-project/vllm","sha":"243ad344ad2d58bfdf5e87178e60bdea4c669fb2","title":"[HiSparse][Qwen4Exp] Support HiSparse with the NVFP4 QSA KV cache","pr":74707,"author":"MatthewBonanni","recipes":[{"id":"Qwen/Qwen4-35B-A3B","status":"modified"}]},
