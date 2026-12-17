@@ -481,6 +481,20 @@ export function nodesForStrategy(recipe, key, gpusPerNode, gpuId) {
 }
 
 /**
+ * The node count a Strategy pick moves to. The builder offers single_node_*
+ * only at 1 node and multi_node_* only above it, so a pick from elsewhere (a
+ * preset of another strategy) must move the count, or the pick is dropped and
+ * the page silently stays put. Multi-node grows to its GPU floor (at least
+ * 2); other strategies only grow to theirs.
+ */
+export function nodeCountForStrategyPick(recipe, strategies, strategy, nodeCount, gpusPerNode, gpuId) {
+  const deploy = strategies?.[strategy]?.deploy_type;
+  if (deploy === "single_node") return 1;
+  const needed = nodesForStrategy(recipe, strategy, gpusPerNode, gpuId);
+  return Math.max(nodeCount, deploy === "multi_node" ? Math.max(2, needed) : needed);
+}
+
+/**
  * The node count a multi-node selection opens on: the `strategy_min_gpus` floor
  * of the strategy it will actually run — `requested` (from the URL, saved state
  * or the Strategy row) when it can run multi-node here, else the recommendation
@@ -1317,8 +1331,20 @@ export function pickFittingVariant(recipe, hwProfile, hwId = null) {
 }
 
 // Hardware links honor author recommendations and retain a runnable default.
-// Explicit checkpoint URLs retain their requested identity.
-export function pickLinkedVariant(recipe, requestedVariant, hwId, profiles) {
+// Explicit checkpoint URLs retain their requested identity. A link naming a
+// preset (`?preset=`) without `?variant=` opens on a variant that preset
+// covers: the builder leaves `variant=default` out of the URL, so without
+// this a hardware's `meta.default_variant` would replace the preset's own
+// checkpoint and drop the preset the link names.
+export function pickLinkedVariant(recipe, requestedVariant, hwId, profiles, presetKey = null) {
+  const linked = linkedVariant(recipe, requestedVariant, hwId, profiles);
+  const preset = presetKey ? recipe.presets?.[presetKey] : null;
+  if (requestedVariant || preset?.hardware !== hwId || !preset.variants?.length
+    || preset.variants.includes(linked)) return linked;
+  return presetVariantKey(recipe, preset, profiles?.[hwId], hwId) ?? linked;
+}
+
+function linkedVariant(recipe, requestedVariant, hwId, profiles) {
   const key = recipe.variants?.[requestedVariant] ? requestedVariant : "default";
   const profile = profiles?.[hwId];
   if (requestedVariant || !profile
@@ -1354,6 +1380,10 @@ export function pickLinkedVariant(recipe, requestedVariant, hwId, profiles) {
  */
 export function presetVariantKey(recipe, p, hwProfile, hwId) {
   if (p?.variants?.length) return p.variants[0];
+  // The variant that hardware link opens on (`meta.default_variant` first),
+  // so the published preset file and `?hardware=&preset=` render alike.
+  const linked = linkedVariant(recipe, null, hwId, { [hwId]: hwProfile });
+  if (recipe?.variants?.[linked] && variantRunsOnHardware(hwProfile, recipe.variants[linked], hwId)) return linked;
   // The `defaultVariant &&` guard is load-bearing: `variantRunsOnHardware`
   // answers `true` for an absent variant on scalable hardware (nothing about
   // it can be violated), which would select "default", miss in

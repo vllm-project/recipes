@@ -9,6 +9,7 @@ import { pdNodeHost } from "./pd-instances.js";
 import { SELECTION_PARAMS, defaultFeaturesFor, synthesizeInstall } from "./recipe-render.js";
 import { envToExports } from "./env-format.js";
 import { formatInstanceTopology } from "./instance-topology.js";
+import { presetLinkQuery } from "./selection-params.js";
 import { poolConfigView, poolProcessDescription, poolLaunchGroups } from "./pool-stage-view.js";
 
 const fence = (code, lang = "bash") => {
@@ -256,19 +257,9 @@ function pageLinks(md, recipe, origin) {
   return md.replace(/\]\(#((preset|issue)-[^)\s]+)\)/g, (_, id, kind) => {
     const key = kind === "preset" ? id.slice(7) : null;
     return recipe.presets?.[key]
-      ? `](${origin}/${recipe.hf_id}.md?${presetQuery(key, recipe.presets[key])})`
+      ? `](${origin}/${recipe.hf_id}.md?${presetLinkQuery(key, recipe.presets[key])})`
       : `](${origin}/${recipe.hf_id}#${id})`;
   });
-}
-
-// The query that selects a preset, as the Presets tab's "Use this preset"
-// link builds it: a variant-scoped preset needs its variant too.
-function presetQuery(key, p) {
-  const q = [`hardware=${p.hardware}`];
-  if (p.variants?.[0] && p.variants[0] !== "default") q.push(`variant=${p.variants[0]}`);
-  if (p.strategy) q.push(`strategy=${p.strategy}`);
-  q.push(`preset=${key}`);
-  return q.join("&");
 }
 
 const selectText = (sel) => Object.entries(sel || {}).flatMap(([k, v]) =>
@@ -296,7 +287,7 @@ function presetOptions(recipe, strategies) {
   if (!presets.length) return [];
   return [
     "- `preset`: a tuned, evidence-backed configuration (`baseline` opts out of a default one). Each sets its own hardware and strategy:",
-    ...presets.map(([k, p]) => `  - \`${k}\` — ${p.label || k} (${[p.hardware, p.strategy && (strategies[p.strategy]?.short_label || p.strategy), p.workload, p.default ? "default" : "opt-in"].filter(Boolean).join(" · ")}): \`${presetQuery(k, p)}\``),
+    ...presets.map(([k, p]) => `  - \`${k}\` — ${p.label || k} (${[p.hardware, p.strategy && (strategies[p.strategy]?.short_label || p.strategy), p.workload, p.default ? "default" : "opt-in"].filter(Boolean).join(" · ")}): \`${presetLinkQuery(k, p)}\``),
   ];
 }
 

@@ -50,6 +50,12 @@ function migrate(recipe) {
       ]),
     ].filter((k) => taxonomy.hardware_profiles[k]));
     for (const hw of ids) {
+      // A recipe with its own default preset here can't take a second one
+      // (one default per GPU + strategy + variants): the migrated block would
+      // lose to the existing preset, so the shape this test checks can't exist.
+      const hasDefault = Object.values(recipe.presets || {}).some((p) => p.default && p.hardware === hw
+        && (!p.strategy || p.strategy === s) && (!p.variants?.length || p.variants.includes("default")));
+      if (hasDefault) continue;
       const p = { label: `${hw} ${s}`, hardware: hw, strategy: s, default: true };
       const ho = so.hardware_overrides?.[hw];
       if (ho?.extra_args) p.args = ho.extra_args;

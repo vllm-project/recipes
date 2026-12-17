@@ -33,7 +33,6 @@ import { missingGuideSections } from "../src/lib/recipe-lint.js";
 import {
   pickDefaultHardware,
   listCompatibleHardware,
-  recommendStrategy,
   fitsSingleNode,
   variantVramMinimumGb,
   isHardwareScalable,
@@ -59,7 +58,7 @@ import {
   kvOffloadOptionErrors,
 } from "../src/lib/command-synthesis.js";
 import { contentChannel, contentDir, loadProvenance } from "../src/lib/content-root.js";
-import { buildVariantRendering, defaultFeaturesFor, pickPdNodes, renderCommand, synthesizeInstall } from "../src/lib/recipe-render.js";
+import { buildVariantRendering, defaultFeaturesFor, pickPdNodes, renderCommand, resolveSelection, synthesizeInstall } from "../src/lib/recipe-render.js";
 import { assembleChannel } from "./assemble-content.mjs";
 import { loadOverrides } from "./lib/content-sources.mjs";
 
@@ -631,9 +630,9 @@ function renderAndWriteVariant(recipe, variantKey, altBaseHfId, strategies, taxo
 // Every tuned preset rendered at each of its points, so agents can read the
 // exact commands of a non-default preset or point without the builder:
 //   /<hf_id>/presets/<key>.json = { preset meta, points: { <point|default>: rendering } }
-// Variant: the preset's first listed one, else the fitting variant for that
-// GPU (`default` when it runs there). Strategy: the preset's, else the
-// recommendation for that GPU.
+// Variant: the preset's first listed one, else the one that GPU's page link
+// opens on (`meta.default_variant`, else `default` when it runs there).
+// Strategy: the preset's, else the one its page link opens on.
 function writePresetRenderings(recipe, hfId, strategies, taxonomy) {
   const written = {};
   for (const [key, p] of Object.entries(recipe.presets || {})) {
@@ -647,7 +646,13 @@ function writePresetRenderings(recipe, hfId, strategies, taxonomy) {
     const variantKey = presetVariantKey(recipe, p, hwProfile, hwId);
     const variant = recipe.variants?.[variantKey];
     if (!variant) continue;
-    const strategy = p.strategy || recommendStrategy(recipe, hwProfile, fitsSingleNode(hwProfile, variant, hwId) ? 1 : 2);
+    // A preset without `strategy` renders under the strategy its page link
+    // (`?hardware=&variant=&preset=`) opens on. The bare recommendation can
+    // name one this hardware opts out of (`strategy_hardware`, e.g. single-node
+    // TP on an NPU), which the page would replace and the file would publish.
+    const strategy = p.strategy || resolveSelection(
+      recipe, new URLSearchParams({ hardware: hwId, variant: variantKey, preset: key }), strategies, taxonomy,
+    ).selection.strategy;
     const deploy = strategies[strategy]?.deploy_type;
     const feats = defaultFeaturesFor(recipe, hwId, variantKey);
     const points = presetPoints(p);
