@@ -9,7 +9,7 @@ import { Copy, Check, Terminal, Gauge, Sparkles, ChevronDown, Package, Info, Zap
 import { checkpointLink } from "@/lib/checkpoint-link";
 import { formatInstanceTopology } from "@/lib/instance-topology";
 import { HuggingFaceIcon, ModelScopeIcon } from "@/components/icons/PlatformLogos";
-import { hubPipInstall, maxVersion, resolveInstall, nvidiaNightlyPipInstall, isFeatureAllowedForVariant, restoreVariantDefaults, FEATURE_MUTEX, hardwareInstall, hwPipOverride, multiNodeFloor, resolveCommand, recommendStrategy, isPrecisionCompatible, acceleratorUnit, isHardwareSupported, isVariantHardwareSupported, fitsSingleNode, isHardwareScalable, isKvStoreBrandSupported, variantRunsOnHardware, variantVramMinimumGb, pickFittingVariant, pickLinkedVariant, pickDefaultHardware, resolveSingleNodeTp, lastIntFlag, computeDockerMeta, dockerMetaForDevices, cu129DockerImage, LAST_CU129_RELEASE, buildDockerRun, effectivePdPreset, resolveOmniCommand, pdPoolModes, pdPcpDeployment, pdLayoutRouters, pdPoolDefaultNodes, fixedPdRoleMode, pdRoleParallelism, defaultModeFor, isModeSupported, isModeAllowedForVariant, resolveModeKey, isFeatureAllowedForStrategy, isFeatureSupportedOnHardware, isKvOffloadAllowedForStrategy, isKvOffloadSupportedForRecipe, isKvOffloadBrandSupported, isKvOffloadInstallable, isPipInstallAvailable, kvOffloadInstallSteps, resolveKvOffloadOption, strategyAllowsKvOffload, MAX_NODES, nodesForStrategy, isStrategyReachable, isStrategySupportedOnHardware, effectiveCompatibleStrategies, needsMultiNode, multiNodeUnavailable, resolveFrontend, isFrontendSupported, isDynamoSupportedOnHardware, smgUnsupportedReason, pdConnectorUnavailableReason, ascendPdUnavailableReason } from "@/lib/command-synthesis";
+import { hubPipInstall, maxVersion, resolveInstall, nvidiaNightlyPipInstall, isFeatureAllowedForVariant, restoreVariantDefaults, FEATURE_MUTEX, hardwareInstall, hwPipOverride, multiNodeFloor, resolveCommand, recommendStrategy, isPrecisionCompatible, acceleratorUnit, isHardwareSupported, isVariantHardwareSupported, fitsSingleNode, isHardwareScalable, isKvStoreBrandSupported, variantRunsOnHardware, variantVramMinimumGb, pickFittingVariant, pickLinkedVariant, nodeCountForStrategyPick, pickDefaultHardware, resolveSingleNodeTp, lastIntFlag, computeDockerMeta, dockerMetaForDevices, cu129DockerImage, LAST_CU129_RELEASE, buildDockerRun, effectivePdPreset, resolveOmniCommand, pdPoolModes, pdPcpDeployment, pdLayoutRouters, pdPoolDefaultNodes, fixedPdRoleMode, pdRoleParallelism, defaultModeFor, isModeSupported, isModeAllowedForVariant, resolveModeKey, isFeatureAllowedForStrategy, isFeatureSupportedOnHardware, isKvOffloadAllowedForStrategy, isKvOffloadSupportedForRecipe, isKvOffloadBrandSupported, isKvOffloadInstallable, isPipInstallAvailable, kvOffloadInstallSteps, resolveKvOffloadOption, strategyAllowsKvOffload, MAX_NODES, nodesForStrategy, isStrategyReachable, isStrategySupportedOnHardware, effectiveCompatibleStrategies, needsMultiNode, multiNodeUnavailable, resolveFrontend, isFrontendSupported, isDynamoSupportedOnHardware, smgUnsupportedReason, pdConnectorUnavailableReason, ascendPdUnavailableReason } from "@/lib/command-synthesis";
 import { envToExports } from "@/lib/env-format";
 import { resolveOmniTasks, resolveOmniTaskForHardware } from "@/lib/omni-tasks";
 import { effectivePreset, isAscendPoolOption, matchingPoolPresets, matchingPresets, poolPresetForSelection, presetPoints, presetSelect, resolvePresetKey, strategySelectionUpdate, withPreset } from "@/lib/recipe-presets";
@@ -375,7 +375,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
   // ── State ──
   const variantChosen = useRef(Boolean(searchParams.get("variant")));
   const [variant, setVariant] = useState(() => pickLinkedVariant(
-    recipe, searchParams.get("variant"), searchParams.get("hardware"), taxonomy.hardware_profiles
+    recipe, searchParams.get("variant"), searchParams.get("hardware"), taxonomy.hardware_profiles, searchParams.get("preset"),
   ));
   const [frontend, setFrontend] = useState(() =>
     resolveFrontend(recipe, searchParams.get("frontend") || undefined, taxonomy)
@@ -1765,24 +1765,25 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
     const updates = strategySelectionUpdate(recipe, activeServingStrategy, activePoolPreset, s, preset);
     if (!updates) return;
     setStrategyOverride(s);
-    // Grow the cluster to this strategy's GPU floor so the pick is immediately
-    // valid instead of rendering below its own bar.
-    const needed = nodesNeededFor(s);
-    const grow = needed > nodeCount;
-    if (grow) setNodeCount(needed);
+    // Move the cluster to a count this strategy is offered at, or the pick is
+    // dropped and the page silently stays put (a single_node_tp preset picked
+    // while a saved 2-node count is active).
+    const target = nodeCountForStrategyPick(recipe, strategies, s, nodeCount, perNode, hwId);
+    const moveNodes = target !== nodeCount;
+    if (moveNodes) setNodeCount(target);
     const leavePool = activePoolPreset && !isAscendPoolOption(updates.kv_offload);
     if (leavePool) {
       setKvOffload("");
       setPresetPick(preset || null);
       setPointPick(null);
     }
-    syncUrl({ ...updates, ...(grow && { nodes: String(needed) }) });
+    syncUrl({ ...updates, ...(moveNodes && { nodes: target === 1 ? "" : String(target) }) });
     // Persisted per-recipe (keyed by hf_id), so picking TP here doesn't
     // affect any other recipe's default. Spec-decoding auto-enable for
     // latency strategies is handled by an effect below so it also fires
     // on initial mount when TP is the default recommendation.
     saveRecipeState(recipe.hf_id, {
-      strategy: s || undefined, ...(grow && { nodes: needed }), ...(leavePool && kvOffloadPreference(recipe)),
+      strategy: s || undefined, ...(moveNodes && { nodes: target }), ...(leavePool && kvOffloadPreference(recipe)),
     });
   };
 

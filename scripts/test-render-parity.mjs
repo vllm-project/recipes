@@ -752,6 +752,10 @@ test("resolveSelection renders every preset point identically from ?preset=&poin
       const rel = `${recipe.hf_id}/presets/${key}.json`;
       if (!fs.existsSync(path.join(PUBLIC, rel))) continue;
       for (const [point, expected] of Object.entries(readJson(rel).points || {})) {
+        // PD with co-located pools (pdNodes null, nodes 0) has no Nodes-row
+        // equivalent, as in the per-hardware check above.
+        if (expected.deploy_type === "pd_cluster" && !expected.shared_node
+          && (expected.prefill?.nodes === 0 || expected.decode?.nodes === 0)) continue;
         const q = new URLSearchParams({ hardware: expected.hardware, strategy: expected.serving_strategy || expected.strategy, preset: key });
         if (point !== "default") q.set("point", point);
         if (expected.variant !== "default") q.set("variant", expected.variant);

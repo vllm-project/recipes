@@ -24,6 +24,7 @@
     "test:guide-html": "node --test scripts/test-guide-html.mjs",
     "test:dcp": "node --test scripts/test-dcp-selector.mjs",
     "test:presets": "node --test scripts/test-presets.mjs",
+    "test:preset-links": "node --test scripts/test-preset-links.mjs",
     "test:context": "node --test scripts/test-context.mjs",
     "test:client-commands": "node --test scripts/test-client-commands.mjs",
     "test:clients": "node --test scripts/test-recipe-clients.mjs",

@@ -745,7 +745,7 @@ export function resolveSelection(recipe, query, strategies, taxonomy, { poolInpu
   const linked = new Set(SELECTION_PARAMS.filter((k) => get(k) != null));
   const profiles = taxonomy.hardware_profiles || {};
 
-  let variantKey = pickLinkedVariant(recipe, get("variant"), get("hardware"), profiles);
+  let variantKey = pickLinkedVariant(recipe, get("variant"), get("hardware"), profiles, get("preset"));
   let variant = recipe.variants?.[variantKey] || {};
   const reqHw = get("hardware");
   const reqProfile = profiles[reqHw];

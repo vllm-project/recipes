@@ -119,3 +119,21 @@ test("Ascend overlay recommendation wins while explicit default is retained", ()
   assert.equal(pickLinkedVariant(recommended, null, "ascend_910b", profiles), "ascend_bf16");
   assert.equal(pickLinkedVariant(recommended, "default", "ascend_910b", profiles), "default");
 });
+
+test("a linked preset keeps a variant it covers over the hardware recommendation", () => {
+  // The builder writes `?hardware=&preset=` without `variant=default`; the
+  // link must not swap to `default_variant` and drop the preset it names.
+  const withPresets = {
+    ...recipe,
+    meta: { ...recipe.meta, default_variant: { ascend_910b: "ascend_bf16" } },
+    presets: {
+      core: { label: "Core", hardware: "ascend_910b", variants: ["default"], default: true },
+      anyVariant: { label: "Any", hardware: "ascend_910b" },
+      elsewhere: { label: "Elsewhere", hardware: "example_npu_fp16", variants: ["default"] },
+    },
+  };
+  assert.equal(pickLinkedVariant(withPresets, null, "ascend_910b", profiles, "core"), "default");
+  assert.equal(pickLinkedVariant(withPresets, null, "ascend_910b", profiles, "anyVariant"), "ascend_bf16");
+  assert.equal(pickLinkedVariant(withPresets, null, "ascend_910b", profiles, "elsewhere"), "ascend_bf16");
+  assert.equal(pickLinkedVariant(withPresets, "ascend_bf16", "ascend_910b", profiles, "core"), "ascend_bf16");
+});

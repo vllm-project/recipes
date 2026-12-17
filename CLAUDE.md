@@ -28,6 +28,7 @@ pnpm test:overlay                       # Overlay merge/split round-trip over ev
 pnpm test:schema                        # Recipes + templates match the schema; misspelled keys and references that name nothing are rejected; authoring warnings (src/lib/recipe-lint.js)
 pnpm test:guide-html                    # Guide Markdown renders no raw HTML or unsafe URLs (source-PR previews render guides unreviewed)
 pnpm test:presets                      # Tuned presets: migrating exact-GPU blocks renders identically, baseline opt-out, validation, overlay scope
+pnpm test:preset-links                  # Every preset's own link (Presets tab, Markdown) opens on it, and picking it from any node count lands on its strategy
 pnpm test:context                       # notes / troubleshooting: `when` matching, labels, validation, schema
 pnpm test:hardware-links                # Hardware-only link variant selection
 pnpm test:hardware                      # Hardware profile rules: Rubin's image and Docker-only install, precision, generation overrides

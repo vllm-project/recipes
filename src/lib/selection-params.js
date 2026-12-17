@@ -40,3 +40,30 @@ export function applyBuilderQueryUpdates(params, updates, recommended, currentSt
   }
   return layoutChanged;
 }
+
+/**
+ * The query that opens the builder on a preset (the Presets tab's "Use this
+ * preset" link, and the Markdown's preset links). It is written the way the
+ * builder writes its own address bar: `variant=default` stays implicit, so the
+ * link proves a reload of that address bar keeps the preset too.
+ * `scripts/test-preset-links.mjs` resolves it for every preset of every recipe.
+ */
+export function presetLinkQuery(key, preset, point = null) {
+  const q = new URLSearchParams({ hardware: preset.hardware });
+  const variant = preset.variants?.[0];
+  if (variant && variant !== "default") q.set("variant", variant);
+  if (preset.strategy) q.set("strategy", preset.strategy);
+  // A multi_node_* strategy is offered only above one node: without a count,
+  // a model that fits one node opens at 1 and the preset is dropped. Its own
+  // `select.nodes` (the point's first), else 2; a higher GPU floor still grows.
+  if (preset.strategy?.startsWith("multi_node_")) {
+    // The point in effect: the linked one, else the default, else the first.
+    const points = Object.entries(preset.points || {});
+    const ptKey = point ?? (points.find(([, pt]) => pt.default) || points[0])?.[0];
+    const pt = ptKey ? preset.points[ptKey] : null;
+    q.set("nodes", String(pt?.select?.nodes ?? preset.select?.nodes ?? 2));
+  }
+  q.set("preset", key);
+  if (point) q.set("point", point);
+  return q.toString();
+}
