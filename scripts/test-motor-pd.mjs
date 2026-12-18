@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { pdConnectorUnavailableReason } from "../src/lib/command-synthesis.js";
+import { pdConnectorUnavailableReason, pdLayoutRouters } from "../src/lib/command-synthesis.js";
+import { presetLinkQuery } from "../src/lib/selection-params.js";
 import { pdInstanceTransfer } from "../src/lib/pd-instances.js";
 import { getAllRecipes } from "../src/lib/recipes.js";
 import { buildVariantRendering, renderCommand, resolveSelection } from "../src/lib/recipe-render.js";
@@ -135,6 +136,30 @@ test("the strategy embedded in a non-target PD recipe does not advertise Motor",
   assert.ok(strategies.pd_cluster.motor);
 });
 
+function pdQuery(key, preset) {
+  const query = new URLSearchParams(presetLinkQuery(key, preset));
+  query.set("strategy", "pd_cluster");
+  query.set("nodes", "2");
+  return query;
+}
+
+test("an Ascend preset without a variant restriction opens on the default variant", () => {
+  const recipe = fixture({
+    prefill: { nodes: 1, parallelism: "tp", tp: 8 },
+    decode: { nodes: 1, parallelism: "tp", tp: 8 },
+  }, { pd_router: "ascend" });
+  const query = pdQuery("motor", recipe.presets.motor);
+  assert.equal(query.has("variant"), false);
+  assert.equal(resolveSelection(recipe, query, strategies, taxonomy).rendering.pd_router, "ascend");
+});
+
+test("a missing router selection preserves the required transfer router", () => {
+  const hw = taxonomy.hardware_profiles.ascend_950dt;
+  const transfer = { router: "ascend" };
+  assert.deepEqual(pdLayoutRouters({}, hw, "ascend_950dt", undefined, transfer, true), ["ascend"]);
+  assert.deepEqual(pdLayoutRouters({}, hw, "ascend_950dt", {}, transfer, true), ["ascend"]);
+});
+
 test("only the eight tutorial models offer Motor, preserving Ascend defaults and worker commands", () => {
   const models = new Set([
     "deepseek-ai/DeepSeek-V4.1-Flash", "moonshotai/Kimi-K3.1-Pro", "zai-org/GLM-5.2",
@@ -147,9 +172,7 @@ test("only the eight tutorial models offer Motor, preserving Ascend defaults and
     let checked = false;
     for (const [key, preset] of Object.entries(recipe.presets || {})) {
       if (preset.select?.pd_router !== "ascend" || preset.pd_launch) continue;
-      const query = new URLSearchParams({
-        hardware: preset.hardware, variant: preset.variants[0], strategy: "pd_cluster", preset: key, nodes: 2,
-      });
+      const query = pdQuery(key, preset);
       const read = () => resolveSelection(recipe, query, strategies, taxonomy).rendering;
       const original = read();
       query.set("pd_router", "motor");

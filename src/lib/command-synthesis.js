@@ -620,12 +620,13 @@ export function supportsMotor(recipe, strategy, hwProfile, select, poolLaunch) {
 // PCP and independent instances pin the router and connector. Plain DP supports the
 // native router when the preset selects an Ascend-family router (proxy or Motor coordinator).
 export function pdLayoutRouters(recipe, hwProfile, hwProfileId, select, requiredTransfer, allowMotor = false) {
-  const routers = allowMotor ? [select.pd_router, select.pd_router === "motor" ? "ascend" : "motor"] : [select?.pd_router];
-  if (allowMotor && requiredTransfer) return routers;
-  if (requiredTransfer) return [requiredTransfer.router];
+  const router = select?.pd_router;
+  const ascendRouter = router === "ascend" || router === "motor";
+  const offerMotor = allowMotor && ascendRouter;
+  const routers = offerMotor ? [router, router === "motor" ? "ascend" : "motor"] : [router];
+  if (requiredTransfer) return offerMotor ? routers : [requiredTransfer.router];
   if (!["prefill", "decode"].some((role) => pdRoleValue(recipe, role, "dp", hwProfile, hwProfileId) != null)) return null;
-  const ascendFamily = hwProfile?.brand === "Huawei"
-    && (select?.pd_router === "ascend" || select?.pd_router === "motor");
+  const ascendFamily = hwProfile?.brand === "Huawei" && ascendRouter;
   return ascendFamily ? [...routers, "vllm"] : ["vllm"];
 }
 
