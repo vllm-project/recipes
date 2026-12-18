@@ -147,6 +147,27 @@ popovers should open without clipping. While `pnpm dev` runs,
 `pnpm content:watch` re-assembles when you add or remove files in a local
 source.
 
+### Record a single-user benchmark
+
+Every recipe change should say how fast the configuration it was tested on
+serves **one user**, so the next change can show whether it is faster:
+
+1. In the preview, select the exact configuration you ran (hardware, variant,
+   strategy, features, preset…).
+2. Open the **Benchmarks** tab. It shows the protocol's `vllm bench serve`
+   command for that selection; run it against the server started with the
+   command above (concurrency 1).
+3. Click **Copy benchmarks: entry**, paste it into the recipe YAML, and fill in
+   `tps_per_user` (1000 / "Mean TPOT (ms)"), `tpot_ms`, `ttft_ms`,
+   `vllm_version` and `source` (link the PR or the result JSON).
+4. The page now shows the number under the command and ranks it against the
+   other configurations on that hardware.
+
+If your change alters a command that already has an entry, the old entry turns
+stale (the build warns). Re-measure with the same protocol and add a new entry
+next to it — the tab shows the gain over the previous measurement. Details:
+[SCHEMA.md → Single-user benchmarks](SCHEMA.md#single-user-benchmarks).
+
 ## Commit style
 
 In the owning repo, stage **only** the new recipe YAML, and sign off the

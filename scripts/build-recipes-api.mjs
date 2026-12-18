@@ -29,6 +29,7 @@ import { buildRecipeSchema } from "../src/lib/recipe-schema.js";
 import { BASELINE, effectivePreset, presetImage, presetPoints, presetSelect, resolvePresetKey, validatePresets, withPreset } from "../src/lib/recipe-presets.js";
 import { hasExternalModelReference, hasManualModelScopeEnv } from "../src/lib/checkpoint-link.js";
 import { CONTEXT_KINDS, validateContextEntries } from "../src/lib/recipe-context.js";
+import { resolveBenchmarks, validateBenchmarks } from "../src/lib/recipe-benchmarks.js";
 import { missingGuideSections } from "../src/lib/recipe-lint.js";
 import {
   pickDefaultHardware,
@@ -719,6 +720,17 @@ for (const file of findYamlFiles(modelsDir)) {
   if (missingSections.length) {
     console.warn(`  ⚠ ${sourceRel(file)}: guide has no ${missingSections.map((name) => `## ${name}`).join(" or ")} section`);
   }
+  // Single-user benchmarks: re-render each entry's config and compare with the
+  // fingerprint it was measured on. Stale entries and the policy are warnings
+  // (an upstream edit must not break a lock bump); a config the builder can't
+  // honor is an error.
+  let resolvedBenchmarks = [];
+  if (r.benchmarks?.length || taxonomy.benchmark_policy?.required_from) {
+    resolvedBenchmarks = resolveBenchmarks(r, strategies, taxonomy);
+    const { errors: benchErrors, warnings: benchWarnings } = validateBenchmarks(r, strategies, taxonomy, resolvedBenchmarks);
+    if (benchErrors.length) throw new Error(`Invalid benchmarks in ${sourceRel(file)}:\n  - ${benchErrors.join("\n  - ")}`);
+    for (const w of benchWarnings) console.warn(`  ⚠ ${sourceRel(file)}: ${w}`);
+  }
   // Derive HF identity from path. Only `hf_id` is exposed in the public JSON;
   // `org` and `repo` are trivially `hf_id.split("/")` for consumers.
   const rel = path.relative(modelsDir, file);
@@ -805,6 +817,12 @@ for (const file of findYamlFiles(modelsDir)) {
   // Which repo owns this recipe (and which overlays merged into it), so agents
   // can trace a command back to the YAML that produced it.
   r.source = provenance[parentHfId] || null;
+  // Benchmarks as resolved: whether each still describes its config's command
+  // (`stale`), its rank among current entries on the same hardware + protocol,
+  // and its gain over the previous measurement of the same config.
+  if (resolvedBenchmarks.length) {
+    r.benchmarks = resolvedBenchmarks.map(({ index: _i, adjusted: _a, error: _e, ...b }) => b);
+  }
   // JSON at /<org>/<repo>.json — mirrors HF URL scheme.
   const out = writeRecipeJson(parentHfId, r);
   recipes.push(out);

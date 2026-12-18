@@ -488,6 +488,33 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
       // the builder when `when` matches the selection.
       notes: { type: "array", items: obj({ title: { type: "string" }, when, body: { type: "string" } }, { required: ["when", "body"] }) },
       troubleshooting: { type: "array", items: obj({ title: { type: "string" }, when, body: { type: "string" } }, { required: ["title", "body"] }) },
+      // Single-user reference benchmarks (recipe-benchmarks.js): one measured
+      // number per complete builder configuration.
+      benchmarks: {
+        type: "array",
+        items: obj({
+          config: {
+            description: "The builder selection, as its share-link query string or a map of the same params",
+            anyOf: [
+              { type: "string", minLength: 1 },
+              { type: "object", properties: { hardware: gpuId }, required: ["hardware"], additionalProperties: { type: ["string", "number", "boolean", "array", "object"] } },
+            ],
+          },
+          command_fingerprint: { type: "string", pattern: "^[0-9a-f]{12}$", description: "Fingerprint of the serve command the builder rendered for `config` when measured" },
+          protocol: { enum: Object.keys(taxonomy?.benchmark_protocols || {}) },
+          tps_per_user: { type: "number", exclusiveMinimum: 0, description: "1000 / mean TPOT (ms) at concurrency 1" },
+          tpot_ms: { type: "number", exclusiveMinimum: 0 },
+          ttft_ms: { type: "number", exclusiveMinimum: 0 },
+          output_throughput: { type: "number", exclusiveMinimum: 0 },
+          acceptance_length: { type: "number", minimum: 1, description: "Spec decoding: mean accepted tokens per step" },
+          vllm_version: { type: "string", minLength: 1 },
+          image: { type: "string" },
+          date,
+          contributor: { type: "string" },
+          source: obj({ label: { type: "string" }, href: { type: "string" } }, { required: ["href"] }),
+          notes: { type: "string" },
+        }, { required: ["config", "command_fingerprint", "protocol", "tps_per_user", "vllm_version", "date", "source"] }),
+      },
       advanced_options: { type: "array", items: { type: "object" } },
       omni: obj({
         serve_binary: { type: "string" },

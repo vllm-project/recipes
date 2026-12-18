@@ -1,7 +1,7 @@
 "use client";
 
 // The reference tabs below the command builder (Guide · Presets ·
-// Troubleshooting), following its selection: the active preset is marked,
+// Benchmarks · Troubleshooting), following its selection: the active preset is marked,
 // and troubleshooting entries matching the selection come first.
 // What applies to the command itself (`notes`, links to matching issues)
 // renders inside the command block (CommandNote). Content (Markdown) is
@@ -10,10 +10,11 @@
 // DOM, so no content is lost to search or to find-in-page.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ExternalLink, Link2 } from "lucide-react";
+import { Check, Copy, ExternalLink, Gauge, Link2 } from "lucide-react";
 import { requestPreset, useSelection } from "@/lib/selection-store";
 import { holdInPlace } from "@/lib/hold-in-place";
 import { whenMatches } from "@/lib/recipe-context";
+import { benchmarkStub, benchmarksForFingerprint, protocolBenchCommand } from "@/lib/recipe-benchmarks";
 
 function HeadingLink({ id }) {
   return (
@@ -232,6 +233,190 @@ function Issue({ t }) {
   );
 }
 
+
+// ── Benchmarks ─────────────────────────────────────────────────────────────
+
+const CONFIG_LABEL_SKIP = new Set(["hardware"]);
+
+// A config's params as short chips ("FP8", "TP", "Reasoning", "MTP"…), from
+// its share query; hardware is the group heading.
+function configChips(query, { strategyLabels }) {
+  const q = new URLSearchParams(query);
+  const chips = [];
+  for (const [k, v] of q.entries()) {
+    if (CONFIG_LABEL_SKIP.has(k) || v === "") continue;
+    if (k === "variant") chips.push(v.toUpperCase());
+    else if (k === "strategy") chips.push(strategyLabels[v] || v);
+    else if (k === "features") chips.push(...v.split(",").filter(Boolean).map((f) => f.replace(/_/g, " ")));
+    else if (k === "nodes") { if (v !== "1") chips.push(`${v} nodes`); }
+    else if (k === "frontend") { if (v !== "python") chips.push(`${v} frontend`); }
+    else chips.push(`${k}=${v}`);
+  }
+  return chips;
+}
+
+function CopyButton({ text, label }) {
+  const [done, setDone] = useState(false);
+  return (
+    <button
+      type="button"
+      onClick={() => {
+        navigator.clipboard?.writeText(text).then(() => { setDone(true); setTimeout(() => setDone(false), 1500); });
+      }}
+      className="inline-flex items-center gap-1 rounded-md border border-vllm-blue/40 px-2 py-0.5 text-xs font-medium text-vllm-blue hover:bg-vllm-blue/10"
+    >
+      {done ? <Check size={12} aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
+      {done ? "Copied" : label}
+    </button>
+  );
+}
+
+function pctLabel(p) {
+  if (p == null) return null;
+  return `${p >= 0 ? "+" : ""}${p}%`;
+}
+
+function BenchmarkRow({ b, strategyLabels, active }) {
+  const id = `benchmark-${b.index}`;
+  return (
+    <tr id={id} className={`scroll-mt-24 align-top ${active ? "bg-vllm-blue/[0.05]" : ""} ${b.stale ? "text-muted-foreground" : ""}`}>
+      <td className="py-2 pr-3 font-mono text-sm font-semibold tabular-nums whitespace-nowrap">
+        {b.tps_per_user}
+        {!b.stale && b.rank === 1 && b.peers > 1 && <span className="ml-1.5 rounded bg-emerald-500/15 px-1 py-px text-[10px] font-medium text-emerald-600">fastest</span>}
+        {active && <span className="ml-1.5 rounded bg-vllm-blue/15 px-1 py-px text-[10px] font-medium text-vllm-blue">this command</span>}
+      </td>
+      <td className="py-2 pr-3">
+        <span className="flex flex-wrap gap-1">
+          {configChips(b.config_query, { strategyLabels }).map((l) => (
+            <span key={l} className="rounded border border-foreground/15 px-1.5 py-px font-mono text-[11px] text-muted-foreground">{l}</span>
+          ))}
+        </span>
+        {b.notes && <p className="mt-1 text-xs text-muted-foreground">{b.notes}</p>}
+        {b.stale && <p className="mt-1 text-[11px]">Measured on an earlier command (#{b.measured_fingerprint}); this config now renders #{b.fingerprint}.</p>}
+      </td>
+      <td className="py-2 pr-3 text-xs whitespace-nowrap">
+        {[b.tpot_ms && `TPOT ${b.tpot_ms} ms`, b.ttft_ms && `TTFT ${b.ttft_ms} ms`, b.acceptance_length && `AL ${b.acceptance_length}`].filter(Boolean).join(" · ") || "—"}
+      </td>
+      <td className="py-2 pr-3 text-xs whitespace-nowrap">
+        {b.vs_best_other != null && <div title="vs the fastest other current configuration on this hardware and protocol">{pctLabel(b.vs_best_other)} vs next best</div>}
+        {b.vs_previous && <div title={`vs ${b.vs_previous.tps_per_user} tok/s measured on ${b.vs_previous.date} for the same config`}>{pctLabel(b.vs_previous.pct)} vs {b.vs_previous.date}</div>}
+        {b.vs_best_other == null && !b.vs_previous && "—"}
+      </td>
+      <td className="py-2 pr-3 text-xs whitespace-nowrap">vLLM {b.vllm_version}<div className="text-muted-foreground">{b.date}</div></td>
+      <td className="py-2 text-xs whitespace-nowrap">
+        <div className="flex flex-col gap-0.5">
+          {!b.stale && <a href={`?${b.config_query}#recipe-builder`} className="text-vllm-blue hover:underline">Open config</a>}
+          <SourceLink source={b.source} />
+        </div>
+      </td>
+    </tr>
+  );
+}
+
+function BenchmarksPanel({ benchmarks, protocols, hardware, strategyLabels, sel }) {
+  const protocolIds = Object.keys(protocols);
+  const [protocolId, setProtocolId] = useState(protocolIds.find((k) => protocols[k].default) || protocolIds[0]);
+  const matches = sel ? benchmarksForFingerprint(benchmarks, sel.fingerprint) : [];
+  const groups = useMemo(() => {
+    const order = Object.keys(hardware);
+    const byHw = new Map();
+    for (const b of benchmarks) {
+      const key = `${b.hardware}|${b.protocol}`;
+      if (!byHw.has(key)) byHw.set(key, []);
+      byHw.get(key).push(b);
+    }
+    const rank = (k) => { const i = order.indexOf(k.split("|")[0]); return i < 0 ? order.length : i; };
+    return [...byHw.entries()].sort((a, b) => rank(a[0]) - rank(b[0])).map(([k, list]) => [k, [
+      ...list.filter((b) => !b.stale).sort((x, y) => y.tps_per_user - x.tps_per_user),
+      ...list.filter((b) => b.stale).sort((x, y) => String(y.date).localeCompare(String(x.date))),
+    ]]);
+  }, [benchmarks, hardware]);
+
+  const protocol = protocols[protocolId];
+  const stub = sel?.fingerprint && protocol ? benchmarkStub({
+    query: sel.query, fingerprint: sel.fingerprint, protocolId, protocol, modelId: sel.modelId,
+    today: new Date().toISOString().slice(0, 10),
+  }) : null;
+  const benchCmd = protocol ? protocolBenchCommand(protocol, { modelId: sel?.modelId || "<model>" }) : null;
+
+  return (
+    <div className="space-y-4">
+      <p className="text-sm text-muted-foreground">
+        One number per exact command: decode speed a <strong>single user</strong> sees (output tokens/s = 1000 / mean TPOT,
+        concurrency 1), measured with a fixed protocol. With batching out of the way it is fixed once hardware, checkpoint,
+        strategy, features and flags are — so a recipe change that claims to be faster can show by how much. An entry stays
+        attached to the command it was measured on; when the recipe changes that command, the entry moves to the history and
+        the change needs a new measurement.
+      </p>
+
+      <div className="rounded-lg border border-foreground/10 px-4 py-3">
+        <div className="flex flex-wrap items-center gap-2 text-sm font-medium">
+          <Gauge size={14} aria-hidden="true" />
+          This configuration
+          {sel?.fingerprint && <span className="font-mono text-[11px] font-normal text-muted-foreground">#{sel.fingerprint}</span>}
+        </div>
+        {!sel ? (
+          <p className="mt-1 text-sm text-muted-foreground">Pick a configuration in the builder above.</p>
+        ) : matches.length ? (
+          <p className="mt-1 text-sm">
+            <span className="font-mono font-semibold">{matches[0].tps_per_user}</span> tok/s per user ({matches[0].protocol_label}, vLLM {matches[0].vllm_version}, {matches[0].date}).{" "}
+            <a href={`#benchmark-${matches[0].index}`} className="text-vllm-blue hover:underline">See it in the table ↓</a>
+            <span className="block text-xs text-muted-foreground">A change that alters this command needs a new measurement with the same protocol:</span>
+          </p>
+        ) : (
+          <p className="mt-1 text-sm text-muted-foreground">Not measured yet. To add it, start the command above, run this against it, and record the result:</p>
+        )}
+        {sel?.fingerprint && (
+          <div className="mt-2 space-y-2">
+            {protocolIds.length > 1 && (
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <span className="text-muted-foreground">Protocol</span>
+                {protocolIds.map((id) => (
+                  <button key={id} type="button" onClick={() => setProtocolId(id)} title={protocols[id].description}
+                    className={`rounded-md border px-2 py-0.5 ${id === protocolId ? "border-vllm-blue/50 bg-vllm-blue/10 text-vllm-blue" : "border-foreground/15 text-muted-foreground hover:text-foreground"}`}>
+                    {protocols[id].label}
+                  </button>
+                ))}
+              </div>
+            )}
+            {protocol?.description && <p className="text-xs text-muted-foreground">{protocol.description}</p>}
+            {benchCmd && <pre className="overflow-x-auto rounded-md bg-[var(--command-bg)] p-3 font-mono text-[11px] text-[var(--command-fg)]">{benchCmd}</pre>}
+            <div className="flex flex-wrap items-center gap-2">
+              {benchCmd && <CopyButton text={benchCmd} label="Copy bench command" />}
+              {stub && <CopyButton text={stub} label="Copy benchmarks: entry (YAML)" />}
+              <span className="text-xs text-muted-foreground">Paste it into the recipe YAML, fill in the measured values, and include it in the PR.</span>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {groups.length === 0 ? (
+        <p className="text-sm text-muted-foreground">No single-user benchmarks recorded for this recipe yet.</p>
+      ) : groups.map(([key, list]) => {
+        const [hw] = key.split("|");
+        return (
+          <div key={key}>
+            <div className="mb-1 flex flex-wrap items-baseline gap-2">
+              <span className="font-mono text-sm font-semibold">{hardware[hw]?.display_name || hw}</span>
+              <span className="text-xs text-muted-foreground">{list[0].protocol_label}</span>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left">
+                <thead className="text-[11px] uppercase tracking-wider text-muted-foreground">
+                  <tr><th className="pb-1 pr-3 font-medium">tok/s/user</th><th className="pb-1 pr-3 font-medium">Configuration</th><th className="pb-1 pr-3 font-medium">Latency</th><th className="pb-1 pr-3 font-medium">Δ</th><th className="pb-1 pr-3 font-medium">Measured</th><th className="pb-1 font-medium" /></tr>
+                </thead>
+                <tbody className="divide-y divide-foreground/10">
+                  {list.map((b) => <BenchmarkRow key={b.index} b={b} strategyLabels={strategyLabels} active={!b.stale && b.fingerprint === sel?.fingerprint} />)}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 // Open every <details> around `el` (and a preset's runbook, which the
 // builder's Preset row links to as #preset-<key>), then bring it into view.
 function reveal(el) {
@@ -259,11 +444,11 @@ function useRevealHashOnSelection(ready, within) {
   }, [ready, within]);
 }
 
-// Guide · Presets · Troubleshooting as tabs. Empty tabs are dropped; with a
+// Guide · Presets · Benchmarks · Troubleshooting as tabs. Empty tabs are dropped; with a
 // single tab left there is no tab bar. Inactive panels use
 // hidden="until-found", so find-in-page still reaches them and switches the
 // tab (beforematch). A #hash inside a panel selects its tab first.
-export function ReferenceTabs({ hfId, hardware, strategyLabels, presets, troubleshooting, guide, defaultHardware }) {
+export function ReferenceTabs({ hfId, hardware, strategyLabels, presets, troubleshooting, benchmarks = null, benchmarkProtocols = {}, guide, defaultHardware }) {
   const sel = useSelection(hfId);
   const mine = sel ? troubleshooting.filter((t) => whenMatches(t.when, sel, hardware)) : troubleshooting;
   const other = sel ? troubleshooting.filter((t) => !whenMatches(t.when, sel, hardware)) : [];
@@ -272,6 +457,7 @@ export function ReferenceTabs({ hfId, hardware, strategyLabels, presets, trouble
   const tabs = [
     guide && { id: "recipe-guide", label: "Guide" },
     presets.length && { id: "presets", label: "Presets", count: presets.length },
+    benchmarks && { id: "benchmarks", label: "Benchmarks", count: benchmarks.filter((b) => !b.stale).length, dot: !!(sel?.fingerprint && benchmarksForFingerprint(benchmarks, sel.fingerprint).length) },
     troubleshooting.length && { id: "troubleshooting", label: "Troubleshooting", count: sel ? mine.length : troubleshooting.length, dot: flagged },
   ].filter(Boolean);
   const [current, setCurrent] = useState(tabs[0]?.id);
@@ -380,6 +566,12 @@ export function ReferenceTabs({ hfId, hardware, strategyLabels, presets, trouble
           </p>
           {/* Fixed order (see PresetGroups): a card the reader clicks stays where it is. */}
           <PresetGroups hfId={hfId} presets={presets} hardware={hardware} strategyLabels={strategyLabels} sel={sel} defaultHardware={defaultHardware} />
+        </div></div>
+      )}
+
+      {benchmarks && (
+        <div {...panelProps("benchmarks")}><div className="px-5 pt-4 pb-5">
+          <BenchmarksPanel benchmarks={benchmarks} protocols={benchmarkProtocols} hardware={hardware} strategyLabels={strategyLabels} sel={sel} />
         </div></div>
       )}
 
