@@ -256,7 +256,7 @@ presets:
       vllm: "vllm/vllm-openai:nightly-e68efc68…"  # pins this GPU's docker command
       dynamo: "ffbbaaa6…"                         # shown with the preset; also pip: [...], model_revision
     select:                                       # builder choices the preset implies
-      pd_router: dynamo                           # vllm | dynamo | smg | ascend (pd_cluster only)
+      pd_router: dynamo                           # vllm | dynamo | smg | ascend | motor (pd_cluster only)
       pd_connector: moriio                        # nixl | mooncake | mooncake_ascend | moriio: KV transfer
       frontend: rust
       features: { tool_calling: false, spec_decoding: false }   # true/false, or a mode key
@@ -891,6 +891,38 @@ json_args:
       kv_connector: MooncakeHybridConnector
       # Other keys override the catalog defaults; null deletes a key.
 ```
+
+### MindIE-Motor Coordinator (`pd_router: motor`)
+
+For models listed in `strategies/pd_cluster.yaml` under `motor.models`, the PD Router
+row offers MindIE-Motor Coordinator alongside Ascend Router on Ascend PD presets
+using `mooncake_ascend`. The existing preset stays on Ascend Router by default.
+Use `?pd_router=motor` to switch the router while keeping the worker commands.
+Fixed `pd_launch` proxy stages are excluded. A preset can also select Motor directly.
+
+```yaml
+select: { pd_router: motor, pd_connector: mooncake_ascend, frontend: python }
+```
+
+`motor` accepts the same pools, node commands, `instances` lists and
+`data_parallel_lb` modes as `ascend`. The renderer emits `python3 -m coord` and
+spells the router endpoints in the coordinator's own grouping: one
+`--prefill`/`--decode` flag per **instance**, ports of one host comma-separated,
+and hosts of one instance semicolon-separated. An instance list therefore
+produces one flag per instance, while one DP pool spread over several nodes
+stays one flag.
+
+When the primary transfer connector sets `kv_connector_extra_config.use_layerwise: true`,
+the Coordinator uses CDP dispatch automatically. For explicit CDP dispatch, set
+`dispatch_mode` on the Motor preset and supply an address reachable from Decode.
+
+```yaml
+select: { pd_router: motor, pd_connector: mooncake_ascend, frontend: python, dispatch_mode: cdp }
+```
+
+The rendered command then uses `--dispatch-mode cdp` and `--host $ROUTER_HOST`
+(fill it in the Endpoints panel or `export ROUTER_HOST=...`). `router_port`
+sets the client-facing port exactly as for `ascend`.
 
 The named edit addresses the default transfer connector both on its own and
 inside `MultiConnector` when KV offload is enabled. Edit offload settings by

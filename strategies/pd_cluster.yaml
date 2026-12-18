@@ -100,7 +100,7 @@ connectors:
     description: "Ascend Mooncake KV transfer: V2 defaults, with implementation and settings overridable by model presets."
     docs: "https://docs.vllm.ai/projects/ascend/en/latest/tutorials/features/pd_disaggregation_mooncake_multi_node.html"
     brands: [Huawei]
-    routers: [ascend]
+    routers: [ascend, motor]
     prefill:
       config:
         kv_connector: MooncakeConnectorV2
@@ -157,6 +157,32 @@ ascend:
   docker: { host_network: true }
   script: "/vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py"
   layerwise_script: "/vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_layerwise_server_example.py"
+
+# MindIE-Motor Coordinator (`python3 -m coord`): registers already-running
+# vLLM P/D endpoints instead of proxying through the vLLM-Ascend proxy.
+# One --prefill/--decode flag per instance; ports of one host are comma-joined
+# and hosts of one instance are semicolon-joined. Ascend-only, and normally
+# selected by a hardware/variant-scoped preset.
+# `select.dispatch_mode: cdp` adds --dispatch-mode cdp for layerwise transfer
+# (it also needs a concrete ROUTER_HOST, not 0.0.0.0).
+motor:
+  display_name: "MindIE-Motor Coordinator"
+  description: "Start the Coordinator after the Prefill and Decode workers. For Docker, use an image with mindie-motor-coord installed."
+  brands: [Huawei]
+  data_parallel_lb: external
+  docs: "https://gitcode.com/Ascend/MindIE-Motor/blob/master/docs/zh/user_guide/deployment/vllm_ascend_coordinator.md"
+  docker: { host_network: true }
+  models:
+    - deepseek-ai/DeepSeek-V4.1-Flash
+    - zai-org/GLM-5.2
+    - zai-org/GLM-5.3-Flash
+    - moonshotai/Kimi-K3.1-Pro
+    - Qwen/Qwen3.5-397B-A17B
+    - Qwen/Qwen3.6-35B-A3B
+    - Qwen/Qwen3.8-27B
+    - stepfun-ai/Step-5-Preview
+  module: "coord"
+  install: 'uv pip install mindie-motor-coord'
 
 # HTTP PD keeps native vLLM workers; registration supplies NIXL metadata.
 smg:

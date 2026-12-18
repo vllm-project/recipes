@@ -300,6 +300,7 @@ function pdOptions(recipe, resolved, strategies) {
   ];
   const pd = strategies.pd_cluster;
   const routers = ["vllm", ...["dynamo", "smg", "ascend"].filter((key) => pd?.[key])];
+  if (pd?.motor?.models?.includes(recipe.hf_id) && resolved.rendering?.pd_connector === "mooncake_ascend") routers.push("motor");
   const values = (keys) => keys.map((key) => `\`${key}\``).join(", ");
   const hasInstances = resolved.rendering?.prefill?.instances || resolved.rendering?.decode?.instances;
   return [

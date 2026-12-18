@@ -64,6 +64,9 @@ Select the PD router and KV connector independently, subject to catalog compatib
 For Ascend, \`pd_router=ascend\` selects Ascend Router; \`pd_connector=mooncake_ascend\`
 selects Mooncake (Ascend). Each choice requires Ascend hardware, PD disaggregation
 and an active model preset that explicitly declares it in \`select\`.
+On supported Ascend PD presets, \`pd_router=motor\` switches to MindIE-Motor
+Coordinator with the same Mooncake (Ascend) workers. See \`motor.models\` in
+\`/strategies/pd_cluster.json\` for the model list.
 The catalog defaults to \`MooncakeConnectorV2\` with pool-size placeholders.
 Recipes can override the implementation and settings through existing named preset
 \`json_args\` edits, including when KV offload is composed; there is no name allowlist.

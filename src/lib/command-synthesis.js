@@ -609,13 +609,24 @@ export function fixedPdRoleMode(recipe, role, hwProfile, hwProfileId) {
   return mode ?? (dp > 1 ? "dep" : "tp");
 }
 
+// The Coordinator can replace the proxy without changing an existing worker layout.
+// Fixed pool launches have their own proxy stage and cannot switch routers.
+export function supportsMotor(recipe, strategy, hwProfile, select, poolLaunch) {
+  return !poolLaunch && hwProfile?.brand === "Huawei" && !!strategy?.motor?.models?.includes(recipe.hf_id)
+    && ["ascend", "motor"].includes(select?.pd_router) && select.pd_connector === "mooncake_ascend";
+}
+
 // The first choice is the fallback for a stale shared link or builder pick.
 // PCP and independent instances pin the router and connector. Plain DP supports the
-// native router when the preset selects the Ascend router.
-export function pdLayoutRouters(recipe, hwProfile, hwProfileId, select, requiredTransfer) {
+// native router when the preset selects an Ascend-family router (proxy or Motor coordinator).
+export function pdLayoutRouters(recipe, hwProfile, hwProfileId, select, requiredTransfer, allowMotor = false) {
+  const routers = allowMotor ? [select.pd_router, select.pd_router === "motor" ? "ascend" : "motor"] : [select?.pd_router];
+  if (allowMotor && requiredTransfer) return routers;
   if (requiredTransfer) return [requiredTransfer.router];
   if (!["prefill", "decode"].some((role) => pdRoleValue(recipe, role, "dp", hwProfile, hwProfileId) != null)) return null;
-  return hwProfile?.brand === "Huawei" && select?.pd_router === "ascend" ? ["ascend", "vllm"] : ["vllm"];
+  const ascendFamily = hwProfile?.brand === "Huawei"
+    && (select?.pd_router === "ascend" || select?.pd_router === "motor");
+  return ascendFamily ? [...routers, "vllm"] : ["vllm"];
 }
 
 export const NATIVE_PD_PCP_KV_OFFLOAD_REASON =
@@ -627,7 +638,7 @@ export function pdPcpDeployment(recipe, hwProfile, hwProfileId, select) {
   const router = select?.pd_router || "vllm";
   const connector = select?.pd_connector || "nixl";
   if (router === "vllm" && connector === "nixl") return { router, connector, offloadReason: NATIVE_PD_PCP_KV_OFFLOAD_REASON };
-  if (router === "ascend" && connector === "mooncake_ascend" && hwProfile?.brand === "Huawei") {
+  if ((router === "ascend" || router === "motor") && connector === "mooncake_ascend" && hwProfile?.brand === "Huawei") {
     const prefillMode = fixedPdRoleMode(recipe, "prefill", hwProfile, hwProfileId)
       ?? pdRoleValue(recipe, "prefill", "parallelism", hwProfile, hwProfileId) ?? "dep";
     return { router, connector, prefillMode, offloadReason: "Ascend PCP uses the preset's Mooncake transfer configuration. Additional KV offload is unavailable." };
@@ -677,8 +688,8 @@ export function ascendPdUnavailableReason(strategy, hwProfile, select, field) {
   if (strategy?.deploy_type !== "pd_cluster" || !isDynamoSupportedOnHardware(strategy.ascend, hwProfile)) {
     return "Ascend PD requires Ascend hardware and PD disaggregation.";
   }
-  const key = field === "pd_router" ? "ascend" : "mooncake_ascend";
-  if (select?.[field] !== key) {
+  const keys = field === "pd_router" ? ["ascend", "motor"] : ["mooncake_ascend"];
+  if (!keys.includes(select?.[field])) {
     return `Select a model preset that explicitly configures ${field === "pd_router" ? "Ascend Router" : "Mooncake (Ascend)"} for this hardware and variant.`;
   }
   return null;
@@ -697,8 +708,10 @@ export function pdConnectorUnavailableReason(connector, hwProfile, router = "vll
   }
   const routers = connector.routers || ["vllm"];
   if (!routers.includes(router)) {
-    const label = { vllm: "vLLM Router", dynamo: "Dynamo", smg: "SMG", ascend: "Ascend Router" };
-    return `${name} works behind ${routers.map((r) => label[r] || r).join(" or ")} only.`;
+    const label = { vllm: "vLLM Router", dynamo: "Dynamo", smg: "SMG", ascend: "Ascend Router", motor: "MindIE-Motor Coordinator" };
+    // Motor is model-specific. Shared connector hints must not advertise it on other recipes.
+    const visible = routers.includes("ascend") ? routers.filter((r) => r !== "motor") : routers;
+    return `${name} works behind ${visible.map((r) => label[r] || r).join(" or ")} only.`;
   }
   return null;
 }
@@ -2235,7 +2248,8 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
   const gen = normalizeGeneration(hwProfile.generation || hwProfile.gpu_generation);
   const gpuCount = typeof hwProfile.gpu_count === "number" ? hwProfile.gpu_count : 1;
   const sharedNode = strategy.deploy_type === "pd_cluster" && preset?.shared_node === true;
-  const instanceTransfer = pdInstanceTransfer(preset?.roles);
+  const instanceTransfer = pdInstanceTransfer(preset?.roles,
+    presetSelect?.pd_router === "motor" ? "motor" : "ascend");
   const hasPdInstances = !!instanceTransfer;
   if (sharedNode && hasPdInstances) throw new RangeError("PD shared_node cannot declare instances. Independent instances require dedicated nodes.");
   const hasDeviceList = strategy.deploy_type === "pd_cluster"
@@ -2335,15 +2349,23 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
     ? strategy.smg : null;
 
   let smgGrpc = !!smg && pdTransport === "grpc";
-  const ascendReason = hub?.unsupported_routers?.ascend || ascendPdUnavailableReason(strategy, hwProfile, presetSelect, "pd_router");
-  const ascend = pdRouter === "ascend" && !ascendReason ? strategy.ascend : null;
-  const routerKey = dynamo ? "dynamo" : smg ? "smg" : ascend ? "ascend" : "vllm";
-  const externalDp = strategy[routerKey]?.data_parallel_lb === "external";
+  const ascendReason = hub?.unsupported_routers?.ascend
+    || ascendPdUnavailableReason(strategy, hwProfile, presetSelect, "pd_router");
+  // Motor uses the same Ascend workers, so a hub that disables Ascend disables it too.
+  // It also needs the Mooncake (Ascend) transfer connector explicitly declared.
+  const motorReason = hub?.unsupported_routers?.motor || ascendReason
+    || (!supportsMotor(recipe, strategy, hwProfile, presetSelect, poolLaunch)
+      ? "MindIE-Motor Coordinator requires a supported Ascend PD preset with Mooncake (Ascend)." : null);
+  const motor = pdRouter === "motor" && !motorReason ? strategy.motor : null;
+  // Both routers run exactly the same Ascend workers and transfer validation.
+  const ascend = (motor || (pdRouter === "ascend" && !ascendReason)) ? strategy.ascend : null;
+  const routerKey = dynamo ? "dynamo" : smg ? "smg" : motor ? "motor" : ascend ? "ascend" : "vllm";
+  const externalDp = (ascend || strategy[routerKey])?.data_parallel_lb === "external";
   const prefillPcp = pdRoleValue(recipe, "prefill", "pcp", hwProfile, hwProfileId)
     ?? parallelSizeForHardware(strategy.prefill?.pcp, hwProfile, hwProfileId) ?? 1;
   const pdHasPcp = !poolLaunch && strategy.deploy_type === "pd_cluster" && prefillPcp > 1;
   const deployment = pdHasPcp && pdPcpDeployment(recipe, hwProfile, hwProfileId, presetSelect);
-  const ascendPdPcp = deployment?.router === "ascend";
+  const ascendPdPcp = ["ascend", "motor"].includes(deployment?.router);
   const nativePdPcp = pdHasPcp && !ascendPdPcp;
   const depRankFlag = (meta) => {
     if (meta.internalDp || (nativePdPcp && meta.nodes === 1)) return null;
@@ -2352,6 +2374,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
     return meta.dpLocal === 1 ? "--data-parallel-rank" : "--data-parallel-start-rank";
   };
   if (pdRouter === "ascend" && !ascend) routerUnavailableReason = ascendReason;
+  if (pdRouter === "motor" && !motor) routerUnavailableReason = motorReason;
 
   // One pool topology drives the node command, router endpoints and connector
   // metadata. Presets mount their role TP/PP here, before any of those consume it.
@@ -2456,7 +2479,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
       return { ...common, dpLocal, dpSize: dp, startRank, internalDp,
         instanceTopology: topology, structuredLaunch: { mp, headless, loadBalanceFlag, rankFlag, external } };
     }
-    const internalDp = routerKey === "ascend" && parallelism === "dep"
+    const internalDp = !!ascend && parallelism === "dep"
       && pdRoleValue(recipe, role, "data_parallel_lb", hwProfile, hwProfileId) === "internal";
     if (ascendPdPcp && role === "prefill" && internalDp) fail("Ascend PCP in legacy DEP mode requires external load balancing.");
     if (nativePdPcp && nodes < 1) fail("Native PCP requires dedicated role nodes.");
@@ -2477,6 +2500,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
 
   // PD KV transfer connector: the pick when this hardware and router can run
   // it, else the default, with the reason surfaced as for the router.
+  if (motor) pdConnectorPick = "mooncake_ascend";
   let pdConnectorSel = strategy.deploy_type === "pd_cluster" ? pdConnectorKey(strategy, pdConnectorPick) : null;
   let pdConnectorUnavailable = null;
   if (pdConnectorSel && pdConnectorPick && pdConnectorSel === pdConnectorPick) {
@@ -2487,7 +2511,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
   }
   const pdConnector = pdConnectorSel ? strategy.connectors[pdConnectorSel] : null;
   if (hasPdInstances) {
-    if (routerKey !== instanceTransfer.router || pdConnectorSel !== instanceTransfer.connector) {
+    if (!ascend || pdConnectorSel !== instanceTransfer.connector) {
       throw new RangeError("PD instances require the Ascend router and Mooncake (Ascend) connector.");
     }
     for (const role of ["prefill", "decode"]) {
@@ -2501,7 +2525,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
     }
   }
   if (pdHasPcp) {
-    if (!deployment || routerKey !== deployment.router || pdConnectorSel !== deployment.connector
+    if (!deployment || (ascendPdPcp ? !ascend : routerKey !== deployment.router) || pdConnectorSel !== deployment.connector
         || (pdRouter && pdRouter !== routerKey) || (pdConnectorPick && pdConnectorPick !== pdConnectorSel)) {
       throw new RangeError(ascendPdPcp ? "PD prefill: Ascend PCP requires an Ascend Router and Mooncake preset."
         : "PD prefill: native PCP requires vLLM Router with the NIXL connector.");
@@ -3609,25 +3633,62 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
         }
         return endpoints(role, meta, port, localEndpoints(meta));
       };
-      const ascendEndpoints = (role, meta, args) => {
-        if (!meta.instanceCount) return instanceEndpoints(role, meta, args);
-        return preset.roles[role].instances.flatMap((_, instance) => {
+      // Keep the instance boundaries: MindIE-Motor spells one instance per
+      // --prefill/--decode flag, while the Ascend proxy takes a flat list.
+      const roleInstanceEndpoints = (role, meta, args) => {
+        if (!meta.instanceCount) return [instanceEndpoints(role, meta, args)];
+        return preset.roles[role].instances.map((_, instance) => {
           if (instance === meta.currentInstance) return instanceEndpoints(role, meta, args);
           const pick = { instance, rank: 0 };
           return instanceEndpoints(role, roleMeta(role, pick), pdInstanceArgs(role, pick));
         });
       };
-      const pEndpoints = ascendEndpoints("prefill", pMeta, prefillArgs);
-      const dEndpoints = ascendEndpoints("decode", dMeta, decodeArgs);
-      const argv = ["python", ascend.script, "--host", "0.0.0.0", "--port", "$ROUTER_PORT",
-        "--prefiller-hosts", ...pEndpoints.map((ep) => ep.host), "--prefiller-ports", ...pEndpoints.map((ep) => String(ep.port)),
-        "--decoder-hosts", ...dEndpoints.map((ep) => ep.host), "--decoder-ports", ...dEndpoints.map((ep) => String(ep.port))];
-      const proxyArgs = argv.slice(1).map(shellQuote).join(" ");
-      const image = computeDockerMeta(recipe, variant, hwProfile, hwProfileId).image;
-      ascendRouter = { label: ascend.display_name, command: `python ${proxyArgs}`, argv,
-        ...(isDockerEnabled(recipe, variant, hwProfile) && {
-          dockerCommand: `docker run --rm --network host --entrypoint python ${shellQuote(image)} ${proxyArgs}`,
-        }) };
+      const pInstances = roleInstanceEndpoints("prefill", pMeta, prefillArgs);
+      const dInstances = roleInstanceEndpoints("decode", dMeta, decodeArgs);
+      if (!motor) {
+        const pEndpoints = pInstances.flat();
+        const dEndpoints = dInstances.flat();
+        const argv = ["python", ascend.script, "--host", "0.0.0.0", "--port", "$ROUTER_PORT",
+          "--prefiller-hosts", ...pEndpoints.map((ep) => ep.host), "--prefiller-ports", ...pEndpoints.map((ep) => String(ep.port)),
+          "--decoder-hosts", ...dEndpoints.map((ep) => ep.host), "--decoder-ports", ...dEndpoints.map((ep) => String(ep.port))];
+        const proxyArgs = argv.slice(1).map(shellQuote).join(" ");
+        const image = computeDockerMeta(recipe, variant, hwProfile, hwProfileId).image;
+        ascendRouter = { label: ascend.display_name, command: `python ${proxyArgs}`, argv,
+          ...(isDockerEnabled(recipe, variant, hwProfile) && {
+            dockerCommand: `docker run --rm --network host --entrypoint python ${shellQuote(image)} ${proxyArgs}`,
+          }) };
+      } else {
+        // One --prefill/--decode flag per instance. Within an instance, ports
+        // of one host are comma-joined and hosts are semicolon-joined.
+        const group = (endpoints) => {
+          const byHost = new Map();
+          for (const ep of endpoints) {
+            if (!byHost.has(ep.host)) byHost.set(ep.host, []);
+            byHost.get(ep.host).push(String(ep.port));
+          }
+          return [...byHost].map(([host, ports]) => `${host}:${ports.join(",")}`).join(";");
+        };
+        const layerwise = [prefillArgs, decodeArgs].some((args) =>
+          primaryTransferConfig(rawTransferConfigOf(args))?.kv_connector_extra_config?.use_layerwise === true);
+        const dispatch = layerwise ? "cdp" : presetSelect?.dispatch_mode || motor.dispatch_mode;
+        // cdp needs a concrete address reachable from Decode; cpcd can bind all.
+        const host = dispatch === "cdp" ? "$ROUTER_HOST" : "0.0.0.0";
+        const argv = ["python3", "-m", motor.module || "coord",
+          "--host", host, "--port", "$ROUTER_PORT",
+          ...(dispatch ? ["--dispatch-mode", dispatch] : []),
+          ...pInstances.map(group).flatMap((value) => ["--prefill", value]),
+          ...dInstances.map(group).flatMap((value) => ["--decode", value])];
+        // Group values carry `host:port,port;host:port`; double quotes keep
+        // the semicolons literal while `$PREFILL_NODE_n` still expands.
+        const shellValue = (value) => (/[:;]/.test(value) ? `"${value}"` : value);
+        const args = argv.slice(1).map(shellValue).join(" ");
+        const image = computeDockerMeta(recipe, variant, hwProfile, hwProfileId).image;
+        ascendRouter = { label: motor.display_name, command: `python3 ${args}`, argv,
+          ...(motor.install && { install: motor.install }),
+          ...(isDockerEnabled(recipe, variant, hwProfile) && {
+            dockerCommand: `docker run --rm --network host --entrypoint python3 ${shellQuote(image)} ${args}`,
+          }) };
+      }
     }
     const prefillEnv = buildEnv("prefill");
     const decodeEnv = buildEnv("decode");
@@ -3689,8 +3750,9 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
           return { ...roleMeta(role, pick), command: formatCommand(args), argv: formatArgv(args), env: buildEnv(role, pick) };
         },
       }),
-      orchestrator: dynamo ? "dynamo" : smg ? "smg" : ascend ? "ascend-proxy" : "vllm-router",
-      pdRouter: dynamo ? "dynamo" : smg ? "smg" : ascend ? "ascend" : "vllm",
+      orchestrator: dynamo ? "dynamo" : smg ? "smg" : motor ? "motor" : ascend ? "ascend-proxy" : "vllm-router",
+      // SMG may have fallen back after inspecting the final worker arguments.
+      pdRouter: dynamo ? "dynamo" : smg ? "smg" : motor ? "motor" : ascend ? "ascend" : "vllm",
       ...(ascend ? { frontendRequired: "python" } : {}),
       ...(smg ? { transport: smgGrpc ? "grpc" : "http" } : {}),
       ...(smgGrpc ? {

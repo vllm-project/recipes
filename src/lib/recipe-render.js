@@ -27,6 +27,7 @@ import {
   pdPoolModes,
   pdPcpDeployment,
   pdLayoutRouters,
+  supportsMotor,
   fixedPdRoleMode,
   resolveModeKey,
   resolveFrontend,
@@ -308,9 +309,9 @@ export function renderCommand(recipe, variantKey, strategy, hwId, nodeCount, fea
   }
   if (result.frontendRequired) applied.frontend = result.frontendRequired;
   if (result.pdRouter) applied.pdRouter = result.pdRouter;
-  if (applied.pdConnector === "mooncake_ascend") applied.pdConnector = result.kvConnector?.selected ?? null;
+  if (result.pdRouter === "motor" || applied.pdConnector === "mooncake_ascend") applied.pdConnector = result.kvConnector?.selected ?? null;
   if (opts.out) Object.assign(opts.out, applied);
-  if (strict && sel.pd_router === "ascend" && result.routerUnavailableReason) {
+  if (strict && (sel.pd_router === "ascend" || sel.pd_router === "motor") && result.routerUnavailableReason) {
     throw new Error(`Invalid preset ${presetPick}${pointPick ? ` at point ${pointPick}` : ""} in ${recipe.hf_id} (${hwId} / ${strategy}): ${result.routerUnavailableReason}`);
   }
   // A preset that names its KV transfer connector must get it.
@@ -637,7 +638,17 @@ export function buildVariantRendering(recipe, variantKey, hwId, strategies, taxo
   );
   if (!recommended) return null;
 
-  recommended.strategy_spec = strategies[recommendedStrategy];
+  const spec = strategies[recommendedStrategy];
+  recommended.strategy_spec = spec;
+  // Per-model JSON embeds the strategy catalog. Keep the global catalog intact
+  // and omit Motor where the current model cannot select it.
+  if (recommendedStrategy === "pd_cluster" && spec.motor && !spec.motor.models?.includes(recipe.hf_id)) {
+    const scoped = structuredClone(spec);
+    delete scoped.motor;
+    const mooncake = scoped.connectors?.mooncake_ascend;
+    if (mooncake?.routers) mooncake.routers = mooncake.routers.filter((r) => r !== "motor");
+    recommended.strategy_spec = scoped;
+  }
   recommended.hardware_profile = hwProfile;
 
   // Serving strategy for a Mooncake composition at a given nodes-per-instance
@@ -889,8 +900,10 @@ export function resolveSelection(recipe, query, strategies, taxonomy, { poolInpu
     if (sharedNode) nodeCount = 1;
     if (!eff?.pd_launch) {
       pcpDeployment = pdPcpDeployment(pdRecipe, hwProfile, hwId, eff?.select);
-      instanceTransfer = pdInstanceTransfer(eff?.roles);
-      layoutRouters = pdLayoutRouters(pdRecipe, hwProfile, hwId, eff?.select, pcpDeployment ?? instanceTransfer);
+      instanceTransfer = pdInstanceTransfer(eff?.roles,
+        eff?.select?.pd_router === "motor" ? "motor" : "ascend");
+      layoutRouters = pdLayoutRouters(pdRecipe, hwProfile, hwId, eff?.select, pcpDeployment ?? instanceTransfer,
+        supportsMotor(recipe, strategies.pd_cluster, hwProfile, eff?.select));
       fixedRoleModes = Object.fromEntries(["prefill", "decode"].map((r) => [r, fixedPdRoleMode(pdRecipe, r, hwProfile, hwId)]));
     }
     const poolModes = pdPoolModes(recipe);
@@ -907,7 +920,7 @@ export function resolveSelection(recipe, query, strategies, taxonomy, { poolInpu
       const reqNodes = parseIntParam(get(`${r}_nodes`));
       const nodes0 = reqNodes > 0 ? Math.min(MAX_NODES, reqNodes) : pdPoolDefaultNodes(pdRecipe, r, hwProfile, hwId, variant, devices);
       const nodesFor = (mode) => sharedNode ? 1 : Math.max(nodes0, nodesForStrategy(recipe, mode, devicesPerNode, hwId));
-      if (r === "decode" && pcpDeployment?.router === "ascend") {
+      if (r === "decode" && (pcpDeployment?.router === "ascend" || pcpDeployment?.router === "motor")) {
         decodeOptions = { modes: fixedRoleModes.decode ? [fixedRoleModes.decode] : available, defaultMode: defPar, nodesFor };
       }
       const rank = parseIntParam(get(`${r}_rank`));
@@ -921,7 +934,7 @@ export function resolveSelection(recipe, query, strategies, taxonomy, { poolInpu
 
   const advancedById = Object.fromEntries([...ADVANCED_OPTIONS, ...(recipe.advanced_options || [])].map((o) => [o.id, o]));
   const advanced = (get("advanced") || "").split(",").filter((id) => advancedById[id]);
-  const pdRouter = ["dynamo", "smg", "ascend"].includes(get("pd_router")) ? get("pd_router") : "vllm";
+  const pdRouter = ["dynamo", "smg", "ascend", "motor"].includes(get("pd_router")) ? get("pd_router") : "vllm";
   const pdConnector = strategies.pd_cluster?.connectors?.[get("pd_connector")] ? get("pd_connector") : null;
   const dcp = parseIntParam(get("dcp"));
 
@@ -1014,7 +1027,8 @@ export function resolveSelection(recipe, query, strategies, taxonomy, { poolInpu
     }
   }
   note("kv_offload", kvReq || applied.unavailableKvOffload, applied.kvOffload || "off", pcpDeployment
-    ? (pcpDeployment.router === "ascend" ? "unavailable with the preset's Ascend PCP transfer configuration" : "not yet validated with native PCP and NIXL")
+    ? (pcpDeployment.router === "ascend" || pcpDeployment.router === "motor"
+      ? "unavailable with the preset's Ascend PCP transfer configuration" : "not yet validated with native PCP and NIXL")
     : "not available for this hardware and strategy");
   note("frontend", get("frontend"), applied.frontend ?? frontend, "not supported by this recipe or variant");
   if (strategy === "pd_cluster" && rendering) note("pd_router", get("pd_router"), applied.pdRouter,

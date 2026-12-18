@@ -15,6 +15,7 @@
     "test:pd-connectors": "node --test scripts/test-pd-connectors.mjs",
     "test:ascend-pools": "node --env-file=scripts/fixtures/ascend-pool.env --test \"scripts/test-ascend-pool*.mjs\"",
     "test:pcp": "node --test scripts/test-pcp-native.mjs scripts/test-pcp-native-pd.mjs scripts/test-pcp-ascend-pd.mjs scripts/test-dcp-selector.mjs",
+    "test:motor": "node --test scripts/test-motor-pd.mjs",
     "test:ppu-platform": "node --test scripts/test-ppu-platform.mjs",
     "test:hcu-platform": "node --test scripts/test-hcu-platform.mjs",
     "validate": "node --experimental-vm-modules hooks/validate.mjs",

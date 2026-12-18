@@ -146,10 +146,11 @@ export function recordPdInstanceTransfer(config, role, meta, peers, engineIds) {
   return transfer.kv_connector;
 }
 
-// Independent instance lists currently target the Ascend proxy's explicit
-// backend lists and Mooncake transfer. URL and UI selections use the same pair.
-export function pdInstanceTransfer(roles) {
+// Independent instance lists target an Ascend-family router (the vLLM-Ascend
+// proxy or the MindIE-Motor Coordinator) and Mooncake transfer. URL and UI
+// selections use the same pair.
+export function pdInstanceTransfer(roles, router = "ascend") {
   return roles?.prefill?.instances || roles?.decode?.instances
-    ? { router: "ascend", connector: "mooncake_ascend" }
+    ? { router, connector: "mooncake_ascend" }
     : null;
 }

@@ -561,9 +561,13 @@ export function validatePresets(recipe, taxonomy, strategyIds, kvStoreIds = [], 
         if (!isObj(edit)) errors.push(`${at}.json_args.${f}: must be an object of keys to set (null deletes)`);
       }
     };
-    const checkSelect = (s, at) => {
+    const checkSelect = (s, at, base = null) => {
       if (!s) return;
       if (s.pd_router !== undefined && !isPd) errors.push(`${at}.pd_router: only a pd_cluster preset picks a PD router`);
+      if (s.dispatch_mode !== undefined) {
+        if (!isPd) errors.push(`${at}.dispatch_mode: only a pd_cluster preset picks a dispatch mode`);
+        else if ((s.pd_router ?? base?.pd_router) !== "motor") errors.push(`${at}.dispatch_mode: only the MindIE-Motor Coordinator uses it`);
+      }
       if (s.pd_connector !== undefined) {
         const c = pdConnectors[s.pd_connector];
         const brand = taxonomy?.hardware_profiles?.[p.hardware]?.brand;
@@ -703,7 +707,7 @@ export function validatePresets(recipe, taxonomy, strategyIds, kvStoreIds = [], 
       checkCompanions(pt, at);
       checkWidths({ ...p, ...pt }, at);
       checkTopology(pt, at);
-      checkSelect(pt.select, `${at}.select`);
+      checkSelect(pt.select, `${at}.select`, p.select);
       checkRoles(pt, at);
     }
   }
