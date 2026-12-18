@@ -1545,6 +1545,28 @@ export function maxVersion(a, b) {
   return a;
 }
 
+// A recipe whose own pip install pins one vLLM release (`uv pip install
+// vllm==0.32.0`, e.g. because an out-of-tree plugin pins it) is not a floor:
+// the page installs exactly that release, and newer ones are untested, so the
+// badge and metadata must not advertise "<version>+".
+export function pinnedVllmVersion(model = {}) {
+  const pip = model?.install?.pip;
+  const command = pip && pip !== false ? pip.command : "";
+  if (typeof command !== "string") return null;
+  // vllm has to be its own requirement, not the tail of another package name
+  // (`some-plugin-vllm==0.1.0`), and pip accepts whitespace around the operator.
+  const match = /(?:^|[\s"'])vllm\s*==\s*([0-9][0-9A-Za-z.+-]*)/.exec(command);
+  return match ? match[1] : null;
+}
+
+// The version a card shows: the pinned release when the install pins one,
+// otherwise the floor with a trailing "+".
+export function vllmVersionText(model = {}) {
+  const floor = String(model?.min_vllm_version ?? "").trim();
+  if (!floor) return "";
+  return pinnedVllmVersion(model) || `${floor}+`;
+}
+
 // The CUDA 12.9 counterpart of an upstream `vllm/vllm-openai` tag, or null
 // when none is published, so the Install block's cu129 toggle never
 // synthesizes a tag that doesn't exist. `minVllmVersion` is the version the

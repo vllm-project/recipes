@@ -13,7 +13,7 @@ import { CommandBuilder } from "@/components/recipes/CommandBuilder";
 import { CommandFallback } from "@/components/recipes/CommandFallback";
 import { CopyPage } from "@/components/recipes/CopyPage";
 import { resolveSelection } from "@/lib/recipe-render";
-import { vllmVersionLink } from "@/lib/command-synthesis";
+import { vllmVersionLink, vllmVersionText } from "@/lib/command-synthesis";
 import { GuideLinks } from "@/components/recipes/GuideLinks";
 import { ReferenceTabs } from "@/components/recipes/ConfigSections";
 import { whenLabels } from "@/lib/recipe-context";
@@ -58,7 +58,7 @@ export async function generateMetadata({ params }) {
   const metaLine = [paramStr, (model.architecture || "").toUpperCase(), ctxStr]
     .filter(Boolean)
     .join(" · ");
-  const versionStr = model.min_vllm_version ? `vLLM ${model.min_vllm_version}+` : "";
+  const versionStr = model.min_vllm_version ? `vLLM ${vllmVersionText(model)}` : "";
   // og:title follows the umbrella spec (PROD-5):
   //   "<Model Name> on vLLM — Serve command for <hardware list>"
   // The og:site_name already provides "vLLM Recipes" branding, so the on-vLLM
@@ -288,7 +288,7 @@ export default async function RecipePage({ params, searchParams }) {
             title={versionLink.title}
             className="inline-flex items-center rounded-md border border-border px-2 py-0.5 text-xs font-medium w-fit whitespace-nowrap transition-colors hover:border-vllm-blue/50 hover:text-vllm-blue"
           >
-            vLLM{/^\d/.test(String(recipe.model.min_vllm_version ?? "")) ? ` ${recipe.model.min_vllm_version}+` : ""}
+            vLLM{/^\d/.test(String(recipe.model.min_vllm_version ?? "")) ? ` ${vllmVersionText(recipe.model)}` : ""}
             {versionLink.nightly && <span className="ml-1 text-vllm-yellow">nightly</span>}
             <ExternalLink size={10} className="ml-1 opacity-50" />
           </a>}
