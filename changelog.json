@@ -1,4 +1,5 @@
 [
+{"date":"2026-12-18T14:29:00Z","repo":"vllm-project/vllm-ascend","sha":"b8a915851ee4da7ce8413ab95efbe421803e4024","title":"[Doc][Recipe] Add A3 W4A8C8 PD recipe for Qwen3.5-397B-A17B","pr":26664,"author":"nicokickcpython","recipes":[{"id":"Qwen/Qwen3.5-397B-A17B","status":"modified"}]},
 {"date":"2026-12-18T14:20:19Z","repo":"vllm-project/vllm-ascend","sha":"9cae3837cdeb846c76922b0e49d23fd46285a384","title":"[Doc][main] Modify the Step-5-Preview tutorial and recipe","pr":27063,"author":"chenzhh69","recipes":[{"id":"stepfun-ai/Step-5-Preview","status":"modified"}]},
 {"date":"2026-12-18T07:43:58Z","repo":"vllm-project/vllm-ascend","sha":"09e038d970cd7d232671a457dc5473b195367b7b","title":"[Doc][Recipe] Sync the Qwen3.8-27B recipe overlay with the C8 INT8 tutorial update","pr":26914,"author":"AJF-cmd","recipes":[{"id":"Qwen/Qwen3.8-27B","status":"modified"}]},
 {"date":"2026-12-18T07:26:36Z","repo":"vllm-project/vllm-ascend","sha":"a0429c27dc1b11af7b7a060448cbe1d5ff87d773","title":"[Doc][Recipe] Add A2 W4A8 six-host PD preset for MiniMax-M3.1-Flash","pr":26530,"author":"chenzhongsong93","recipes":[{"id":"MiniMaxAI/MiniMax-M3.1-Flash","status":"modified"}]},
