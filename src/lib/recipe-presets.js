@@ -60,6 +60,7 @@ import { envToExports } from "./env-format.js";
 import { validatePdInstanceDelta } from "./pd-instances.js";
 import { isAscendPoolOption, validateAscendPoolLaunch, validateSingleEnginePool } from "./ascend-pool-launch.js";
 import { applyEnvLayer } from "./recipe-env.js";
+import { hardwareKeyedValue } from "./hardware-keys.js";
 export { isAscendPoolOption } from "./ascend-pool-launch.js";
 
 export const BASELINE = "baseline";
@@ -575,6 +576,9 @@ export function validatePresets(recipe, taxonomy, strategyIds, kvStoreIds = [], 
       if (s.frontend !== undefined) {
         if (!frontends.includes(s.frontend)) errors.push(`${at}.frontend: unknown frontend "${s.frontend}"`);
         else if (recipe.model?.[`${s.frontend}_frontend`] === "unsupported") errors.push(`${at}.frontend: ${s.frontend} is unsupported by this recipe`);
+        else if (hardwareKeyedValue(taxonomy?.frontends?.[s.frontend]?.hardware, taxonomy?.hardware_profiles?.[p.hardware], p.hardware) === "unsupported") {
+          errors.push(`${at}.frontend: ${s.frontend} doesn't run on ${p.hardware}`);
+        }
       }
       for (const [f, v] of Object.entries(s.features || {})) {
         const feat = recipe.features?.[f];
