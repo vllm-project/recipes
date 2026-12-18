@@ -1,0 +1,40 @@
+name: single_node_dep
+deploy_type: single_node
+display_name: "Data + Expert Parallel"
+short_label: "DEP"                  # compact name for tight spots (Preset pills)
+orientation: throughput
+description: >
+  Single-node DEP. Expert layers are shared across all GPUs via EP,
+  dense layers run independently in DP groups. Best throughput for
+  MoE models on 8-GPU single nodes. For MoE models only.
+
+hardware_match:
+  min_gpus: 2
+  max_gpus: 8
+  multi_node: false
+  architecture: moe
+
+vllm_args:
+  - "--enable-expert-parallel"
+  - "--port"
+  - "8100"
+
+parallel_flag: "--data-parallel-size"
+
+companion:
+  label: "vLLM Router"
+  description: >-
+    Routes client requests across the DP ranks of the single engine
+    process. --intra-node-data-parallel-size must match the engine's
+    --data-parallel-size; consistent_hash keeps a conversation pinned to
+    the rank that already holds its prefix.
+  install: "uv pip install vllm-router"
+  start: after
+  command: |
+    vllm-router \
+      --host 0.0.0.0 \
+      --port 8000 \
+      --policy consistent_hash \
+      --intra-node-data-parallel-size {dp_size} \
+      --worker-urls http://localhost:{port} \
+      --worker-startup-timeout-secs 1800
