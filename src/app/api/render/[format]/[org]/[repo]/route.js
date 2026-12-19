@@ -4,7 +4,7 @@
 // shape. The query string is the page's own, so any shared builder link has
 // an agent-readable twin. A bare `/<hf_id>.json` stays the static file.
 
-import { findVariantRedirect, getRecipeByHfId } from "@/lib/recipes";
+import { checkpointVariantKey, findVariantRedirect, getRecipeByHfId } from "@/lib/recipes";
 import { loadStrategies } from "@/lib/strategies";
 import { loadTaxonomy } from "@/lib/taxonomy";
 import { resolveSelection } from "@/lib/recipe-render";
@@ -23,28 +23,36 @@ export async function GET(request, { params }) {
     if (v.endsWith(`.${format}`)) query.set(k, v.slice(0, -format.length - 1));
   }
   let recipe = getRecipeByHfId(org, repo);
+  let checkpoint;
   if (!recipe) {
     // A variant's own checkpoint id renders its parent recipe at that variant.
     const v = findVariantRedirect(org, repo);
     if (!v) return new Response(`No recipe for ${org}/${repo}\n`, { status: 404, headers: { "Content-Type": "text/plain; charset=utf-8" } });
     recipe = v.parent;
-    if (!query.get("variant")) query.set("variant", v.variantKey);
+    if (recipe.meta.supported_variants) {
+      checkpoint = recipe.variants[v.variantKey].model_id;
+      const key = checkpointVariantKey(recipe, checkpoint, query, loadTaxonomy().hardware_profiles);
+      if (key) query.set("variant", key);
+    } else if (!query.get("variant")) query.set("variant", v.variantKey);
   }
 
   const strategies = loadStrategies();
   const taxonomy = loadTaxonomy();
-  const resolved = resolveSelection(recipe, query, strategies, taxonomy);
-  const urls = selectionUrls(url.origin, recipe.hf_id, query, resolved.selection.hardware);
+  const resolved = resolveSelection(recipe, query, strategies, taxonomy, { checkpoint });
+  const urls = selectionUrls(url.origin, checkpoint || recipe.hf_id, query, resolved.selection.hardware);
 
   if (format === "json") {
     // Same top-level shape as the static `/<hf_id>/hw/<hw>.json` renderings,
     // plus the resolved selection and this configuration's other forms.
     return Response.json(
-      { hf_id: recipe.hf_id, ...resolved.rendering, selection: resolved.selection, page_url: urls.page, markdown_url: urls.md },
+      { hf_id: recipe.hf_id, ...resolved.rendering, selection: resolved.selection,
+        ...(resolved.error && { error: resolved.error, rendering: null }),
+        page_url: urls.page, markdown_url: urls.md },
       { status: resolved.rendering ? 200 : 422, headers: { "Cache-Control": CACHE } },
     );
   }
   return new Response(selectionMarkdown(recipe, resolved, { strategies, taxonomy, urls }), {
+    status: resolved.error ? 422 : 200,
     headers: {
       "Content-Type": "text/markdown; charset=utf-8",
       "Cache-Control": CACHE,
