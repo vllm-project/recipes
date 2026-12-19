@@ -1,4 +1,5 @@
 [
+{"date":"2026-12-19T09:49:09Z","repo":"vllm-project/vllm-ascend","sha":"16c4ce8c346333aab2a2700d747fc3a398e0d978","title":"[Doc][Recipe] Align Kimi K3.1 Pro presets with the A3 and 950DT PD tutorial","pr":27193,"author":"CuiZ2007","recipes":[{"id":"moonshotai/Kimi-K3.1-Pro","status":"modified"}]},
 {"date":"2026-12-19T04:05:15Z","repo":"vllm-project/vllm-ascend","sha":"3622ca33b3c20b26da34fca2725c9c0ed0a9df22","title":"[Doc][Recipe] Launch Qwen3.8-27B W8A8 inside an existing Ascend container","pr":27125,"author":"SOMEONEUNSEEN","recipes":[{"id":"Qwen/Qwen3.8-27B","status":"modified"}]},
 {"date":"2026-12-19T03:53:52Z","repo":"vllm-project/vllm-ascend","sha":"b7300f3ca4a8727ed7bba8384208f6cdfc0420bf","title":"[Doc][Recipes] Update MiniMax-M3.1-Flash on A3 and 950DT (A5)","pr":26689,"author":"oumaekumi","recipes":[{"id":"MiniMaxAI/MiniMax-M3.1-Flash","status":"modified"}]},
 {"date":"2026-12-19T03:04:16Z","repo":"vllm-project/vllm-ascend","sha":"c8abbaab178fdfb7456e855bb329c6a21512c136","title":"[Doc][Recipe] Add Hy4 Flash FP8 on Ascend 950DT","pr":26649,"author":"LostFox11","recipes":[{"id":"tencent/Hy4-flash","status":"added"}]},
