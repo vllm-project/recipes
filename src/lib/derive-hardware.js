@@ -59,12 +59,14 @@ export function deriveGenericVariants(recipe, hfId, { brands, source, taxonomy }
   const out = structuredClone(recipe);
   const envKeys = Object.keys(recipe.model?.base_env || {});
   const derived = {};
+  const generic = [];
   for (const [key, v] of eligible) {
     const genKey = uniqueKey(out.variants, `${key}_generic`);
     const precision = String(v.precision || "").toUpperCase();
+    // No label: the pill reads as the precision. The builder shows one pill
+    // per checkpoint (hiddenTwinVariants), so it never sits beside its source.
     const gen = {
       precision: v.precision,
-      label: `${precision} · generic`,
       vram_minimum_gb: v.vram_minimum_gb,
       description: `The ${v.label || precision} checkpoint with vLLM's defaults, derived from the ${source || "platform"} recipe. Not verified on this hardware.`,
       supported_hardware: other.map(([id]) => id),
@@ -81,9 +83,11 @@ export function deriveGenericVariants(recipe, hfId, { brands, source, taxonomy }
     if (typeof pin === "string" || (pin && typeof pin === "object" && ("nvidia" in pin || "cu129" in pin || "cu130" in pin))) {
       gen.docker_image = defaultDockerImages(gen.nightly_required === true || recipe.model?.nightly_required === true).nvidia;
     }
-    out.variants[genKey] = gen;
+    generic.push([genKey, gen]);
     derived[genKey] = key;
   }
+  // Generic variants lead: on NVIDIA/AMD they are what the reader picks from.
+  out.variants = { ...Object.fromEntries(generic), ...out.variants };
 
   // Unbranded install steps were written for the platform.
   if (Array.isArray(out.dependencies)) {

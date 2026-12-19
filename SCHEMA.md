@@ -431,8 +431,10 @@ sequence in `model.install.pip.command` and set `model.install.docker: false`.
 An overlay source (vllm-ascend) may own a whole recipe for a model vLLM has
 none for yet, covering only its own hardware. The assembler then gives each
 variant that serves the page's own checkpoint (no `model_id` of its own, or
-the page's) a `<variant>_generic` sibling for NVIDIA and AMD, labeled
-`<PRECISION> · generic` and described as derived and unverified. Write such a
+the page's) a `<variant>_generic` sibling for NVIDIA and AMD, listed first,
+labeled with its precision and described as derived and unverified. The
+Variant row shows one pill per checkpoint: the sibling on NVIDIA and AMD, the
+original on the platform's hardware. Write such a
 recipe so that what reaches other hardware is right there:
 
 - **Carries over:** `model.base_args`, the variant's `base_args`, `extra_args`

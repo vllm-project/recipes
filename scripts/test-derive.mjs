@@ -9,7 +9,8 @@ import yaml from "js-yaml";
 import { contentDir, loadProvenance } from "../src/lib/content-root.js";
 import { deriveGenericVariants, derivationChanges } from "../src/lib/derive-hardware.js";
 import { buildVariantRendering } from "../src/lib/recipe-render.js";
-import { recipeCoverage, recipeDerivation } from "../src/lib/recipe-coverage.js";
+import { hiddenTwinVariants, recipeCoverage, recipeDerivation } from "../src/lib/recipe-coverage.js";
+import { variantRunsOnHardware } from "../src/lib/command-synthesis.js";
 
 const dir = contentDir();
 const load = (f) => yaml.load(fs.readFileSync(f, "utf8"));
@@ -59,6 +60,8 @@ test("a variant serving the page's checkpoint gets a generic sibling with vLLM's
   assert.deepEqual(g.install, { pip: {}, docker: {} });
   assert.equal(g.docker_image, "vllm/vllm-openai:latest");
   assert.equal(recipe.variants.w8a8_generic, undefined); // another checkpoint
+  assert.equal(g.label, undefined);                    // the pill reads as its precision
+  assert.equal(Object.keys(recipe.variants)[0], "default_generic"); // listed first
   assert.deepEqual(recipe.dependencies[0].brand, "Huawei");
   assert.deepEqual(recipe.strategy_hardware.pd_cluster, { nvidia: "unsupported", amd: "unsupported" });
   assert.equal(recipe.strategy_hardware.single_node_tp, undefined);
@@ -116,4 +119,14 @@ test("meta.generic_variants: false opts out: no siblings, so the page keeps the 
   assert.equal(deriveGenericVariants(r, "org/m", opts), null);
   const c = recipeCoverage({ ...r, hf_id: "org/m", source: { role: "overlay", repo: "vllm-project/vllm-ascend" } }, taxonomy);
   assert.ok(c.missing_brands.includes("NVIDIA"));
+});
+
+test("the Variant row shows one pill per checkpoint: the generic one on NVIDIA/AMD, the source on the platform", () => {
+  const { recipe, derived } = deriveGenericVariants(ascendRecipe(), "org/m", opts);
+  const r = { ...recipe, source: { repo: "vllm-project/vllm-ascend", source: "vllm-ascend", role: "overlay", derived } };
+  const hidden = (id) => [...hiddenTwinVariants(r, (v) => variantRunsOnHardware(hw[id], v, id))].sort();
+  assert.deepEqual(hidden("h200"), ["default"]);
+  assert.deepEqual(hidden("mi355x"), ["default"]);
+  assert.deepEqual(hidden("ascend_910c"), ["default_generic"]);
+  assert.equal(hiddenTwinVariants(ascendRecipe(), () => true).size, 0); // not derived: nothing hidden
 });

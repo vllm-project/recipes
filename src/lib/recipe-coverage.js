@@ -95,6 +95,21 @@ export function recipeDerivation(recipe) {
   };
 }
 
+/**
+ * Variant keys the Variant row hides: a generic variant and its source serve
+ * the same checkpoint and read alike, so only the one that runs on the
+ * selected hardware is shown (`runsHere(variant)`); the source otherwise.
+ */
+export function hiddenTwinVariants(recipe, runsHere) {
+  const hidden = new Set();
+  for (const [gen, src] of Object.entries(recipeDerivation(recipe)?.variants || {})) {
+    const g = recipe.variants?.[gen];
+    if (!g || !recipe.variants?.[src]) continue;
+    hidden.add(runsHere(g) ? src : gen);
+  }
+  return hidden;
+}
+
 /** What a rendering of `variantKey` says about being derived, or null. */
 export function derivedVariantInfo(recipe, variantKey) {
   const d = recipeDerivation(recipe);
