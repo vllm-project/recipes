@@ -10,7 +10,7 @@ import { SELECTION_PARAMS, defaultFeaturesFor, synthesizeInstall } from "./recip
 import { envToExports } from "./env-format.js";
 import { formatInstanceTopology } from "./instance-topology.js";
 import { presetLinkQuery } from "./selection-params.js";
-import { brandsLabel, recipeCoverage } from "./recipe-coverage.js";
+import { brandsLabel, derivedVariantInfo, recipeCoverage } from "./recipe-coverage.js";
 import { poolConfigView, poolProcessDescription, poolLaunchGroups } from "./pool-stage-view.js";
 
 const fence = (code, lang = "bash") => {
@@ -377,6 +377,16 @@ function coverageLines(recipe, taxonomy) {
   ];
 }
 
+// A generic variant the assembler derived for other hardware: unverified.
+function derivedLines(recipe, resolved) {
+  const d = derivedVariantInfo(recipe, resolved.selection?.variant);
+  if (!d) return [];
+  return [
+    `> **Derived:** this command serves the checkpoint of the \`${d.from_variant}\` variant with vLLM's defaults. It was derived from the ${d.owner || d.source} recipe, which covers other hardware, and hasn't been verified on this hardware.`,
+    "",
+  ];
+}
+
 export function selectionMarkdown(recipe, resolved, { strategies, taxonomy, urls }) {
   const { rendering, options, selection } = resolved;
   const pool = rendering?.pd_launch || rendering?.single_engine_pool;
@@ -390,6 +400,7 @@ export function selectionMarkdown(recipe, resolved, { strategies, taxonomy, urls
     recipe.meta?.description ? `> ${recipe.meta.description.replace(/\s+/g, " ").trim()}` : null,
     recipe.meta?.description ? "" : null,
     ...coverageLines(recipe, taxonomy),
+    ...derivedLines(recipe, resolved),
     `Configuration: ${configLine(recipe, resolved, strategies)}`,
     "",
     ...(selection.adjusted?.length ? [

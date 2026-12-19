@@ -426,6 +426,31 @@ them in the `guide` instead.
 Unreleased, source-only support: put the complete clone/checkout/build
 sequence in `model.install.pip.command` and set `model.install.docker: false`.
 
+### Recipes an overlay source owns
+
+An overlay source (vllm-ascend) may own a whole recipe for a model vLLM has
+none for yet, covering only its own hardware. The assembler then gives each
+variant that serves the page's own checkpoint (no `model_id` of its own, or
+the page's) a `<variant>_generic` sibling for NVIDIA and AMD, labeled
+`<PRECISION> · generic` and described as derived and unverified. Write such a
+recipe so that what reaches other hardware is right there:
+
+- **Carries over:** `model.base_args`, the variant's `base_args`, `extra_args`
+  and `tp`, features and their parsers. Keep them hardware-agnostic: platform
+  flags belong in `hardware_overrides.<npu id>`.
+- **Stays on the platform:** `model.base_env` and the variant's `extra_env`,
+  `model.install`, `model.docker_image`, `hub`, `hardware_overrides`, presets,
+  and unbranded `dependencies` (they gain the source's brand). Multi-node and
+  PD strategies stay platform-only.
+- **No sibling** for a variant serving another checkpoint (an Ascend W8A8
+  repo), or whose args name an absolute path, such as a chat template inside
+  the platform's image.
+
+Each build renders every platform profile, variant and preset before and after
+adding the siblings. If anything differs, the recipe keeps only its platform
+variants and the build warns. When vllm adds the model itself, vllm's recipe
+wins (`defers_to`) and the siblings go with the copy.
+
 ### Removing inherited environment variables
 
 Use `remove_env` to omit named variables from the generated shell exports,

@@ -9,7 +9,7 @@ import { loadStrategies } from "@/lib/strategies";
 import { loadTaxonomy } from "@/lib/taxonomy";
 import { resolveSelection } from "@/lib/recipe-render";
 import { selectionMarkdown, selectionUrls } from "@/lib/recipe-markdown";
-import { recipeCoverage } from "@/lib/recipe-coverage";
+import { derivedVariantInfo, recipeCoverage } from "@/lib/recipe-coverage";
 
 // Content only changes on deploy, which purges the CDN cache.
 const CACHE = "public, max-age=300, s-maxage=86400, stale-while-revalidate=86400";
@@ -46,6 +46,7 @@ export async function GET(request, { params }) {
         ...resolved.rendering,
         selection: resolved.selection,
         ...(recipeCoverage(recipe, taxonomy) && { coverage: recipeCoverage(recipe, taxonomy) }),
+        ...(derivedVariantInfo(recipe, resolved.selection.variant) && { derived: derivedVariantInfo(recipe, resolved.selection.variant) }),
         page_url: urls.page,
         markdown_url: urls.md,
       },

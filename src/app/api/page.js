@@ -62,6 +62,8 @@ Each recipe's Markdown lists the values it accepts under **Other configurations*
 
 When every variant's \`supported_hardware\` leaves out a whole brand (a recipe written for Xeon or Ascend), the recipe JSON and the configuration JSON carry \`coverage: { brands, missing_brands, owner, contribute_url }\` and the Markdown opens with a **Coverage** note. A missing brand means the recipe has no configuration for it: whether vLLM runs the model there is unknown, not confirmed either way. Hardware ruled out by precision (NVFP4 on AMD) or by \`meta.hardware: unsupported\` is a real limit and never counts as missing.
 
+A recipe vllm-ascend owns can also offer NVIDIA and AMD through generic variants (\`<variant>_generic\`): the same checkpoint with vLLM's defaults, derived at build time and not verified on that hardware. The recipe JSON lists them in \`source.derived.variants\` (generic → original variant); a configuration JSON rendering one carries \`derived: { from_variant, source, owner, verified: false }\`, and the Markdown says so under the description.
+
 Select the PD router and KV connector independently, subject to catalog compatibility.
 For Ascend, \`pd_router=ascend\` selects Ascend Router; \`pd_connector=mooncake_ascend\`
 selects Mooncake (Ascend). Each choice requires Ascend hardware, PD disaggregation
