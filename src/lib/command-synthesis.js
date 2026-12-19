@@ -69,7 +69,7 @@ export function nvidiaNightlyPipInstall(minVersion) {
 source .venv/bin/activate
 uv pip install -U vllm --torch-backend=auto \\
   --extra-index-url https://wheels.vllm.ai/nightly`,
-    note: `vLLM ${minVersion} isn't released yet — nightly required. Nightly wheels are built for CUDA 13.2 (cu132) and need an NVIDIA driver that supports it.`,
+    note: `${minVersion ? `vLLM ${minVersion} isn't released yet — nightly required` : "Nightly required"}. Nightly wheels are built for CUDA 13.2 (cu132) and need an NVIDIA driver that supports it.`,
   };
 }
 

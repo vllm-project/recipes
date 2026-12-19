@@ -4674,7 +4674,7 @@ uv pip install -U vllm --torch-backend auto`;
         <Package size={12} className="text-[var(--command-fg)]/50 shrink-0" />
         <span className="text-[11px] font-semibold text-[var(--command-fg)]/70 uppercase tracking-widest">Install</span>
         <span className="text-[11px] text-[var(--command-fg)]/40 font-mono">
-          {!hwPipActive && <>{customBuildActive ? `vLLM ${buildVersion}` : `vLLM ${minV}+${isOmni ? " · vLLM-Omni nightly" : ""}`} · </>}{brandKey === "apple" ? "Metal" : isHcu ? "HCU/DTK" : isPpu ? "SAIL" : isTpu ? "TPU" : isXpu ? "XPU" : isNpu ? "Ascend" : isAmd ? "ROCm" : isCpu ? "CPU" : "CUDA"}
+          {!hwPipActive && <>{customBuildActive ? `vLLM ${buildVersion}` : `vLLM${minV ? ` ${minV}+` : ""}${isOmni ? " · vLLM-Omni nightly" : ""}`} · </>}{brandKey === "apple" ? "Metal" : isHcu ? "HCU/DTK" : isPpu ? "SAIL" : isTpu ? "TPU" : isXpu ? "XPU" : isNpu ? "Ascend" : isAmd ? "ROCm" : isCpu ? "CPU" : "CUDA"}
         </span>
         {nightlyRequired && !hwPipActive && !customBuildActive && (
           <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-400 border border-amber-500/30 uppercase tracking-wider">
