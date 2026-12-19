@@ -445,6 +445,11 @@ recipe so that what reaches other hardware is right there:
 - **No sibling** for a variant serving another checkpoint (an Ascend W8A8
   repo), or whose args name an absolute path, such as a chat template inside
   the platform's image.
+- **No siblings at all** with `meta.generic_variants: false`. Set it when the
+  model doesn't run on stock vLLM elsewhere, e.g. an architecture or kernel only
+  the platform plugin implements: the page then keeps the "not covered" note
+  instead of offering a command that can't work. It has no effect on a recipe
+  a core source owns.
 
 Each build renders every platform profile, variant and preset before and after
 adding the siblings. If anything differs, the recipe keeps only its platform

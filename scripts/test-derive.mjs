@@ -110,3 +110,10 @@ test("assembled content: derived recipes are recorded, and their NVIDIA renderin
     }
   }
 });
+
+test("meta.generic_variants: false opts out: no siblings, so the page keeps the not-covered note", () => {
+  const r = ascendRecipe({ meta: { ...ascendRecipe().meta, generic_variants: false } });
+  assert.equal(deriveGenericVariants(r, "org/m", opts), null);
+  const c = recipeCoverage({ ...r, hf_id: "org/m", source: { role: "overlay", repo: "vllm-project/vllm-ascend" } }, taxonomy);
+  assert.ok(c.missing_brands.includes("NVIDIA"));
+});

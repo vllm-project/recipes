@@ -32,6 +32,9 @@ function uniqueKey(variants, base) {
 export function deriveGenericVariants(recipe, hfId, { brands, source, taxonomy }) {
   const profiles = taxonomy?.hardware_profiles || {};
   const scope = new Set(brands || []);
+  // The author knows the model needs the platform (say, a model only the
+  // platform plugin implements): no generic variants.
+  if (recipe?.meta?.generic_variants === false) return null;
   if (!scope.size || !recipe?.variants || recipe.model?.model_id !== hfId) return null;
   // Hardware shown by default and not gated on an explicit variant opt-in
   // (restricted profiles still need `meta.hardware`; HCU needs its own image).
