@@ -479,6 +479,58 @@ hardware_profiles:
     unified_memory: true
     requires_kv_offload_opt_in: true
 
+  apple_96gb:
+    brand: Apple
+    generation: metal
+    display_name: "96 GB Mac"
+    description: "Apple Silicon Mac with 96 GB unified memory, shared with macOS and other apps"
+    gpu_count: 1
+    vram_gb: 96
+    scalable: false
+    restricted: true
+    requires_variant_opt_in: true
+    unified_memory: true
+    requires_kv_offload_opt_in: true
+
+  apple_128gb:
+    brand: Apple
+    generation: metal
+    display_name: "128 GB Mac"
+    description: "Apple Silicon Mac with 128 GB unified memory, shared with macOS and other apps"
+    gpu_count: 1
+    vram_gb: 128
+    scalable: false
+    restricted: true
+    requires_variant_opt_in: true
+    unified_memory: true
+    requires_kv_offload_opt_in: true
+
+  apple_256gb:
+    brand: Apple
+    generation: metal
+    display_name: "256 GB Mac"
+    description: "Apple Silicon Mac with 256 GB unified memory, shared with macOS and other apps"
+    gpu_count: 1
+    vram_gb: 256
+    scalable: false
+    restricted: true
+    requires_variant_opt_in: true
+    unified_memory: true
+    requires_kv_offload_opt_in: true
+
+  apple_512gb:
+    brand: Apple
+    generation: metal
+    display_name: "512 GB Mac"
+    description: "Apple Silicon Mac with 512 GB unified memory, shared with macOS and other apps"
+    gpu_count: 1
+    vram_gb: 512
+    scalable: false
+    restricted: true
+    requires_variant_opt_in: true
+    unified_memory: true
+    requires_kv_offload_opt_in: true
+
   # ── Huawei Ascend NPU ──
   # `restricted: true` keeps it out of the picker unless a recipe explicitly
   # lists it in `meta.hardware` — Ascend support ships in vllm-ascend and is
