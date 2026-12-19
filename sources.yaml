@@ -52,14 +52,6 @@ channels:
       path: recipes
       role: overlay
       scope: { brands: [Huawei] }
-    # Coordinator examples for layouts without an Ascend PD preset.
-    ascend-guides:
-      repo: vllm-project/recipes
-      ref: main
-      path: ascend-guides
-      local: ascend-guides
-      role: overlay
-      scope: { brands: [Huawei] }
     vllm-metal:
       repo: vllm-project/vllm-metal
       ref: main
