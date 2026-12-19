@@ -1,4 +1,5 @@
 [
+{"date":"2026-12-19T12:55:26Z","repo":"vllm-project/vllm-ascend","sha":"3c53d748a55bf33a37b057763fa216f7a3365df6","title":"[Doc][Recipe] Fix Qwen3.6 PD preset tutorial references","pr":27176,"author":"Jingluo-nan","recipes":[{"id":"Qwen/Qwen3.6-35B-A3B","status":"modified"}]},
 {"date":"2026-12-19T11:03:50Z","repo":"vllm-project/vllm-ascend","sha":"f2b890712be6f7249dababc5333a3607e90cfb3f","title":"[Ops][Feature] Add Ascend overlay for Qwen/Qwen3.6-35B-A3B","pr":27051,"author":"jinersu-06","recipes":[{"id":"Qwen/Qwen3.6-35B-A3B","status":"modified"}]},
 {"date":"2026-12-19T10:56:56Z","repo":"vllm-project/vllm-ascend","sha":"e902add5f42c871a45f52e2ffdfbb355085ff465","title":"[Doc][Recipe] Align GLM-5.3 A2 direct PD and MemCache presets","pr":27029,"author":"panther-zhu","recipes":[{"id":"zai-org/GLM-5.3","status":"modified"}]},
 {"date":"2026-12-19T10:55:56Z","repo":"vllm-project/vllm","sha":"185ea34ad6fd8828f78063b9422ff9c90f7c1de5","title":"[Recipe] Add PrimeIntellect/INTELLECT-4","pr":75484,"author":"stu-cao","recipes":[{"id":"PrimeIntellect/INTELLECT-4","status":"added"}]},
