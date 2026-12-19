@@ -993,3 +993,64 @@ kv_offload:
     requires_pool_preset: true
     pd: { roles: [prefill, decode] }
     docs_url: "https://docs.vllm.ai/projects/ascend/en/v0.32.0rc/user_guide/feature_guide/kv_cache_pool_ascend_store.html#scenario-2-memcache-backend"
+
+# Single-user reference benchmarks (recipe `benchmarks:`, SCHEMA.md). A
+# protocol fixes the workload, so every recorded number on a recipe page was
+# taken the same way and two of them can be compared. `args` are appended to
+# `vllm bench serve --model … --host … --port …`; the builder's "Copy
+# benchmark entry" button prints the complete line. The recorded value is
+# `tps_per_user` = 1000 / "Mean TPOT (ms)" at concurrency 1: decode speed one
+# user sees, with no batching in the way, so it is fixed once the command is.
+benchmark_protocols:
+  c1_mtbench:
+    label: "1 user · MT-Bench"
+    default: true
+    concurrency: 1
+    description: "Concurrency 1 on the 80 MT-Bench prompts through the chat endpoint, greedy, up to 1024 output tokens. Real text, so speculative decoding sees a realistic acceptance rate; use it for every configuration, spec decoding on or off, so they compare."
+    args:
+      - "--backend"
+      - "openai-chat"
+      - "--endpoint"
+      - "/v1/chat/completions"
+      - "--dataset-name"
+      - "hf"
+      - "--dataset-path"
+      - "philschmid/mt-bench"
+      - "--hf-output-len"
+      - "1024"
+      - "--num-prompts"
+      - "80"
+      - "--max-concurrency"
+      - "1"
+      - "--temperature"
+      - "0"
+      - "--seed"
+      - "0"
+  c1_random_1k1k:
+    label: "1 user · random 1K/1K"
+    concurrency: 1
+    description: "Concurrency 1, random 1024-token prompts, exactly 1024 output tokens (EOS ignored). Synthetic: no dataset download, but speculative decoding accepts few tokens on random text, so prefer MT-Bench for spec-decoding configurations."
+    args:
+      - "--dataset-name"
+      - "random"
+      - "--random-input-len"
+      - "1024"
+      - "--random-output-len"
+      - "1024"
+      - "--ignore-eos"
+      - "--num-prompts"
+      - "20"
+      - "--max-concurrency"
+      - "1"
+      - "--seed"
+      - "0"
+
+# When a recipe change must bring a benchmark. A recipe whose
+# `meta.date_updated` is on or after `required_from` needs at least one
+# current `benchmarks` entry (one whose command fingerprint still matches what
+# its config renders). `level: warn` reports it in the build and the source
+# repo's PR check; `error` fails them. `required_from: null` turns it off.
+# Existing recipes are not affected until their next material change.
+benchmark_policy:
+  required_from: null
+  level: warn

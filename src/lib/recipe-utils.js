@@ -120,7 +120,7 @@ export function toSearchEntry(r) {
  */
 export function toBuilderRecipe(r) {
   // eslint-disable-next-line no-unused-vars
-  const { guide, ...rest } = r;
+  const { guide, benchmarks, ...rest } = r;
   return rest;
 }
 

@@ -69,6 +69,20 @@ strategy_overrides: {}
 #     body: |
 #       TODO: the fix.
 
+# Single-user benchmark (SCHEMA.md → Single-user benchmarks): select the
+# configuration you tested in the builder, open the Benchmarks tab, copy the
+# entry (config + command_fingerprint filled in), run its bench command and
+# fill in the numbers.
+# benchmarks:
+#   - config: { hardware: h200, variant: default, strategy: single_node_tp, features: [reasoning] }
+#     command_fingerprint: "TODO"
+#     protocol: c1_mtbench
+#     tps_per_user: 0          # TODO: 1000 / "Mean TPOT (ms)"
+#     tpot_ms: 0
+#     vllm_version: "TODO"
+#     date: 2026-01-01
+#     source: { label: "TODO", href: "TODO" }
+
 # The guide is prose: no launch commands or env blocks (the builder renders
 # them from the fields above), no configuration-specific notes (`notes`).
 guide: |

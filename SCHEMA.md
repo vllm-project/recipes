@@ -306,6 +306,22 @@ troubleshooting:                                  # Troubleshooting tab; matchin
     body: |
       Set `VLLM_USE_DEEP_GEMM=0` to skip the long warmup.
 
+# Single-user reference benchmarks: decode tok/s one user sees on one exact
+# command, with a fixed protocol. Copy the entry from the builder (Benchmarks
+# tab → "Copy benchmarks: entry"), run the bench command it shows, fill in the
+# numbers. A recipe PR that changes a measured command brings a new entry.
+benchmarks:
+  - config: { hardware: h200, variant: fp8, strategy: single_node_tp, features: [reasoning, spec_decoding] }
+    command_fingerprint: "3f9c0a1b2d4e"           # what the builder shows for this config (#…)
+    protocol: c1_mtbench                          # taxonomy.yaml → benchmark_protocols
+    tps_per_user: 212.5                           # 1000 / "Mean TPOT (ms)"
+    tpot_ms: 4.71
+    ttft_ms: 63
+    acceptance_length: 2.6                        # optional, spec decoding
+    vllm_version: "0.30.0"
+    date: 2026-12-18
+    source: { label: "vllm#12345", href: "https://github.com/vllm-project/vllm/pull/12345" }
+
 # Markdown guide. Rendered on the recipe page under the command builder.
 # Covers Overview, Prerequisites, Client usage, References — not launch
 # commands (the builder renders those) and not configuration-specific notes
@@ -543,7 +559,61 @@ Top-level keys, in this order:
   `key` is the unique selector and URL identity when multiple request presets share one catalog `id`; absent `key` falls back to `id`. `task_label` and `task_hint` customize that selector row.
 - `notes` (optional) — `[{ title?, when, body }]`: configuration-specific guidance, shown in the command block (beside the hardware note, titles listed and bodies expandable) only while `when` matches the builder's selection. `when` is `{ hardware?, strategies?, variants?, features? }`, each a non-empty list: keys AND together, values within a key OR together; `hardware` takes the hardware-map keyspace (exact GPU id, generation, lowercase brand, `arch:<compute_arch>`), `features` matches while one of those features is on. `when` is required — a note that applies to every configuration belongs in `guide`. Use it for what a reader of *this* command needs (an env to add on MNNVL, why a flag is set on Blackwell), not for flags the builder should emit itself. Overlays may append notes only when `when.hardware` is non-empty and every selector is in the source's hardware scope. Identical notes are not duplicated.
 - `troubleshooting` (optional) — `[{ title, when?, body }]`: known issues, rendered in the **Troubleshooting** tab (beside Guide and Presets): entries whose `when` matches (or that have none) first, the rest folded under "Other configurations"; the tab gets a dot when a conditional entry matches. `title` is the symptom (an error message, "warmup too slow"), and becomes the anchor `#issue-<slug>`. The build rejects `when.variants` / `when.features` naming a variant or feature the recipe doesn't have. Helpers: `src/lib/recipe-context.js`.
+- `benchmarks` (optional) — `[{ config, command_fingerprint, protocol, tps_per_user, vllm_version, date, source, tpot_ms?, ttft_ms?, output_throughput?, acceptance_length?, image?, contributor?, notes? }]`: single-user reference measurements, one per exact command. See [Single-user benchmarks](#single-user-benchmarks).
 - `guide` — markdown string (`|`-block), rendered with `react-markdown` + `remark-gfm` + `rehype-slug`. Its `## ` sections follow the annotated example: Overview, Prerequisites (hardware and the vLLM version), Client Usage, and References (model card, vLLM support PR, upstream inference code, paper). The build warns when `## Prerequisites` or `## References` is missing.
+
+### Single-user benchmarks
+
+A `benchmarks` entry records how fast **one user** is served by one exact
+command: `tps_per_user` = 1000 / mean TPOT (ms) from `vllm bench serve` at
+concurrency 1. Without batching, that number depends only on what runs —
+hardware, checkpoint, parallelism, features, flags, vLLM version — so once
+those are fixed it is fixed too. Recording it with the recipe lets the next
+change to the recipe show whether it is faster, and by how much.
+
+- **`config`** — the builder selection the number was measured on, as a map of
+  the page's URL params (`hardware`, `variant`, `strategy`, `nodes`,
+  `features` as a list, `fmode`, `frontend`, `preset`, `point`, `kv_offload`,
+  `dcp`, PD params…) or as the share-link query string. Omitted params take the
+  recipe defaults, exactly as a shared link does. The build fails when a value
+  can't be selected as written (it would describe a different command).
+- **`command_fingerprint`** — a 12-hex-digit hash of the serve command(s) and
+  env that `config` rendered when measured (Docker wrappers, install steps and
+  host addresses excluded). The builder shows it under the command (`#…`) and
+  in the Benchmarks tab. The build re-renders `config` and compares: when the
+  command has changed since — the recipe added a flag, a default moved — the
+  entry is **stale**. A stale entry is kept as history (and still counts for
+  the "vs previous" delta) but is no longer shown as the speed of the command,
+  and the build prints a warning.
+- **`protocol`** — a `benchmark_protocols` id from `taxonomy.yaml`; it fixes the
+  dataset, lengths, sampling and concurrency, so numbers compare.
+  `c1_mtbench` (default: real text, so speculative decoding sees a realistic
+  acceptance rate) or `c1_random_1k1k`. Only entries with the same hardware and
+  protocol are ranked against each other.
+- **`tps_per_user`**, **`vllm_version`**, **`date`**, **`source`** are required;
+  `source.href` points at the evidence (the PR, a result JSON, a log).
+  `tpot_ms`, `ttft_ms`, `output_throughput`, `acceptance_length`, `image`,
+  `contributor` and `notes` are optional.
+
+Rendering: the command block shows the fastest current entry whose fingerprint
+equals the command on screen — the number, its rank on that hardware and the gap
+to the next-best configuration — or "No single-user benchmark for this exact
+command yet". The **Benchmarks** tab lists every entry by hardware and protocol,
+fastest first, stale ones last, with "+x% vs next best" and "+y% vs <date>" (the
+latest earlier entry for the same config), and offers, for the current
+selection, the protocol's exact `vllm bench serve` line and a **Copy
+benchmarks: entry** button that writes the YAML with `config`,
+`command_fingerprint` and `protocol` filled in. The JSON API publishes each
+entry with `stale`, `current_fingerprint`, `rank`, `vs_best_other` and
+`vs_previous`. Helpers: `src/lib/recipe-benchmarks.js`.
+
+**When an entry is required** — `taxonomy.yaml → benchmark_policy`: a recipe
+whose `meta.date_updated` is on or after `required_from` needs at least one
+current entry (`level: warn` reports it, `error` fails the build and the
+source repo's PR check). Existing recipes are unaffected until their next
+material change. When your change alters a measured command, re-measure it with
+the same protocol and add a new entry; keep the old one, so the page shows the
+gain.
 
 ### Reconfiguring a companion process
 

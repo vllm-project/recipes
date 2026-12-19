@@ -260,7 +260,8 @@ Before committing:
 6. Compare the displayed command with the exact successful runtime command. Clearly label any advertised-but-untested context length or optional feature.
 7. The guide has no launch commands or env blocks for anything the builder renders (`grep -n "vllm serve\|dynamo.vllm\|^  export " <recipe>`), and no "select … in the builder" steps.
 8. For each preset: open `public/<hf_org>/<hf_repo>/presets/<key>.json` and check every point's command; in the preview, pick the preset and each point and confirm `select` set the router / frontend / features you expect and the docker command uses the pinned image.
-9. For `notes` / `troubleshooting` with `when`: select a matching and a non-matching configuration and confirm each entry shows (or folds away) where expected.
+9. Record a single-user benchmark for the configuration you actually ran (SCHEMA.md → Single-user benchmarks): in the preview's Benchmarks tab copy the entry for that selection (it fills in `config`, `command_fingerprint` and `protocol`), run the protocol's bench command against the server, and fill in `tps_per_user` = 1000 / mean TPOT, `tpot_ms`, `ttft_ms`, `vllm_version`, `date`, `source`. Never invent or estimate a number; if you could not run the benchmark, say so in the PR instead of adding an entry. If the change alters a command that already has an entry, the build warns it is stale: re-measure with the same protocol and add a new entry beside the old one.
+10. For `notes` / `troubleshooting` with `when`: select a matching and a non-matching configuration and confirm each entry shows (or folds away) where expected.
 
 ## Commit
 

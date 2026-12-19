@@ -25,6 +25,7 @@ import ShellCode from "@/components/recipes/ShellCode";
 import { publishSelection, onPresetRequest } from "@/lib/selection-store";
 import { holdInPlace } from "@/lib/hold-in-place";
 import { whenMatches } from "@/lib/recipe-context";
+import { benchmarksForFingerprint, commandFingerprint as benchmarkCommandFingerprint } from "@/lib/recipe-benchmarks";
 import { ADVANCED_OPTIONS } from "@/lib/advanced-options";
 import { TooltipProvider, InfoTip } from "@/components/ui/tooltip";
 import { detectPlaceholdersAll, substitute, substituteEnv, loadEndpoints, saveEndpoint, clearEndpoints } from "@/lib/cluster-endpoints";
@@ -365,7 +366,7 @@ function hardwareSelectorLabel(selector, profiles) {
   return profiles?.[selector]?.display_name || selector;
 }
 
-export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = [] }) {
+export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = [], benchmarks = [] }) {
   const searchParams = useSearchParams();
 
   // ── Omni tasks ── resolved from the recipe (catalog lookup); declared up here
@@ -1474,6 +1475,20 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
     }
     return q.toString();
   }, [recipe, hwId, variant, currentVariant, omniTask, activeStrategy, effectiveFeatures, featureModes, advanced, effectiveFrontend, result.frontendRequired, result.pdRouter, result.pdLaunch, result.kvConnector?.selected, result.deploymentError, hasDeviceSelection, instanceTransfer, selectedPreset, selectedPoint, activeKvOffload, kvInstances, kvInstanceIdx, dcpSize, effPdPrefillNodes, effPdDecodeNodes, effPdPrefillPar, effPdDecodePar, sharePrefillRank, shareDecodeRank, pdPrefillInstance, pdDecodeInstance, workerRouter, workerConnector, pdTransport, nodeCount]);
+  // Fingerprint of the command on screen, rendered from the same share query
+  // the `.md` twin uses, so it matches what a `benchmarks:` entry's config
+  // renders at build time (recipe-benchmarks.js). Omni recipes have none.
+  const benchFingerprint = useMemo(() => {
+    if ((recipe.meta?.tasks || []).includes("omni")) return null;
+    try {
+      // No site bindings: host addresses typed into the builder don't change
+      // what is measured, and the build renders entries without them.
+      return benchmarkCommandFingerprint(resolveSelection(recipe, new URLSearchParams(shareQuery), strategies, taxonomy).rendering);
+    } catch {
+      return null;
+    }
+  }, [recipe, shareQuery, strategies, taxonomy]);
+  const benchMatches = useMemo(() => benchmarksForFingerprint(benchmarks, benchFingerprint), [benchmarks, benchFingerprint]);
   useEffect(() => {
     const copyMarkdown = poolLayout ? () => {
       const query = new URLSearchParams(shareQuery);
@@ -1481,8 +1496,8 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
       const urls = selectionUrls(window.location.origin, recipe.hf_id, query, hwId);
       return copySelectionMarkdown(recipe, resolved, { strategies, taxonomy, urls });
     } : null;
-    publishSelection({ hfId: recipe.hf_id, hwId, strategy: activeStrategy, variant, features: activeFeatures, preset: selectedPreset, query: shareQuery, copyMarkdown });
-  }, [recipe, hwId, activeStrategy, variant, activeFeatures, selectedPreset, shareQuery, poolLayout, poolInputs, strategies, taxonomy]);
+    publishSelection({ hfId: recipe.hf_id, hwId, strategy: activeStrategy, variant, features: activeFeatures, preset: selectedPreset, query: shareQuery, copyMarkdown, fingerprint: benchFingerprint, modelId: currentVariant?.model_id || recipe.model?.model_id });
+  }, [recipe, hwId, activeStrategy, variant, activeFeatures, selectedPreset, shareQuery, poolLayout, poolInputs, strategies, taxonomy, benchFingerprint, currentVariant]);
 
   // Visual feedback when any rendered command changes. Covers single-node
   // (result.command), multi-node (headCommand), pd_cluster (prefill.command),
@@ -2958,6 +2973,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
               onCopy={trackCommandCopy}
             />
           )}
+          {!result.deploymentError && <BenchmarkStrip matches={benchMatches} fingerprint={benchFingerprint} hwName={hwProfile?.display_name || hwId} />}
         </div>
           );
         })()}
@@ -4353,6 +4369,51 @@ function HardwareNote({ note }) {
 
 // Everything with the command that follows the selection: the hardware
 // note, then `notes` (titles listed, bodies on demand).
+// The single-user reference speed of the command on screen: the fastest
+// current `benchmarks:` entry measured on exactly this command (same
+// fingerprint), or an invitation to add one. Details and history live in the
+// Benchmarks tab below.
+function BenchmarkStrip({ matches, fingerprint, hwName }) {
+  if (!fingerprint) return null;
+  const b = matches[0];
+  const muted = "text-[var(--command-fg)]/55";
+  const fmt = (n) => (n >= 100 ? Math.round(n) : Math.round(n * 10) / 10);
+  if (!b) {
+    return (
+      <div className={`flex flex-wrap items-center gap-x-2 gap-y-1 border-t border-[var(--command-fg)]/10 px-4 py-2 text-[11px] ${muted}`}>
+        <Gauge size={12} aria-hidden="true" />
+        <span>No single-user benchmark for this exact command yet.</span>
+        <a href="#benchmarks" className="text-vllm-blue hover:underline">Measure &amp; add one ↓</a>
+        <span className="ml-auto font-mono opacity-70" title="Command fingerprint: what a benchmarks entry for this configuration records">#{fingerprint}</span>
+      </div>
+    );
+  }
+  const vs = b.vs_best_other != null
+    ? `${b.vs_best_other >= 0 ? "+" : ""}${b.vs_best_other}% vs the next-best ${hwName} config`
+    : null;
+  return (
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-[var(--command-fg)]/10 px-4 py-2 text-[11px]">
+      <span className="inline-flex items-center gap-1.5 font-medium text-emerald-500">
+        <Gauge size={12} aria-hidden="true" />
+        <span className="font-mono text-[13px] font-semibold tabular-nums">{fmt(b.tps_per_user)}</span> tok/s per user
+      </span>
+      <span className={muted}>
+        {[
+          "1 user",
+          b.protocol_label?.replace(/^1 user · /, ""),
+          b.tpot_ms && `TPOT ${b.tpot_ms} ms`,
+          b.ttft_ms && `TTFT ${b.ttft_ms} ms`,
+          b.rank && b.peers > 1 && `#${b.rank} of ${b.peers} on ${hwName}`,
+          vs,
+          `vLLM ${b.vllm_version}`,
+          b.date,
+        ].filter(Boolean).join(" · ")}
+      </span>
+      <a href={`#benchmark-${b.index}`} className="ml-auto text-vllm-blue hover:underline">Details ↓</a>
+    </div>
+  );
+}
+
 function CommandNote({ note }) {
   if (!note) return null;
   const { hardware, notes = [] } = note;

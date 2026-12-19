@@ -17,6 +17,7 @@ import { vllmVersionLink } from "@/lib/command-synthesis";
 import { GuideLinks } from "@/components/recipes/GuideLinks";
 import { ReferenceTabs } from "@/components/recipes/ConfigSections";
 import { whenLabels } from "@/lib/recipe-context";
+import { resolveBenchmarks } from "@/lib/recipe-benchmarks";
 import { presetLinkQuery } from "@/lib/selection-params";
 import { DeployDialog } from "@/components/recipes/DeployDialog";
 import { HuggingFaceIcon } from "@/components/icons/PlatformLogos";
@@ -180,7 +181,21 @@ export default async function RecipePage({ params, searchParams }) {
       body: <GuideMarkdown prefix={`${n ? `${base}-${n}` : base}-`}>{t.body}</GuideMarkdown>,
     };
   });
-  const sectionProps = { hfId: recipe.hf_id, hardware: hardwareSlim, strategyLabels, presets, troubleshooting };
+  // Single-user benchmarks, resolved here (each entry re-renders its config):
+  // the builder matches them by the fingerprint of the command on screen, the
+  // Benchmarks tab lists them all.
+  const isOmni = (recipe.meta?.tasks || []).includes("omni");
+  const benchmarks = isOmni ? [] : resolveBenchmarks(recipe, strategies, taxonomy).map((b) => ({
+    index: b.index, config_query: b.config_query, hardware: b.hardware, protocol: b.protocol, protocol_label: b.protocol_label,
+    tps_per_user: b.tps_per_user, tpot_ms: b.tpot_ms ?? null, ttft_ms: b.ttft_ms ?? null, acceptance_length: b.acceptance_length ?? null,
+    vllm_version: b.vllm_version, image: b.image ?? null, date: b.date, contributor: b.contributor ?? null, source: b.source || null, notes: b.notes ?? null,
+    fingerprint: b.current_fingerprint, measured_fingerprint: b.command_fingerprint, stale: b.stale,
+    rank: b.rank, peers: b.peers, vs_best_other: b.vs_best_other, vs_previous: b.vs_previous,
+  }));
+  const benchmarkProtocols = Object.fromEntries(Object.entries(taxonomy.benchmark_protocols || {}).map(
+    ([id, p]) => [id, { label: p.label, description: p.description, default: !!p.default, args: p.args || [] }],
+  ));
+  const sectionProps = { hfId: recipe.hf_id, hardware: hardwareSlim, strategyLabels, presets, troubleshooting, benchmarks: isOmni ? null : benchmarks, benchmarkProtocols };
   const copyPageLabels = {
     hardware: Object.fromEntries(Object.entries(hardwareSlim).map(([id, h]) => [id, h.display_name || id])),
     strategies: strategyLabels,
@@ -318,7 +333,7 @@ export default async function RecipePage({ params, searchParams }) {
       {/* ── Command Builder ── */}
       <section id="recipe-builder" className="mb-10 scroll-mt-20">
         <Suspense fallback={<CommandFallback hfId={recipe.hf_id} summary={fallbackSummary} rendering={fallback.rendering} />}>
-          <CommandBuilder recipe={toBuilderRecipe(recipe)} strategies={strategies} taxonomy={taxonomy} contextNotes={notes} />
+          <CommandBuilder recipe={toBuilderRecipe(recipe)} strategies={strategies} taxonomy={taxonomy} contextNotes={notes} benchmarks={benchmarks} />
         </Suspense>
       </section>
 
