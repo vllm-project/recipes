@@ -40,7 +40,6 @@ test("an allowlist leaving out whole brands: those brands are missing, not unsup
   const c = recipeCoverage(r, taxonomy);
   assert.deepEqual(c.brands, ["Intel"]);
   assert.ok(c.missing_brands.includes("NVIDIA") && c.missing_brands.includes("AMD"));
-  assert.equal(c.base_model, "org/model");
   assert.equal(c.contribute_url, "https://example.test/edit");
   assert.equal(isUncoveredHardware(r, hw.h200, "h200"), true);
 });
@@ -78,5 +77,5 @@ test("a shared link asking for uncovered hardware says why it fell back, and the
   const urls = selectionUrls("https://recipes.example", r.hf_id, query, resolved.selection.hardware);
   const md = selectionMarkdown(r, resolved, { strategies, taxonomy, urls });
   assert.match(md, /\*\*Coverage:\*\* this recipe covers only Huawei hardware/);
-  assert.match(md, /Base model: https:\/\/huggingface\.co\/org\/model/);
+  assert.match(md, /> Contribute NVIDIA and AMD support: https:\/\/example\.test\/edit/);
 });

@@ -36,7 +36,7 @@ export function isUncoveredHardware(recipe, profile, hwId) {
 }
 
 /**
- * `{ brands, missing_brands, owner, base_model, base_model_url, contribute_url }`
+ * `{ brands, missing_brands, owner, contribute_url }`
  * when a whole brand's hardware is uncovered (see isUncoveredHardware), else
  * null. `brands` are the brands some variant runs on; `owner` is the repo that
  * maintains the recipe; `contribute_url` is where a recipe for the missing
@@ -62,8 +62,6 @@ export function recipeCoverage(recipe, taxonomy) {
     brands,
     missing_brands: missing,
     owner: src.repo || null,
-    base_model: recipe.hf_id,
-    base_model_url: `https://huggingface.co/${recipe.hf_id}`,
     contribute_url: (!overlayOwned && src.edit_url) || CORE_RECIPES_URL,
   };
 }

@@ -366,13 +366,13 @@ function presetSection(recipe, rendering, strategies, origin) {
 
 // resolved: resolveSelection's result; urls: { page, md, json } (absolute).
 // A recipe covering only some brands: tell the reader the others are unknown
-// (not confirmed unsupported), and where the base model is.
+// (not confirmed unsupported), and where to contribute them.
 function coverageLines(recipe, taxonomy) {
   const c = recipeCoverage(recipe, taxonomy);
   if (!c) return [];
   return [
     `> **Coverage:** this recipe covers only ${brandsLabel(c.brands)} hardware${c.owner ? ` (maintained in ${c.owner})` : ""}. It has no ${brandsLabel(c.missing_brands)} configuration, so it doesn't say whether vLLM runs the model there.`,
-    `> Base model: ${c.base_model_url} · Contribute ${brandsLabel(c.missing_brands)} support: ${c.contribute_url}`,
+    `> Contribute ${brandsLabel(c.missing_brands)} support: ${c.contribute_url}`,
     "",
   ];
 }

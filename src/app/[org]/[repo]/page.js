@@ -329,10 +329,6 @@ export default async function RecipePage({ params, searchParams }) {
                 {" "}It has no {brandsLabel(coverage.missing_brands)} configuration, so it doesn&apos;t say whether vLLM runs the model there.
               </p>
               <p className="flex flex-wrap gap-x-3 gap-y-1">
-                <span>
-                  Base model:{" "}
-                  <a href={coverage.base_model_url} target="_blank" rel="noopener noreferrer" className="font-mono text-vllm-blue hover:underline">{coverage.base_model}</a>
-                </span>
                 {related.length > 0 && (
                   <span>
                     Related:{" "}
