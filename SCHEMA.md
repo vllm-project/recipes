@@ -447,6 +447,13 @@ recipe so that what reaches other hardware is right there:
   `model.install`, `model.docker_image`, `hub`, `hardware_overrides`, presets,
   and unbranded `dependencies` (they gain the source's brand). Multi-node and
   PD strategies stay platform-only.
+- **Label and description:** a variant that gets a sibling shows only its
+  precision and the sibling's description on the page, so its own `label` and
+  `description` don't reach the reader. Put nothing there that distinguishes
+  the checkpoint or the configuration (an MTP draft, a context limit): model
+  a different checkpoint as its own variant with its `model_id`, and anything
+  hardware-specific in `hardware_overrides`, `notes` or the guide. Variants
+  without a sibling keep their `label` and `description`.
 - **No sibling** for a variant serving another checkpoint (an Ascend W8A8
   repo), or whose args name an absolute path, such as a chat template inside
   the platform's image.
