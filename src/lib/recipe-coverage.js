@@ -78,7 +78,7 @@ export function uncoveredHardwareReason(recipe, profile) {
 }
 
 /**
- * `{ brands, variants, source, owner, base_model, base_model_url, contribute_url }`
+ * `{ brands, variants, source, owner, contribute_url }`
  * when the assembler gave an overlay-owned recipe generic variants for other
  * hardware (src/lib/derive-hardware.js), else null. `variants` maps each
  * generic variant to the one it was derived from.
@@ -91,8 +91,6 @@ export function recipeDerivation(recipe) {
     variants: d.variants,
     source: recipe.source.source,
     owner: recipe.source.repo || null,
-    base_model: recipe.hf_id,
-    base_model_url: `https://huggingface.co/${recipe.hf_id}`,
     contribute_url: CORE_RECIPES_URL,
   };
 }

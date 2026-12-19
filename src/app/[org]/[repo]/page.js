@@ -328,11 +328,7 @@ export default async function RecipePage({ params, searchParams }) {
                   <a href={`https://github.com/${derivation.owner}`} target="_blank" rel="noopener noreferrer" className="text-vllm-blue hover:underline">{derivation.owner}</a>{" "}
                   maintains for its own hardware</>}. They haven&apos;t been verified on {brandsLabel(derivation.brands)} hardware.
               </p>
-              <p className="flex flex-wrap gap-x-3 gap-y-1">
-                <span>
-                  Base model:{" "}
-                  <a href={derivation.base_model_url} target="_blank" rel="noopener noreferrer" className="font-mono text-vllm-blue hover:underline">{derivation.base_model}</a>
-                </span>
+              <p>
                 <a href={derivation.contribute_url} target="_blank" rel="noopener noreferrer" className="text-vllm-blue hover:underline">
                   Contribute a verified {brandsLabel(derivation.brands)} recipe
                 </a>
