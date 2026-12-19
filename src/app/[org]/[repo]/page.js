@@ -28,7 +28,7 @@ import Markdown from "react-markdown";
 import { guideRehypePluginsFor, guideRemarkPlugins } from "@/lib/guide-markdown";
 import { Badge } from "@/components/ui/badge";
 import { Cpu, Layers, Pencil, Bug, ExternalLink, Link2, Info } from "lucide-react";
-import { brandsLabel, recipeCoverage } from "@/lib/recipe-coverage";
+import { brandsLabel, recipeCoverage, recipeDerivation } from "@/lib/recipe-coverage";
 import {
   buildBreadcrumbLd,
   buildSoftwareApplicationLd,
@@ -210,6 +210,7 @@ export default async function RecipePage({ params, searchParams }) {
     .filter(Boolean);
   const changes = recipeChanges(recipe.hf_id);
   const coverage = recipeCoverage(recipe, taxonomy);
+  const derivation = recipeDerivation(recipe);
 
   // JSON-LD @graph: TechArticle is the spec'd primary type (PROD-8), but
   // SoftwareApplication carries useful schema (softwareRequirements, sameAs
@@ -315,6 +316,26 @@ export default async function RecipePage({ params, searchParams }) {
             </Badge>
           ))}
         </div>
+
+        {derivation && (
+          <div className="mt-3 rounded-lg border border-border bg-muted/40 px-3 py-2 text-xs leading-relaxed text-muted-foreground flex items-start gap-2">
+            <Info size={13} className="mt-0.5 shrink-0" />
+            <div className="space-y-1">
+              <p>
+                {brandsLabel(derivation.brands)} commands use the <span className="font-medium text-foreground">generic</span> variant:
+                the same checkpoint with vLLM&apos;s defaults, derived from this recipe
+                {derivation.owner && <>, which{" "}
+                  <a href={`https://github.com/${derivation.owner}`} target="_blank" rel="noopener noreferrer" className="text-vllm-blue hover:underline">{derivation.owner}</a>{" "}
+                  maintains for its own hardware</>}. They haven&apos;t been verified on {brandsLabel(derivation.brands)} hardware.
+              </p>
+              <p>
+                <a href={derivation.contribute_url} target="_blank" rel="noopener noreferrer" className="text-vllm-blue hover:underline">
+                  Contribute a verified {brandsLabel(derivation.brands)} recipe
+                </a>
+              </p>
+            </div>
+          </div>
+        )}
 
         {/* A recipe whose variants list only some brands' hardware: say so,
             or its greyed pills read as "this model doesn't run there". */}

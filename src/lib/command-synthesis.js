@@ -1589,16 +1589,10 @@ function isDockerEnabled(recipe, variant, hwProfile) {
   return hwProfile?.brand !== "Apple" && resolveInstall(recipe, variant).docker !== false;
 }
 
-// When a CUDA map is in play, `cudaMap` is returned so the caller can pick by
-// the user's `dockerCudaVariant` toggle instead of appending `-cu129`.
-export function computeDockerMeta(recipe, variant, hwProfile, hwId = null, taxonomy = null, pinnedImage = null) {
-  // When `model.nightly_required: true` and no explicit `docker_image` pin,
-  // swap the brand defaults to nightly tags so the Install block matches the
-  // nightly pip wheel that's also being rendered. vLLM publishes `:nightly`
-  // for all three brand repos; NVIDIA's is CUDA 13 only (see
-  // `cu129DockerImage`).
-  const nightlyRequired = recipe.model?.nightly_required === true;
-  const DEFAULT_IMAGE = nightlyRequired
+// vLLM's published image per brand: the release tags, or `:nightly` (all three
+// brand repos publish one; NVIDIA's is CUDA 13 only, see `cu129DockerImage`).
+export function defaultDockerImages(nightlyRequired = false) {
+  return nightlyRequired
     ? {
         nvidia: "vllm/vllm-openai:nightly",
         amd: "vllm/vllm-openai-rocm:nightly",
@@ -1610,6 +1604,18 @@ export function computeDockerMeta(recipe, variant, hwProfile, hwId = null, taxon
         tpu: "vllm/vllm-tpu:latest",
         intel: "vllm/vllm-openai-cpu:latest-x86_64",
       };
+}
+
+// When a CUDA map is in play, `cudaMap` is returned so the caller can pick by
+// the user's `dockerCudaVariant` toggle instead of appending `-cu129`.
+export function computeDockerMeta(recipe, variant, hwProfile, hwId = null, taxonomy = null, pinnedImage = null) {
+  // When `model.nightly_required: true` and no explicit `docker_image` pin,
+  // swap the brand defaults to nightly tags so the Install block matches the
+  // nightly pip wheel that's also being rendered. vLLM publishes `:nightly`
+  // for all three brand repos; NVIDIA's is CUDA 13 only (see
+  // `cu129DockerImage`).
+  const nightlyRequired = recipe.model?.nightly_required === true;
+  const DEFAULT_IMAGE = defaultDockerImages(nightlyRequired);
   const isAmd = hwProfile?.brand === "AMD";
   const isTpu = hwProfile?.generation === "tpu";
   const isXpu = hwProfile?.generation === "xpu";

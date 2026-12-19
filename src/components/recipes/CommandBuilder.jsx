@@ -7,7 +7,7 @@ import { useSearchParams } from "next/navigation";
 import { changesPoolSelection, replaceQuery } from "@/lib/url-state";
 import { Copy, Check, Terminal, Gauge, Sparkles, ChevronDown, Package, Info, Zap, Globe, Wrench, Brain, ExternalLink } from "lucide-react";
 import { checkpointLink } from "@/lib/checkpoint-link";
-import { brandsLabel, isUncoveredHardware, recipeCoverage, uncoveredHardwareReason } from "@/lib/recipe-coverage";
+import { brandsLabel, hiddenTwinVariants, variantDisplay, isUncoveredHardware, recipeCoverage, uncoveredHardwareReason } from "@/lib/recipe-coverage";
 import { formatInstanceTopology } from "@/lib/instance-topology";
 import { HuggingFaceIcon, ModelScopeIcon } from "@/components/icons/PlatformLogos";
 import { hubPipInstall, maxVersion, resolveInstall, nvidiaNightlyPipInstall, isFeatureAllowedForVariant, restoreVariantDefaults, FEATURE_MUTEX, hardwareInstall, hwPipOverride, multiNodeFloor, resolveCommand, recommendStrategy, isPrecisionCompatible, acceleratorUnit, isHardwareSupported, isVariantHardwareSupported, fitsSingleNode, isHardwareScalable, isKvStoreBrandSupported, variantRunsOnHardware, variantVramMinimumGb, pickFittingVariant, pickLinkedVariant, nodeCountForStrategyPick, pickDefaultHardware, resolveSingleNodeTp, lastIntFlag, computeDockerMeta, dockerMetaForDevices, cu129DockerImage, LAST_CU129_RELEASE, buildDockerRun, effectivePdPreset, resolveOmniCommand, pdPoolModes, pdPcpDeployment, pdLayoutRouters, pdPoolDefaultNodes, fixedPdRoleMode, pdRoleParallelism, defaultModeFor, isModeSupported, isModeAllowedForVariant, resolveModeKey, isFeatureAllowedForStrategy, isFeatureSupportedOnHardware, isKvOffloadAllowedForStrategy, isKvOffloadSupportedForRecipe, isKvOffloadBrandSupported, isKvOffloadInstallable, isPipInstallAvailable, kvOffloadInstallSteps, resolveKvOffloadOption, strategyAllowsKvOffload, MAX_NODES, nodesForStrategy, isStrategyReachable, isStrategySupportedOnHardware, effectiveCompatibleStrategies, needsMultiNode, multiNodeUnavailable, resolveFrontend, isFrontendSupported, isDynamoSupportedOnHardware, smgUnsupportedReason, pdConnectorUnavailableReason, ascendPdUnavailableReason } from "@/lib/command-synthesis";
@@ -993,6 +993,13 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
   }, [taxonomy]);
 
   const hwProfile = taxonomy.hardware_profiles?.[hwId] || {};
+  // A generic variant and its source show as one pill: whichever runs here.
+  // A generic variant and its source read the same (variantDisplay).
+  const currentVariantDescription = variantDisplay(recipe, variant).description;
+  const hiddenVariants = useMemo(
+    () => hiddenTwinVariants(recipe, (v) => variantRunsOnHardware(hwProfile, v, hwId)),
+    [recipe, hwProfile, hwId],
+  );
   // The features the command actually carries: a pick stays in `features` across
   // a hardware switch (its pill is struck through and comes back on return), but
   // notes, the method row and the troubleshooting match must treat it as off.
@@ -3071,7 +3078,8 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
               : "VRAM shown is the minimum to LOAD the model (weights + CUDA/vLLM runtime overhead, ≈ params × bytes × 1.2). It's not a serving budget — long context or large batch typically needs 1.5–2× more for KV cache."}
           >
             <PillGroup>
-              {Object.entries(recipe.variants || {}).map(([key, v]) => {
+              {Object.entries(recipe.variants || {}).filter(([key]) => !hiddenVariants.has(key)).map(([key, v]) => {
+                const shown = variantDisplay(recipe, key);
                 // selectVariant already moves to compatible hardware. Disable
                 // only variants that have no runnable hardware anywhere;
                 // otherwise a disjoint hardware allowlist would make both the
@@ -3095,15 +3103,15 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
                     onClick={() => !disabled && selectVariant(key)}
                     title={
                       disabled
-                        ? `No currently supported hardware can run ${(v.label || v.precision)?.toUpperCase()}`
+                        ? `No currently supported hardware can run ${shown.label?.toUpperCase()}`
                         : !currentHardwareOk
                           ? [
-                              v.description,
+                              shown.description,
                               `Selecting this variant also switches Hardware to ${fallbackHw?.display_name || fallbackHwId}.`,
                               `Min ${v.vram_minimum_gb} GB to load — add KV cache for serving.${isHardwareScalable(fallbackHw) ? " Scale out via multi-node if needed." : ""}`,
                             ].filter(Boolean).join("\n\n")
                         : [
-                            v.description,
+                            shown.description,
                             `Min ${v.vram_minimum_gb} GB to load — add KV cache for serving.${isHardwareScalable(hwProfile) ? " Scale out via multi-node if needed." : ""}`,
                           ].filter(Boolean).join("\n\n")
                     }
@@ -3113,7 +3121,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
                         the pill describes the variant, so its number must not
                         shift when Hardware changes. The offload budget stays in
                         the fit/gating path (fitsSingleNode) and in hardware_notes. */}
-                    <span className="font-mono font-semibold">{(v.label || v.precision)?.toUpperCase()}</span>
+                    <span className="font-mono font-semibold">{shown.label?.toUpperCase()}</span>
                     <span className="text-muted-foreground ml-1.5 font-mono">{v.vram_minimum_gb} GB</span>
                   </Pill>
                 );
@@ -3133,11 +3141,11 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
                 Rendered for every variant, including ones that inherit
                 `model.model_id`: a line that appears for some pills and vanishes
                 for others is harder to learn than one that's always there. */}
-            {(currentVariant?.description || variantLink) && (
+            {(currentVariantDescription || variantLink) && (
               <div className="mt-2 space-y-1">
-                {currentVariant?.description && (
+                {currentVariantDescription && (
                   <p className="text-[11px] text-muted-foreground leading-snug">
-                    {currentVariant.description}
+                    {currentVariantDescription}
                   </p>
                 )}
                 {variantLink && (

@@ -27,6 +27,7 @@ import path from "path";
 import { fileURLToPath } from "url";
 import yaml from "js-yaml";
 import { applyOverlay, hasGuideMarkers, resolveScope, splitOverlay, stripGuideMarkers, variantInScope } from "../src/lib/overlay-merge.js";
+import { deriveGenericVariants, derivationChanges } from "../src/lib/derive-hardware.js";
 import { ROOT, defersTo, loadHidden, loadLock, loadOverrides, loadSources, parseArgs, resolveSourceDir } from "./lib/content-sources.mjs";
 
 // Highest recipe schema this renderer understands (source manifest.yaml).
@@ -93,6 +94,23 @@ function link(target, dest) {
   fs.mkdirSync(path.dirname(dest), { recursive: true });
   if (COPY) fs.cpSync(target, dest, { recursive: true, dereference: true });
   else fs.symlinkSync(path.relative(path.dirname(dest), target), dest);
+}
+
+// Serving strategies + KV-store deployments by name, as src/lib/strategies.js
+// loads them, read from this repo (the vocabulary isn't assembled from sources).
+let strategyMap = null;
+function loadStrategyMap() {
+  if (strategyMap) return strategyMap;
+  strategyMap = {};
+  for (const d of ["strategies", "kv_store"]) {
+    const dir = path.join(ROOT, d);
+    if (!fs.existsSync(dir)) continue;
+    for (const f of fs.readdirSync(dir).filter((x) => x.endsWith(".yaml"))) {
+      const s = yaml.load(fs.readFileSync(path.join(dir, f), "utf8"));
+      strategyMap[s.name] = s;
+    }
+  }
+  return strategyMap;
 }
 
 export function assembleChannel(channel, { strict = false, overrides = {}, quiet = false, hidden = loadHidden() } = {}) {
@@ -237,9 +255,11 @@ export function assembleChannel(channel, { strict = false, overrides = {}, quiet
       })),
     };
     // A recipe naming a hidden one in meta.related_recipes is rewritten
-    // without that entry: the JSON API publishes `meta` as written.
+    // without that entry: the JSON API publishes `meta` as written. A recipe
+    // an overlay source owns gains generic variants for other hardware.
     const plain = ovs.length === 0 && !hasGuideMarkers(raw);
-    if (plain && !hiddenKeys.some((k) => raw.toLowerCase().includes(k))) {
+    const scopeBrands = owner.spec.role === "overlay" ? owner.spec.scope?.brands || [] : [];
+    if (plain && !scopeBrands.length && !hiddenKeys.some((k) => raw.toLowerCase().includes(k))) {
       link(owner.file, dest);
       continue;
     }
@@ -256,9 +276,21 @@ export function assembleChannel(channel, { strict = false, overrides = {}, quiet
       for (const e of res.errors) errors.push(`${channel}.${o.name} ${o.rel}: ${e}`);
       recipe = res.recipe;
     }
+    let derivedHere = false;
+    if (scopeBrands.length) {
+      const d = deriveGenericVariants(recipe, hfId, { brands: scopeBrands, source: owner.name, taxonomy });
+      const changes = d ? derivationChanges(recipe, d.recipe, hfId, { brands: scopeBrands, taxonomy, strategies: loadStrategyMap() }) : [];
+      if (changes.length) {
+        warnings.push(`${ownerLabel} ${owner.rel}: no generic variants for other hardware, since adding them would change these ${scopeBrands.join("/")} renderings: ${changes.slice(0, 5).join(", ")}${changes.length > 5 ? ", …" : ""}`);
+      } else if (d) {
+        recipe = d.recipe;
+        provenance[hfId].derived = d.derived;
+        derivedHere = true;
+      }
+    }
     const related = recipe.meta?.related_recipes;
     const shown = Array.isArray(related) ? related.filter((r) => !hidden.has(String(r).toLowerCase())) : related;
-    if (plain && shown?.length === related?.length) {
+    if (plain && !derivedHere && shown?.length === related?.length) {
       link(owner.file, dest); // names it only in prose
       continue;
     }

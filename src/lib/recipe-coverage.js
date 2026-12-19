@@ -76,3 +76,59 @@ export function uncoveredHardwareReason(recipe, profile) {
   const name = profile?.display_name || "this hardware";
   return `Not covered by this recipe: it has no ${name} configuration, so whether ${name} works isn't known here, either way.`;
 }
+
+/**
+ * `{ brands, variants, source, owner, contribute_url }`
+ * when the assembler gave an overlay-owned recipe generic variants for other
+ * hardware (src/lib/derive-hardware.js), else null. `variants` maps each
+ * generic variant to the one it was derived from.
+ */
+export function recipeDerivation(recipe) {
+  const d = recipe?.source?.derived;
+  if (!d?.variants || Object.keys(d.variants).length === 0) return null;
+  return {
+    brands: d.brands || [],
+    variants: d.variants,
+    source: recipe.source.source,
+    owner: recipe.source.repo || null,
+    contribute_url: CORE_RECIPES_URL,
+  };
+}
+
+/**
+ * How the Variant row shows `key`: `{ label, description }`. A generic variant
+ * and its source serve one checkpoint and show as one pill, so both read the
+ * same on every hardware: the precision, and the generic variant's
+ * description, which covers both. A source label such as "BF16 (Ascend)" or a
+ * description such as "… on Ascend" only fits the platform's hardware.
+ */
+export function variantDisplay(recipe, key) {
+  const v = recipe?.variants?.[key] || {};
+  const pairs = recipeDerivation(recipe)?.variants || {};
+  const gen = key in pairs ? key : Object.keys(pairs).find((g) => pairs[g] === key);
+  const g = gen && recipe.variants?.[gen];
+  if (!g || !recipe.variants?.[pairs[gen]]) return { label: v.label || v.precision, description: v.description };
+  return { label: v.precision, description: g.description };
+}
+
+/**
+ * Variant keys the Variant row hides: a generic variant and its source serve
+ * the same checkpoint and read alike, so only the one that runs on the
+ * selected hardware is shown (`runsHere(variant)`); the source otherwise.
+ */
+export function hiddenTwinVariants(recipe, runsHere) {
+  const hidden = new Set();
+  for (const [gen, src] of Object.entries(recipeDerivation(recipe)?.variants || {})) {
+    const g = recipe.variants?.[gen];
+    if (!g || !recipe.variants?.[src]) continue;
+    hidden.add(runsHere(g) ? src : gen);
+  }
+  return hidden;
+}
+
+/** What a rendering of `variantKey` says about being derived, or null. */
+export function derivedVariantInfo(recipe, variantKey) {
+  const d = recipeDerivation(recipe);
+  const from = d?.variants[variantKey];
+  return from ? { from_variant: from, source: d.source, owner: d.owner, verified: false } : null;
+}
