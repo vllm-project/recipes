@@ -60,7 +60,7 @@ The same ones the page URL uses. Values the recipe can't run fall back to its de
 
 Each recipe's Markdown lists the values it accepts under **Other configurations**.
 
-When every variant's \`supported_hardware\` leaves out a whole brand (a recipe written for Xeon or Ascend), the recipe JSON and the configuration JSON carry \`coverage: { brands, missing_brands, owner, base_model, base_model_url, contribute_url }\` and the Markdown opens with a **Coverage** note. A missing brand means no recipe covers that hardware yet, not that vLLM can't serve the model there. Hardware ruled out by precision (NVFP4 on AMD) or by \`meta.hardware: unsupported\` is a real limit and never counts as missing.
+When every variant's \`supported_hardware\` leaves out a whole brand (a recipe written for Xeon or Ascend), the recipe JSON and the configuration JSON carry \`coverage: { brands, missing_brands, owner, base_model, base_model_url, contribute_url }\` and the Markdown opens with a **Coverage** note. A missing brand means the recipe has no configuration for it: whether vLLM runs the model there is unknown, not confirmed either way. Hardware ruled out by precision (NVFP4 on AMD) or by \`meta.hardware: unsupported\` is a real limit and never counts as missing.
 
 Select the PD router and KV connector independently, subject to catalog compatibility.
 For Ascend, \`pd_router=ascend\` selects Ascend Router; \`pd_connector=mooncake_ascend\`

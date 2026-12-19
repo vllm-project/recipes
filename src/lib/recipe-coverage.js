@@ -3,8 +3,10 @@
 // A recipe's variants may list `supported_hardware`: the hardware its author
 // qualified. When every variant's list leaves out a whole brand (a recipe
 // written for Xeon, TPU or Ascend), the builder greys that brand's pills, which
-// reads as "this model doesn't run on NVIDIA" when it only means nobody has
-// written the recipe for it yet. An overlay source (vllm-ascend) that owns a
+// reads as "this model doesn't run on NVIDIA" when the recipe only doesn't say:
+// nobody may have tried, or it may not run. Confirmed blockers are marked
+// `meta.hardware: unsupported`; an allowlist gap is unknown, and the note says
+// only that. An overlay source (vllm-ascend) that owns a
 // whole recipe is the common case: it may only cover its granted brands
 // (scripts/assemble-content.mjs). The page, the builder's hardware pills, the
 // JSON API and the Markdown say so.
@@ -74,5 +76,5 @@ export function brandsLabel(brands = []) {
 /** Why a pill for uncovered hardware is disabled. */
 export function uncoveredHardwareReason(recipe, profile) {
   const name = profile?.display_name || "this hardware";
-  return `No recipe for ${name} yet: this recipe's variants list other hardware. vLLM may still run the model on ${name}.`;
+  return `Not covered by this recipe: it has no ${name} configuration, so whether ${name} works isn't known here, either way.`;
 }

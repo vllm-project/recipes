@@ -74,7 +74,7 @@ test("a shared link asking for uncovered hardware says why it fell back, and the
   const query = new URLSearchParams("hardware=h200");
   const resolved = resolveSelection(r, query, strategies, taxonomy);
   const adj = resolved.selection.adjusted.find((a) => a.param === "hardware");
-  assert.match(adj.reason, /not covered by this recipe/);
+  assert.match(adj.reason, /not covered by this recipe: no variant lists it/);
   const urls = selectionUrls("https://recipes.example", r.hf_id, query, resolved.selection.hardware);
   const md = selectionMarkdown(r, resolved, { strategies, taxonomy, urls });
   assert.match(md, /\*\*Coverage:\*\* this recipe covers only Huawei hardware/);

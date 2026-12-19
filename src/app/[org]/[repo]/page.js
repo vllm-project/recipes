@@ -326,7 +326,7 @@ export default async function RecipePage({ params, searchParams }) {
                 This recipe covers only {brandsLabel(coverage.brands)} hardware
                 {coverage.owner && <> and is maintained in{" "}
                   <a href={`https://github.com/${coverage.owner}`} target="_blank" rel="noopener noreferrer" className="text-vllm-blue hover:underline">{coverage.owner}</a></>}.
-                {" "}No recipe for {brandsLabel(coverage.missing_brands)} hardware yet, which doesn&apos;t mean vLLM can&apos;t serve the model there.
+                {" "}It has no {brandsLabel(coverage.missing_brands)} configuration, so it doesn&apos;t say whether vLLM runs the model there.
               </p>
               <p className="flex flex-wrap gap-x-3 gap-y-1">
                 <span>

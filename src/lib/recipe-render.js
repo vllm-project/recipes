@@ -937,7 +937,7 @@ export function resolveSelection(recipe, query, strategies, taxonomy, { poolInpu
     isPrecisionCompatible(reqProfile, recipe.variants[k]) && isVariantHardwareSupported(recipe.variants[k], reqHw, reqProfile));
   note("hardware", reqHw, hwId, !reqProfile ? "an unknown hardware id"
     : !runsOnReqHw && isUncoveredHardware(recipe, reqProfile, reqHw)
-      ? "not covered by this recipe: no variant lists it (vLLM may still serve the model on it; no recipe here yet)"
+      ? "not covered by this recipe: no variant lists it, so whether it works isn't known here"
     : `not available for variant \`${variantKey}\`${runsOnReqHw && runsOnReqHw !== variantKey && isHardwareSupported(recipe, reqHw) ? ` (variant \`${runsOnReqHw}\` runs on it)` : ""}`);
   note("strategy", reqStrategy, strategy, strategies[reqStrategy]?.deploy_type === "multi_node" && nodeCount === 1
     ? "multi-node — add `nodes=2` (or more)"

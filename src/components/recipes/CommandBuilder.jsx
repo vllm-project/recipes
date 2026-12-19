@@ -3041,8 +3041,8 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
               ))}
               {coverage && (
                 <p className="text-[11px] text-muted-foreground/80 pt-1.5">
-                  This recipe covers only {brandsLabel(coverage.brands)} hardware. Greyed {brandsLabel(coverage.missing_brands)} hardware
-                  has no recipe here yet; that doesn&apos;t mean vLLM can&apos;t run the model there.
+                  This recipe covers only {brandsLabel(coverage.brands)} hardware. It has no configuration for the greyed
+                  {" "}{brandsLabel(coverage.missing_brands)} hardware, so it doesn&apos;t say whether vLLM runs the model there.
                 </p>
               )}
               {showTpUsageHint && !result.pcp && !result.instanceTopology && !result.deploymentError && (
