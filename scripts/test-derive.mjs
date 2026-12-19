@@ -9,7 +9,7 @@ import yaml from "js-yaml";
 import { contentDir, loadProvenance } from "../src/lib/content-root.js";
 import { deriveGenericVariants, derivationChanges } from "../src/lib/derive-hardware.js";
 import { buildVariantRendering } from "../src/lib/recipe-render.js";
-import { hiddenTwinVariants, twinVariantKeys, recipeCoverage, recipeDerivation } from "../src/lib/recipe-coverage.js";
+import { hiddenTwinVariants, variantDisplay, recipeCoverage, recipeDerivation } from "../src/lib/recipe-coverage.js";
 import { variantRunsOnHardware } from "../src/lib/command-synthesis.js";
 
 const dir = contentDir();
@@ -129,5 +129,10 @@ test("the Variant row shows one pill per checkpoint: the generic one on NVIDIA/A
   assert.deepEqual(hidden("mi355x"), ["default"]);
   assert.deepEqual(hidden("ascend_910c"), ["default_generic"]);
   assert.equal(hiddenTwinVariants(ascendRecipe(), () => true).size, 0); // not derived: nothing hidden
-  assert.deepEqual([...twinVariantKeys(r)].sort(), ["default", "default_generic"]); // both pills read "BF16"
+  // The pill reads the same whichever of the pair is behind it.
+  const shown = variantDisplay(r, "default");
+  assert.deepEqual(variantDisplay(r, "default_generic"), shown);
+  assert.equal(shown.label, "bf16");
+  assert.match(shown.description, /^BF16 weights\. On Huawei hardware this runs the vllm-ascend recipe's configuration; on NVIDIA and AMD it runs with vLLM's defaults/);
+  assert.deepEqual(variantDisplay(r, "w8a8"), { label: r.variants.w8a8.label || "int8", description: r.variants.w8a8.description });
 });

@@ -96,13 +96,19 @@ export function recipeDerivation(recipe) {
 }
 
 /**
- * Both members of every generic/source pair. They serve one checkpoint, so the
- * Variant row labels them alike (the precision): the pill keeps its name when
- * a hardware switch swaps one for the other. A source label such as
- * "BF16 (Ascend)" only names the hardware, which the Hardware row shows.
+ * How the Variant row shows `key`: `{ label, description }`. A generic variant
+ * and its source serve one checkpoint and show as one pill, so both read the
+ * same on every hardware: the precision, and the generic variant's
+ * description, which covers both. A source label such as "BF16 (Ascend)" or a
+ * description such as "… on Ascend" only fits the platform's hardware.
  */
-export function twinVariantKeys(recipe) {
-  return new Set(Object.entries(recipeDerivation(recipe)?.variants || {}).flat());
+export function variantDisplay(recipe, key) {
+  const v = recipe?.variants?.[key] || {};
+  const pairs = recipeDerivation(recipe)?.variants || {};
+  const gen = key in pairs ? key : Object.keys(pairs).find((g) => pairs[g] === key);
+  const g = gen && recipe.variants?.[gen];
+  if (!g || !recipe.variants?.[pairs[gen]]) return { label: v.label || v.precision, description: v.description };
+  return { label: v.precision, description: g.description };
 }
 
 /**

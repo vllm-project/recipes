@@ -15,6 +15,7 @@
 
 import { computeDockerMeta, defaultDockerImages } from "./command-synthesis.js";
 import { buildVariantRendering, resolveSelection, synthesizeInstall } from "./recipe-render.js";
+import { brandsLabel } from "./recipe-coverage.js";
 
 const SINGLE_NODE = /^single_node_/;
 
@@ -60,6 +61,7 @@ export function deriveGenericVariants(recipe, hfId, { brands, source, taxonomy }
   const envKeys = Object.keys(recipe.model?.base_env || {});
   const derived = {};
   const generic = [];
+  const otherBrands = [...new Set(other.map(([, p]) => p.brand))];
   for (const [key, v] of eligible) {
     const genKey = uniqueKey(out.variants, `${key}_generic`);
     const precision = String(v.precision || "").toUpperCase();
@@ -68,7 +70,8 @@ export function deriveGenericVariants(recipe, hfId, { brands, source, taxonomy }
     const gen = {
       precision: v.precision,
       vram_minimum_gb: v.vram_minimum_gb,
-      description: `The ${v.label || precision} checkpoint with vLLM's defaults, derived from the ${source || "platform"} recipe. Not verified on this hardware.`,
+      // Shown for the source too (variantDisplay), so it covers both.
+      description: `${precision} weights. On ${brandsLabel(brands)} hardware this runs the ${source || "platform"} recipe's configuration; on ${brandsLabel(otherBrands)} it runs with vLLM's defaults, derived from that recipe and not verified there.`,
       supported_hardware: other.map(([id]) => id),
     };
     // The checkpoint's own settings carry over; platform tuning (env, image,

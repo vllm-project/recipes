@@ -433,10 +433,11 @@ none for yet, covering only its own hardware. The assembler then gives each
 variant that serves the page's own checkpoint (no `model_id` of its own, or
 the page's) a `<variant>_generic` sibling for NVIDIA and AMD, listed first,
 labeled with its precision and described as derived and unverified. The
-Variant row shows one pill per checkpoint, labeled with the precision so it
-keeps its name across a hardware switch: the sibling on NVIDIA and AMD, the
-original on the platform's hardware (whose own label, e.g. `BF16 (Ascend)`,
-the pill doesn't use). Write such a
+Variant row shows one pill per checkpoint, the sibling on NVIDIA and AMD and
+the original on the platform's hardware, and it reads the same on both: the
+precision, and the sibling's description, which says what each hardware runs.
+The original's own `label` and `description` (e.g. `BF16 (Ascend)`) show only
+in its JSON. Write such a
 recipe so that what reaches other hardware is right there:
 
 - **Carries over:** `model.base_args`, the variant's `base_args`, `extra_args`
