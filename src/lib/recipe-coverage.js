@@ -1,0 +1,78 @@
+// Which hardware a recipe covers, when that is narrower than the model.
+//
+// A recipe's variants may list `supported_hardware`: the hardware its author
+// qualified. When every variant's list leaves out a whole brand (a recipe
+// written for Xeon, TPU or Ascend), the builder greys that brand's pills, which
+// reads as "this model doesn't run on NVIDIA" when it only means nobody has
+// written the recipe for it yet. An overlay source (vllm-ascend) that owns a
+// whole recipe is the common case: it may only cover its granted brands
+// (scripts/assemble-content.mjs). The page, the builder's hardware pills, the
+// JSON API and the Markdown say so.
+//
+// Only allowlists count: hardware a variant's precision can't run on (NVFP4 on
+// AMD) or that `meta.hardware` marks `unsupported` is a real limit, not a gap.
+
+import { isHardwareSupported, isPrecisionCompatible, isVariantHardwareSupported, pickFittingVariant } from "./command-synthesis.js";
+
+export const CORE_RECIPES_URL = "https://github.com/vllm-project/vllm/tree/main/recipes";
+
+function shownProfiles(recipe, taxonomy) {
+  return Object.entries(taxonomy?.hardware_profiles || {})
+    .filter(([id, p]) => !p.restricted || id in (recipe.meta?.hardware || {}));
+}
+
+/**
+ * Whether a hardware pill is greyed only because no variant lists it in
+ * `supported_hardware`: some variant's precision runs there and the recipe
+ * doesn't mark it unsupported, but no variant runs there.
+ */
+export function isUncoveredHardware(recipe, profile, hwId) {
+  if (!profile || !isHardwareSupported(recipe, hwId)) return false;
+  if (pickFittingVariant(recipe, profile, hwId)) return false;
+  return Object.values(recipe.variants || {}).some((v) =>
+    isPrecisionCompatible(profile, v) && !isVariantHardwareSupported(v, hwId, profile));
+}
+
+/**
+ * `{ brands, missing_brands, owner, base_model, base_model_url, contribute_url }`
+ * when a whole brand's hardware is uncovered (see isUncoveredHardware), else
+ * null. `brands` are the brands some variant runs on; `owner` is the repo that
+ * maintains the recipe; `contribute_url` is where a recipe for the missing
+ * hardware goes: the recipe file itself when vllm core owns it, else vllm's
+ * recipes directory (a vllm-ascend recipe can't add NVIDIA content).
+ */
+export function recipeCoverage(recipe, taxonomy) {
+  if (!recipe?.hf_id || (recipe.meta?.tasks || []).includes("omni")) return null;
+  const byBrand = new Map();
+  for (const [id, p] of shownProfiles(recipe, taxonomy)) {
+    if (!p.brand) continue;
+    const e = byBrand.get(p.brand) || { runs: false, uncovered: false };
+    if (isHardwareSupported(recipe, id) && pickFittingVariant(recipe, p, id)) e.runs = true;
+    else if (isUncoveredHardware(recipe, p, id)) e.uncovered = true;
+    byBrand.set(p.brand, e);
+  }
+  const brands = [...byBrand].filter(([, e]) => e.runs).map(([b]) => b);
+  const missing = [...byBrand].filter(([, e]) => !e.runs && e.uncovered).map(([b]) => b);
+  if (brands.length === 0 || missing.length === 0) return null;
+  const src = recipe.source || {};
+  const overlayOwned = src.role === "overlay";
+  return {
+    brands,
+    missing_brands: missing,
+    owner: src.repo || null,
+    base_model: recipe.hf_id,
+    base_model_url: `https://huggingface.co/${recipe.hf_id}`,
+    contribute_url: (!overlayOwned && src.edit_url) || CORE_RECIPES_URL,
+  };
+}
+
+/** "Huawei", "Intel and Huawei", "Intel, Google and Huawei". */
+export function brandsLabel(brands = []) {
+  return brands.length <= 1 ? (brands[0] || "") : `${brands.slice(0, -1).join(", ")} and ${brands[brands.length - 1]}`;
+}
+
+/** Why a pill for uncovered hardware is disabled. */
+export function uncoveredHardwareReason(recipe, profile) {
+  const name = profile?.display_name || "this hardware";
+  return `No recipe for ${name} yet: this recipe's variants list other hardware. vLLM may still run the model on ${name}.`;
+}

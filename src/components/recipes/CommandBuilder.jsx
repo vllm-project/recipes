@@ -7,6 +7,7 @@ import { useSearchParams } from "next/navigation";
 import { changesPoolSelection, replaceQuery } from "@/lib/url-state";
 import { Copy, Check, Terminal, Gauge, Sparkles, ChevronDown, Package, Info, Zap, Globe, Wrench, Brain, ExternalLink } from "lucide-react";
 import { checkpointLink } from "@/lib/checkpoint-link";
+import { brandsLabel, isUncoveredHardware, recipeCoverage, uncoveredHardwareReason } from "@/lib/recipe-coverage";
 import { formatInstanceTopology } from "@/lib/instance-topology";
 import { HuggingFaceIcon, ModelScopeIcon } from "@/components/icons/PlatformLogos";
 import { hubPipInstall, maxVersion, resolveInstall, nvidiaNightlyPipInstall, isFeatureAllowedForVariant, restoreVariantDefaults, FEATURE_MUTEX, hardwareInstall, hwPipOverride, multiNodeFloor, resolveCommand, recommendStrategy, isPrecisionCompatible, acceleratorUnit, isHardwareSupported, isVariantHardwareSupported, fitsSingleNode, isHardwareScalable, isKvStoreBrandSupported, variantRunsOnHardware, variantVramMinimumGb, pickFittingVariant, pickLinkedVariant, nodeCountForStrategyPick, pickDefaultHardware, resolveSingleNodeTp, lastIntFlag, computeDockerMeta, dockerMetaForDevices, cu129DockerImage, LAST_CU129_RELEASE, buildDockerRun, effectivePdPreset, resolveOmniCommand, pdPoolModes, pdPcpDeployment, pdLayoutRouters, pdPoolDefaultNodes, fixedPdRoleMode, pdRoleParallelism, defaultModeFor, isModeSupported, isModeAllowedForVariant, resolveModeKey, isFeatureAllowedForStrategy, isFeatureSupportedOnHardware, isKvOffloadAllowedForStrategy, isKvOffloadSupportedForRecipe, isKvOffloadBrandSupported, isKvOffloadInstallable, isPipInstallAvailable, kvOffloadInstallSteps, resolveKvOffloadOption, strategyAllowsKvOffload, MAX_NODES, nodesForStrategy, isStrategyReachable, isStrategySupportedOnHardware, effectiveCompatibleStrategies, needsMultiNode, multiNodeUnavailable, resolveFrontend, isFrontendSupported, isDynamoSupportedOnHardware, smgUnsupportedReason, pdConnectorUnavailableReason, ascendPdUnavailableReason } from "@/lib/command-synthesis";
@@ -946,6 +947,7 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
 
   const hub = taxonomy.model_hubs?.[currentVariant.hub];
   const variantLink = checkpointLink(recipe, currentVariant, taxonomy);
+  const coverage = useMemo(() => recipeCoverage(recipe, taxonomy), [recipe, taxonomy]);
 
   // All hardware profiles grouped by brand, sorted by architectural generation
   // within brand (oldest → newest; matches the semianalysis GPU timeline).
@@ -3004,6 +3006,8 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
                         : "";
                       const reason = isUnsupported
                           ? `Not yet supported on ${p.display_name} — this model doesn't run here today, may be enabled in a future release`
+                        : !fittingVariantKey && isUncoveredHardware(recipe, p, id)
+                          ? uncoveredHardwareReason(recipe, p)
                         : !fittingVariantKey
                           ? `No variant of this model currently runs on ${p.display_name}`
                         : !currentVariantRunsHere
@@ -3035,6 +3039,12 @@ export function CommandBuilder({ recipe, strategies, taxonomy, contextNotes = []
                   </PillGroup>
                 </div>
               ))}
+              {coverage && (
+                <p className="text-[11px] text-muted-foreground/80 pt-1.5">
+                  This recipe covers only {brandsLabel(coverage.brands)} hardware. Greyed {brandsLabel(coverage.missing_brands)} hardware
+                  has no recipe here yet; that doesn&apos;t mean vLLM can&apos;t run the model there.
+                </p>
+              )}
               {showTpUsageHint && !result.pcp && !result.instanceTopology && !result.deploymentError && (
                 <p className="text-[11px] text-muted-foreground/80 pt-1.5">
                   {hwProfile?.generation === "cpu"

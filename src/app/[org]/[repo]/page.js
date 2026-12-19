@@ -27,7 +27,8 @@ import { SHELL_LANGS } from "@/lib/shell-highlight";
 import Markdown from "react-markdown";
 import { guideRehypePluginsFor, guideRemarkPlugins } from "@/lib/guide-markdown";
 import { Badge } from "@/components/ui/badge";
-import { Cpu, Layers, Pencil, Bug, ExternalLink, Link2 } from "lucide-react";
+import { Cpu, Layers, Pencil, Bug, ExternalLink, Link2, Info } from "lucide-react";
+import { brandsLabel, recipeCoverage } from "@/lib/recipe-coverage";
 import {
   buildBreadcrumbLd,
   buildSoftwareApplicationLd,
@@ -208,6 +209,7 @@ export default async function RecipePage({ params, searchParams }) {
     .map((s) => allRecipes.find((r) => r.hf_id === s || r.meta.slug === s))
     .filter(Boolean);
   const changes = recipeChanges(recipe.hf_id);
+  const coverage = recipeCoverage(recipe, taxonomy);
 
   // JSON-LD @graph: TechArticle is the spec'd primary type (PROD-8), but
   // SoftwareApplication carries useful schema (softwareRequirements, sameAs
@@ -313,6 +315,42 @@ export default async function RecipePage({ params, searchParams }) {
             </Badge>
           ))}
         </div>
+
+        {/* A recipe whose variants list only some brands' hardware: say so,
+            or its greyed pills read as "this model doesn't run there". */}
+        {coverage && (
+          <div className="mt-3 rounded-lg border border-border bg-muted/40 px-3 py-2 text-xs leading-relaxed text-muted-foreground flex items-start gap-2">
+            <Info size={13} className="mt-0.5 shrink-0" />
+            <div className="space-y-1">
+              <p>
+                This recipe covers only {brandsLabel(coverage.brands)} hardware
+                {coverage.owner && <> and is maintained in{" "}
+                  <a href={`https://github.com/${coverage.owner}`} target="_blank" rel="noopener noreferrer" className="text-vllm-blue hover:underline">{coverage.owner}</a></>}.
+                {" "}No recipe for {brandsLabel(coverage.missing_brands)} hardware yet, which doesn&apos;t mean vLLM can&apos;t serve the model there.
+              </p>
+              <p className="flex flex-wrap gap-x-3 gap-y-1">
+                <span>
+                  Base model:{" "}
+                  <a href={coverage.base_model_url} target="_blank" rel="noopener noreferrer" className="font-mono text-vllm-blue hover:underline">{coverage.base_model}</a>
+                </span>
+                {related.length > 0 && (
+                  <span>
+                    Related:{" "}
+                    {related.map((r, i) => (
+                      <span key={r.hf_id}>
+                        {i > 0 && " · "}
+                        <Link href={recipeHref(r)} className="text-vllm-blue hover:underline">{r.meta.title}</Link>
+                      </span>
+                    ))}
+                  </span>
+                )}
+                <a href={coverage.contribute_url} target="_blank" rel="noopener noreferrer" className="text-vllm-blue hover:underline">
+                  Contribute {brandsLabel(coverage.missing_brands)} support
+                </a>
+              </p>
+            </div>
+          </div>
+        )}
       </header>
 
       {/* ── Command Builder ── */}

@@ -10,6 +10,7 @@ import { SELECTION_PARAMS, defaultFeaturesFor, synthesizeInstall } from "./recip
 import { envToExports } from "./env-format.js";
 import { formatInstanceTopology } from "./instance-topology.js";
 import { presetLinkQuery } from "./selection-params.js";
+import { brandsLabel, recipeCoverage } from "./recipe-coverage.js";
 import { poolConfigView, poolProcessDescription, poolLaunchGroups } from "./pool-stage-view.js";
 
 const fence = (code, lang = "bash") => {
@@ -364,6 +365,18 @@ function presetSection(recipe, rendering, strategies, origin) {
 }
 
 // resolved: resolveSelection's result; urls: { page, md, json } (absolute).
+// A recipe covering only some brands: tell the reader that the others mean
+// "no recipe yet", not "unsupported", and where the base model is.
+function coverageLines(recipe, taxonomy) {
+  const c = recipeCoverage(recipe, taxonomy);
+  if (!c) return [];
+  return [
+    `> **Coverage:** this recipe covers only ${brandsLabel(c.brands)} hardware${c.owner ? ` (maintained in ${c.owner})` : ""}. There is no recipe for ${brandsLabel(c.missing_brands)} hardware yet; don't read that as vLLM not supporting the model there.`,
+    `> Base model: ${c.base_model_url} · Contribute ${brandsLabel(c.missing_brands)} support: ${c.contribute_url}`,
+    "",
+  ];
+}
+
 export function selectionMarkdown(recipe, resolved, { strategies, taxonomy, urls }) {
   const { rendering, options, selection } = resolved;
   const pool = rendering?.pd_launch || rendering?.single_engine_pool;
@@ -376,6 +389,7 @@ export function selectionMarkdown(recipe, resolved, { strategies, taxonomy, urls
     "",
     recipe.meta?.description ? `> ${recipe.meta.description.replace(/\s+/g, " ").trim()}` : null,
     recipe.meta?.description ? "" : null,
+    ...coverageLines(recipe, taxonomy),
     `Configuration: ${configLine(recipe, resolved, strategies)}`,
     "",
     ...(selection.adjusted?.length ? [

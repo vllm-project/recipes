@@ -45,13 +45,17 @@ channels:
       role: owner
       scope: { tasks: [omni] }
     # Ascend content of the vLLM recipes, merged into them (add-only, Huawei
-    # hardware keys only), plus recipes that run only on Ascend.
+    # hardware keys only), plus recipes vLLM doesn't have yet, covering Ascend
+    # only. When vllm adds one of those, vllm's recipe wins and this copy is
+    # skipped (its Ascend content must then come from overlays/; the assembler
+    # warns when it doesn't), instead of failing every vllm PR check and bump.
     vllm-ascend:
       repo: vllm-project/vllm-ascend
       ref: main
       path: recipes
       role: overlay
       scope: { brands: [Huawei] }
+      defers_to: [vllm]
     vllm-metal:
       repo: vllm-project/vllm-metal
       ref: main
