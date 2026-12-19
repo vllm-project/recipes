@@ -1,4 +1,5 @@
 [
+{"date":"2026-12-19T10:55:56Z","repo":"vllm-project/vllm","sha":"185ea34ad6fd8828f78063b9422ff9c90f7c1de5","title":"[Recipe] Add PrimeIntellect/INTELLECT-4","pr":75484,"author":"stu-cao","recipes":[{"id":"PrimeIntellect/INTELLECT-4","status":"added"}]},
 {"date":"2026-12-19T09:59:51Z","repo":"vllm-project/vllm-ascend","sha":"841dd1832870895b4ae0be4507a1b19b4f73cba6","title":"[Doc][Recipe] Align GLM-5.3-Flash A2 PD and MemCache presets","pr":27030,"author":"panther-zhu","recipes":[{"id":"zai-org/GLM-5.3-Flash","status":"modified"}]},
 {"date":"2026-12-19T09:49:09Z","repo":"vllm-project/vllm-ascend","sha":"16c4ce8c346333aab2a2700d747fc3a398e0d978","title":"[Doc][Recipe] Align Kimi K3.1 Pro presets with the A3 and 950DT PD tutorial","pr":27193,"author":"CuiZ2007","recipes":[{"id":"moonshotai/Kimi-K3.1-Pro","status":"modified"}]},
 {"date":"2026-12-19T04:05:15Z","repo":"vllm-project/vllm-ascend","sha":"3622ca33b3c20b26da34fca2725c9c0ed0a9df22","title":"[Doc][Recipe] Launch Qwen3.8-27B W8A8 inside an existing Ascend container","pr":27125,"author":"SOMEONEUNSEEN","recipes":[{"id":"Qwen/Qwen3.8-27B","status":"modified"}]},
