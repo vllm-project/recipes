@@ -232,6 +232,51 @@ test("exclude_brands keeps a brand's hardware out of a core source", () => {
   }
 });
 
+test("an overlay source deferring to core: its copy yields, and losing its platform content is warned", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "recipes-defers-overlay-"));
+  const put = (rel, body) => {
+    fs.mkdirSync(path.dirname(path.join(tmp, rel)), { recursive: true });
+    fs.writeFileSync(path.join(tmp, rel), body);
+  };
+  const ascendOnly = yaml.dump({
+    meta: { title: "x", tasks: ["text"], hardware: { ascend_910c: "verified" } },
+    variants: { default: { precision: "bf16", vram_minimum_gb: 2, supported_hardware: ["ascend_910c"] } },
+  });
+  put("core/models/org/a.yaml", yaml.dump({ meta: { title: "x", tasks: ["text"] } }));
+  put("plat/models/org/a.yaml", ascendOnly);           // core ships it too: yields
+  put("plat/models/org/b.yaml", ascendOnly);           // only here: still renders from plat
+  const channel = "test-defers-overlay";
+  const assemble = (defers) => {
+    put("sources.yaml", yaml.dump({ channels: { [channel]: {
+      core: { local: path.join(tmp, "core"), role: "core" },
+      plat: { local: path.join(tmp, "plat"), role: "overlay", scope: { brands: ["Huawei"] }, ...(defers && { defers_to: ["core"] }) },
+    } } }));
+    return spawnSync(process.execPath, [path.join(ROOT, "scripts/assemble-content.mjs")], {
+      cwd: ROOT, encoding: "utf8", env: { ...process.env, RECIPES_SOURCES: path.join(tmp, "sources.yaml"), RECIPES_CHANNEL: channel },
+    });
+  };
+  const prov = () => JSON.parse(fs.readFileSync(path.join(ROOT, ".content", channel, "provenance.json"), "utf8")).recipes;
+  try {
+    // Without defers_to, the model core adds is owned twice: a build error.
+    assert.match(assemble(false).stderr, /org\/a: shipped by both "core" .* and "plat"/);
+    // With it, core wins, the plat-only recipe stays, and the lost content is warned.
+    const ok = assemble(true);
+    assert.equal(ok.status, 0, ok.stderr);
+    assert.deepEqual([prov()["org/a"].source, prov()["org/b"].source], ["core", "plat"]);
+    assert.equal(prov()["org/b"].role, "overlay");
+    assert.match(ok.stderr, /plat models\/org\/a\.yaml: "core" now ships org\/a, .* move it to overlays\/org\/a\.yaml/);
+    // An overlay carrying the platform content: merged into core's recipe, no warning.
+    put("plat/overlays/org/a.yaml", yaml.dump({ meta: { hardware: { ascend_910c: "verified" } } }));
+    const merged = assemble(true);
+    assert.equal(merged.status, 0, merged.stderr);
+    assert.doesNotMatch(merged.stderr, /now ships org\/a/);
+    assert.deepEqual(prov()["org/a"].overlays.map((o) => o.source), ["plat"]);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+    fs.rmSync(path.join(ROOT, ".content", channel), { recursive: true, force: true });
+  }
+});
+
 test("defers_to skips copies the other source ships; ownership and scope still hold", () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "recipes-defers-"));
   const recipe = (tasks) => yaml.dump({ meta: { title: "x", tasks } });

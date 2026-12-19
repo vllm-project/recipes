@@ -60,6 +60,7 @@ import {
 import { contentChannel, contentDir, loadProvenance } from "../src/lib/content-root.js";
 import { buildVariantRendering, defaultFeaturesFor, pickPdNodes, renderCommand, resolveSelection, synthesizeInstall } from "../src/lib/recipe-render.js";
 import { assembleChannel } from "./assemble-content.mjs";
+import { recipeCoverage } from "../src/lib/recipe-coverage.js";
 import { loadOverrides } from "./lib/content-sources.mjs";
 
 const ROOT = process.cwd();
@@ -805,6 +806,9 @@ for (const file of findYamlFiles(modelsDir)) {
   // Which repo owns this recipe (and which overlays merged into it), so agents
   // can trace a command back to the YAML that produced it.
   r.source = provenance[parentHfId] || null;
+  // Brands no variant lists mean "no recipe yet", not "unsupported".
+  const coverage = recipeCoverage({ ...r, hf_id: parentHfId }, taxonomy);
+  if (coverage) r.coverage = coverage;
   // JSON at /<org>/<repo>.json — mirrors HF URL scheme.
   const out = writeRecipeJson(parentHfId, r);
   recipes.push(out);

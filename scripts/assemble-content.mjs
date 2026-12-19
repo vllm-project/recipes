@@ -141,6 +141,12 @@ export function assembleChannel(channel, { strict = false, overrides = {}, quiet
       const prev = owners.get(hfId);
       if (prev && defersTo(spec).includes(prev.name)) {
         deferred++;
+        // An overlay source's own recipe is where its platform's content
+        // lives; once the source it defers to ships the model, that content
+        // renders only from overlays/. Without one it disappears silently.
+        if (spec.role === "overlay" && ![".yaml", ".yml"].some((ext) => fs.existsSync(path.join(dir, "overlays", `${hfId}${ext}`)))) {
+          warnings.push(`${label} ${rel}: "${prev.name}" now ships ${hfId}, so this copy is skipped and its content no longer renders; move it to overlays/${hfId}.yaml (scripts/split-overlay.mjs)`);
+        }
         continue;
       }
       if (prev) {
@@ -215,6 +221,7 @@ export function assembleChannel(channel, { strict = false, overrides = {}, quiet
     const ownerLabel = `${channel}.${owner.name}`;
     provenance[hfId] = {
       source: owner.name,
+      role: owner.spec.role,
       repo: owner.spec.repo || null,
       ref: owner.spec.ref || null,
       sha: owner.sha,

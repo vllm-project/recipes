@@ -4,6 +4,7 @@
 // same thing wherever it is read.
 
 import { checkpointLink } from "./checkpoint-link.js";
+import { isUncoveredHardware } from "./recipe-coverage.js";
 import { BASELINE, effectivePreset, isAscendPoolOption, matchingPoolPresets, presetPoints, presetSelect, resolvePresetKey, withPreset } from "./recipe-presets.js";
 import { ADVANCED_OPTIONS } from "./advanced-options.js";
 import { pdInstanceIndex, SELECTION_PARAMS } from "./selection-params.js";
@@ -935,6 +936,8 @@ export function resolveSelection(recipe, query, strategies, taxonomy, { poolInpu
   const runsOnReqHw = reqProfile && Object.keys(recipe.variants || {}).find((k) =>
     isPrecisionCompatible(reqProfile, recipe.variants[k]) && isVariantHardwareSupported(recipe.variants[k], reqHw, reqProfile));
   note("hardware", reqHw, hwId, !reqProfile ? "an unknown hardware id"
+    : !runsOnReqHw && isUncoveredHardware(recipe, reqProfile, reqHw)
+      ? "not covered by this recipe: no variant lists it, so whether it works isn't known here"
     : `not available for variant \`${variantKey}\`${runsOnReqHw && runsOnReqHw !== variantKey && isHardwareSupported(recipe, reqHw) ? ` (variant \`${runsOnReqHw}\` runs on it)` : ""}`);
   note("strategy", reqStrategy, strategy, strategies[reqStrategy]?.deploy_type === "multi_node" && nodeCount === 1
     ? "multi-node — add `nodes=2` (or more)"

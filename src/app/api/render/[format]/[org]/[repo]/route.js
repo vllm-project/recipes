@@ -9,6 +9,7 @@ import { loadStrategies } from "@/lib/strategies";
 import { loadTaxonomy } from "@/lib/taxonomy";
 import { resolveSelection } from "@/lib/recipe-render";
 import { selectionMarkdown, selectionUrls } from "@/lib/recipe-markdown";
+import { recipeCoverage } from "@/lib/recipe-coverage";
 
 // Content only changes on deploy, which purges the CDN cache.
 const CACHE = "public, max-age=300, s-maxage=86400, stale-while-revalidate=86400";
@@ -40,7 +41,14 @@ export async function GET(request, { params }) {
     // Same top-level shape as the static `/<hf_id>/hw/<hw>.json` renderings,
     // plus the resolved selection and this configuration's other forms.
     return Response.json(
-      { hf_id: recipe.hf_id, ...resolved.rendering, selection: resolved.selection, page_url: urls.page, markdown_url: urls.md },
+      {
+        hf_id: recipe.hf_id,
+        ...resolved.rendering,
+        selection: resolved.selection,
+        ...(recipeCoverage(recipe, taxonomy) && { coverage: recipeCoverage(recipe, taxonomy) }),
+        page_url: urls.page,
+        markdown_url: urls.md,
+      },
       { status: resolved.rendering ? 200 : 422, headers: { "Cache-Control": CACHE } },
     );
   }
