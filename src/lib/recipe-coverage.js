@@ -96,6 +96,16 @@ export function recipeDerivation(recipe) {
 }
 
 /**
+ * Both members of every generic/source pair. They serve one checkpoint, so the
+ * Variant row labels them alike (the precision): the pill keeps its name when
+ * a hardware switch swaps one for the other. A source label such as
+ * "BF16 (Ascend)" only names the hardware, which the Hardware row shows.
+ */
+export function twinVariantKeys(recipe) {
+  return new Set(Object.entries(recipeDerivation(recipe)?.variants || {}).flat());
+}
+
+/**
  * Variant keys the Variant row hides: a generic variant and its source serve
  * the same checkpoint and read alike, so only the one that runs on the
  * selected hardware is shown (`runsHere(variant)`); the source otherwise.

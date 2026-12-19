@@ -9,7 +9,7 @@ import yaml from "js-yaml";
 import { contentDir, loadProvenance } from "../src/lib/content-root.js";
 import { deriveGenericVariants, derivationChanges } from "../src/lib/derive-hardware.js";
 import { buildVariantRendering } from "../src/lib/recipe-render.js";
-import { hiddenTwinVariants, recipeCoverage, recipeDerivation } from "../src/lib/recipe-coverage.js";
+import { hiddenTwinVariants, twinVariantKeys, recipeCoverage, recipeDerivation } from "../src/lib/recipe-coverage.js";
 import { variantRunsOnHardware } from "../src/lib/command-synthesis.js";
 
 const dir = contentDir();
@@ -129,4 +129,5 @@ test("the Variant row shows one pill per checkpoint: the generic one on NVIDIA/A
   assert.deepEqual(hidden("mi355x"), ["default"]);
   assert.deepEqual(hidden("ascend_910c"), ["default_generic"]);
   assert.equal(hiddenTwinVariants(ascendRecipe(), () => true).size, 0); // not derived: nothing hidden
+  assert.deepEqual([...twinVariantKeys(r)].sort(), ["default", "default_generic"]); // both pills read "BF16"
 });
