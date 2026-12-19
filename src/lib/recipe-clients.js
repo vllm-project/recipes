@@ -45,6 +45,11 @@ function shellQuote(value) {
     : `'${str.replace(/'/g, "'\\''")}'`;
 }
 
+export function clientUrl(host, port, endpoint) {
+  const urlHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+  return `http://${urlHost}:${port}${endpoint}`;
+}
+
 // A proxy bound to one interface must be contacted on that interface, even locally.
 export function poolClients(recipe, result, poolInputs = {}) {
   const argv = result.prefill.processes[0].serve_argv;
@@ -94,8 +99,7 @@ export function renderJsonClient({ client, modelId, servedModelName, host, port,
   const body = JSON.stringify({ model: requestModel, ...client.request_body }, null, 2);
   // Only a declared proxy host variable may expand. Bound addresses and request data stay literal.
   const variable = /^HOST_[A-Z0-9_]+$/.test(hostVariable ?? "") ? '"${' + hostVariable + '}"' : null;
-  const urlHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
-  const url = variable ? "http://" + variable + shellQuote(`:${port}${client.endpoint}`) : shellQuote(`http://${urlHost}:${port}${client.endpoint}`);
+  const url = variable ? "http://" + variable + shellQuote(`:${port}${client.endpoint}`) : shellQuote(clientUrl(host, port, client.endpoint));
   // Keep the join at runtime: Next 15's minifier folds a literal array into
   // a template whose backslash-newlines become JavaScript line continuations.
   const verifyLines = [
