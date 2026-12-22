@@ -12,9 +12,9 @@
       "repo": "vllm-project/vllm-omni",
       "ref": "main",
       "path": "recipes",
-      "sha": "34209e46ce43188e1d6081f7a41a09f119857003",
-      "tree_sha": "a04f826e35197f66d73d888bc87e22a46ee858ff",
-      "resolved_at": "2026-12-22T22:26:47.753Z"
+      "sha": "98edba71fd9e5453bb6e27716a575a0766bce7ef",
+      "tree_sha": "203f23e99e9309519e0f3b6b0a9c5e4c6431c3c1",
+      "resolved_at": "2026-12-22T22:45:36.717Z"
     },
     "vllm-ascend": {
       "repo": "vllm-project/vllm-ascend",
