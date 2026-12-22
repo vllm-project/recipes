@@ -3,33 +3,34 @@
 // guides use: 950-class drivers keep the HCCL topology descriptors under
 // `driver/topo`, and without them `hcclCommInitRootInfoConfig` rejects the
 // communicator with EI0014 before the first forward pass.
-const ASCEND_HOST_MOUNTS = [
-  "/usr/local/Ascend/driver:/usr/local/Ascend/driver",
-  "/etc/ascend_install.info:/etc/ascend_install.info",
-  "/usr/local/dcmi:/usr/local/dcmi",
-  "/usr/local/bin/npu-smi:/usr/local/bin/npu-smi",
+const ASCEND_HOST_PATHS = [
+  "/usr/local/Ascend/driver",
+  "/etc/ascend_install.info",
+  "/usr/local/dcmi",
+  "/usr/local/bin/npu-smi",
 ];
 
-// Exact Ascend overrides name resources, never arbitrary Docker flags, paths
-// or mount modes. Only emit known entries, including in unvalidated previews.
-export const ASCEND_EXTRA_DEVICES = ["/dev/loop0"];
-export const ASCEND_EXTRA_VOLUMES = [
-  "/etc/hccn.conf", "/etc/hccl_rootinfo.json", "/etc/hixlep", "/lib/route.conf",
-  "/usr/local/Ascend/firmware", "/usr/local/sbin", "/usr/lib64", "/lib64", "/var/log/npu",
-];
+// Each value becomes one literal path in both shell and argv. Share the
+// syntax with the schema because previews can bypass schema validation.
+export const ASCEND_DOCKER_PATH = /^(?:\/(?!\.{1,2}(?:\/|$))[\w.@%+=,-]+)+\/?$/;
+
+function dockerPaths(values) {
+  if (!Array.isArray(values)) return [];
+  return values.filter((path) => typeof path === "string" && ASCEND_DOCKER_PATH.test(path))
+    .map((path) => path.replace(/\/$/, ""));
+}
 
 export function supportsAscendUb(hwId) {
   return hwId === "ascend_950dt" || hwId === "ascend_950dt_8x";
 }
 
 export function ascendDockerOptions(hwId, override) {
-  const selected = (allowed, values) => allowed.filter((path) => Array.isArray(values) && values.includes(path));
   return {
     npuHardwareId: hwId,
     ascendUb: supportsAscendUb(hwId) && override?.docker_ub === true,
-    ascendDevices: selected(ASCEND_EXTRA_DEVICES, override?.docker_devices),
-    ascendVolumes: selected(ASCEND_EXTRA_VOLUMES, override?.docker_volumes),
-    ascendPdVolumes: selected(ASCEND_EXTRA_VOLUMES, override?.docker_pd_volumes),
+    ascendDevices: dockerPaths(override?.docker_devices),
+    ascendVolumes: dockerPaths(override?.docker_volumes),
+    ascendPdVolumes: dockerPaths(override?.docker_pd_volumes),
     ascendMemlock: override?.docker_memlock === "unlimited",
   };
 }
@@ -48,14 +49,18 @@ export function ascendDeviceNodes(meta) {
   const { npuDeviceCount, npuDeviceIds, npuHardwareId, ascendDevices = [] } = meta;
   const ids = npuDeviceIds ?? Array.from({ length: npuDeviceCount }, (_, i) => i);
   const svm = isAtlasServer(npuHardwareId) || npuHardwareId === "ascend_310p3";
-  return [
+  const nodes = new Set([
     ...ids.map((id) => "/dev/davinci" + id),
     "/dev/davinci_manager",
     ...(svm ? ["/dev/devmm_svm"] : []),
     "/dev/hisi_hdc",
     ...(hasUbDevices(meta) ? ["/dev/ummu", "/dev/uburma"] : []),
-    ...ascendDevices,
-  ];
+  ]);
+  // Model-wide extras must respect a PD role's physical NPU assignment.
+  for (const path of ascendDevices) {
+    if (!npuDeviceIds || !/^\/dev\/davinci\d+$/.test(path)) nodes.add(path);
+  }
+  return [...nodes];
 }
 
 export function ascendHostMounts(meta) {
@@ -74,10 +79,45 @@ export function ascendHostMounts(meta) {
     if (isAtlasServer(npuHardwareId)) paths.add("/etc/hccn.conf");
     for (const path of ascendPdVolumes) paths.add(path);
   }
-  const volumes = Array.from(paths, (path) => path === "/var/log/npu"
-    ? "/var/log/npu:/usr/slog"
-    : path + ":" + path + ":ro");
-  return [...ASCEND_HOST_MOUNTS, ...volumes];
+  if (paths.has("/var/log/npu") && paths.has("/usr/slog"))
+    throw new RangeError("Conflicting Ascend mounts for /usr/slog");
+  const volumes = ASCEND_HOST_PATHS.map((path) => path + ":" + path);
+  for (const path of paths) {
+    if (ASCEND_HOST_PATHS.includes(path)) continue;
+    volumes.push(path === "/var/log/npu" ? "/var/log/npu:/usr/slog" : path + ":" + path + ":ro");
+  }
+  return volumes;
+}
+
+// Docker accepts only one bind per destination. Preserve the original
+// spelling for output and compare static paths without trailing slashes.
+export function ascendMountTable(context) {
+  const mounts = new Map();
+  const trim = (path) => path.replace(/\/+$/, "") || "/";
+  function add(volume, origin) {
+    // Keep shell variable references together, including ${VAR:-} defaults.
+    const parts = volume.match(/(?:\$\{[^}]*\}|[^:])+/g);
+    const [rawSource, destination = rawSource, mode = "rw"] = parts;
+    const source = rawSource.startsWith("/") && !rawSource.includes("$") ? trim(rawSource) : rawSource;
+    const key = trim(destination);
+    const options = mode.split(",").sort().join(",");
+    const prior = mounts.get(key);
+    if (prior && (prior.source !== source || prior.options !== options))
+      throw new RangeError(`${context}: conflicting mounts for ${destination}: ${prior.origin} (${prior.volume}) and ${origin} (${volume})`);
+    if (prior) return false;
+    mounts.set(key, { source, options, origin, volume });
+    return true;
+  }
+  return { add, volumes: () => Array.from(mounts.values(), ({ volume }) => volume) };
+}
+
+// Hardware mounts are already in the device flags. Emit a local checkpoint
+// or *_CONFIG_PATH only when it adds a new binding.
+export function ascendWorkerMounts(meta, cacheMount, files) {
+  const { add } = ascendMountTable("Ascend worker");
+  for (const volume of ascendHostMounts(meta)) add(volume, "hardware");
+  add(cacheMount, "model cache");
+  return files.filter((volume) => add(volume, "model or config"));
 }
 
 function needsMemlock(meta) {

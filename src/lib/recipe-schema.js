@@ -9,7 +9,7 @@
 // the build script's validators. SCHEMA.md documents every field.
 
 import { CLIENT_ENDPOINT_PATTERN, CLIENT_RESERVED_BENCHMARK_ARG_PATTERN } from "./recipe-clients.js";
-import { ASCEND_EXTRA_DEVICES, ASCEND_EXTRA_VOLUMES, supportsAscendUb } from "./ascend-docker.js";
+import { ASCEND_DOCKER_PATH, supportsAscendUb } from "./ascend-docker.js";
 
 const strings = { type: "array", items: { type: "string" } };
 const envValue = { type: ["string", "number", "boolean"] };
@@ -108,12 +108,15 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
   const installTab = { anyOf: [{ type: "boolean" }, { type: "null" }, obj({ command: { type: "string" }, note: { type: "string" } })] };
   const install = obj({ pip: installTab, docker: installTab });
 
-  const paths = (allowed) => ({ type: "array", minItems: 1, uniqueItems: true, items: { enum: allowed } });
+  const dockerPaths = {
+    type: "array", minItems: 1, uniqueItems: true,
+    items: { type: "string", pattern: ASCEND_DOCKER_PATH.source },
+  };
   const npuDocker = {
     docker_ipc: { const: "host" },
-    docker_devices: paths(ASCEND_EXTRA_DEVICES),
-    docker_volumes: paths(ASCEND_EXTRA_VOLUMES),
-    docker_pd_volumes: paths(ASCEND_EXTRA_VOLUMES),
+    docker_devices: dockerPaths,
+    docker_volumes: dockerPaths,
+    docker_pd_volumes: dockerPaths,
     docker_memlock: { const: "unlimited" },
   };
   const npuDockerOverrides = {

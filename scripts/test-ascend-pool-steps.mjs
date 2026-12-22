@@ -57,6 +57,7 @@ test("container step adds the pool mounts to the hardware flags", () => {
   const a2 = { ...meta, npuHardwareId: "ascend_910b", ascendVolumes: ["/etc/hccn.conf"], ascendMemlock: true };
   const command = attachPoolContainers(pdLaunch, a2, dockerMetaForDevices).steps.container.hosts[0].command;
   assert.match(command, /^# Pooling adds the HCCN config and the local SSD directory\.\n/);
+  assert.match(command, /# Check .*host devices.*mount source.*file or directory\.\n# Docker -v .*directory.*missing.*\ndocker run /);
   assert.doesNotMatch(command, /--privileged/);
   assert.equal(command.split("-v /etc/hccn.conf:/etc/hccn.conf:ro").length, 2);
   assert.match(command, /--ulimit memlock=-1:-1/);
@@ -88,6 +89,28 @@ test("950DT pools can discover their topology without a rootinfo file", () => {
     assert.equal(host.command.split(resource).length, 2, resource);
   }
   assert.doesNotMatch(host.command, /--privileged|hccl_rootinfo|route\.conf|devmm_svm/);
+});
+
+test("pool mounts ignore trailing slashes on static host paths and preserve shell templates", () => {
+  const preset = memcachePdPreset();
+  const hardware = { ...meta, ascendDevices: ["/dev/accel/aux-1"], ascendVolumes: ["/var/log/npu"], ascendPdVolumes: ["/opt/vendor/pd"] };
+  function command(logs) {
+    preset.pd_launch.container = {
+      devices: ["/dev/accel/aux-1"],
+      volumes: [logs, "/opt/vendor/pd/:/opt/vendor/pd:ro", "/data/${CACHE_DIR:-}/:/cache"],
+    };
+    const { pdLaunch } = render(preset);
+    return attachPoolContainers(pdLaunch, hardware, dockerMetaForDevices).steps.container.hosts[0].command;
+  }
+  const docker = command("/var/log/npu///:/usr/slog/:rw");
+  assert.equal(docker.split("--device /dev/accel/aux-1").length, 2);
+  for (const source of ["/var/log/npu", "/opt/vendor/pd"]) {
+    assert.equal(docker.split("-v " + source).length, 2, source);
+  }
+  assert.ok(docker.includes('-v /data/"${CACHE_DIR:-}"/:/cache'));
+  for (const conflict of ["/other/:/usr/slog", "/var/log/npu/:/usr/slog:ro"]) {
+    assert.throws(() => command(conflict), /conflicting mounts for \/usr\/slog/);
+  }
 });
 
 test("pool container IPC and shared memory overrides take precedence over hardware defaults", () => {

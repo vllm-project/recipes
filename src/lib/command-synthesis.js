@@ -1,4 +1,4 @@
-import { ascendDockerArgv, ascendDockerFlags, ascendDockerOptions } from "./ascend-docker.js";
+import { ascendDockerArgv, ascendDockerFlags, ascendDockerOptions, ascendWorkerMounts } from "./ascend-docker.js";
 import { reserveTransferPorts } from "./transfer-ports.js";
 import { resolveInstanceTopology, supportsDcpSize, validateInstanceDeviceIds, validateInstanceDeviceMask } from "./instance-topology.js";
 import { poolProcessFlags, poolRoleMeta, renderAscendPoolLaunch, renderSingleEnginePool, singleEnginePoolConnector, validateSingleEnginePool, verifyPoolProcessFlags } from "./ascend-pool-launch.js";
@@ -1729,7 +1729,8 @@ export function computeDockerMeta(recipe, variant, hwProfile, hwId = null, taxon
   };
 }
 
-// Keep a PD role's Docker command and argv on its assigned physical NPUs.
+// Apply PD mounts and memlock to workers and pool hosts even without an
+// explicit device list. When assigned, keep each role on its physical NPUs.
 export function dockerMetaForDevices(meta, devices) {
   if (!meta.isNpu) return meta;
   const worker = { ...meta, ascendPd: true, ...(devices && { npuDeviceIds: devices }) };
@@ -1829,7 +1830,8 @@ export function buildDockerRun(options) {
   const dockerRun = options.dockerRun || {};
   const modelId = command.match(/^vllm serve (\S+)/)?.[1] || "MODEL";
   const localMount = localModelMount(modelId);
-  const mountFlags = [...localMount, ...configPathMounts(env, options.quoteEnv)]
+  const files = [...localMount, ...configPathMounts(env, options.quoteEnv)];
+  const mountFlags = (isNpu ? ascendWorkerMounts(options, cacheMount, files) : files)
     .map((m) => `-v ${m}`)
     .join(" \\\n  ");
   // A missing host path makes the bind mount silently yield an empty directory,
@@ -1879,7 +1881,9 @@ export function buildDockerArgv({ argv, env, meta, port = null, hostNetwork = fa
   const cmdArgs = argv[0] === "vllm" && argv[1] === "serve" ? argv.slice(2) : argv;
   const dockerRun = meta.dockerRun || {};
   const mountFlags = [];
-  for (const m of [...localModelMount(cmdArgs[0]), ...configPathMounts(env)]) {
+  const cacheMount = meta.cacheMount || "~/.cache/huggingface:/root/.cache/huggingface";
+  const files = [...localModelMount(cmdArgs[0]), ...configPathMounts(env)];
+  for (const m of meta.isNpu ? ascendWorkerMounts(meta, cacheMount, files) : files) {
     mountFlags.push("-v", m);
   }
   const runtimeFlags = meta.isHcu
@@ -1895,7 +1899,7 @@ export function buildDockerArgv({ argv, env, meta, port = null, hostNetwork = fa
     ...dockerGpuArgv(meta),
     ...runtimeFlags,
     ...dockerWorkerFlags(meta, extraFlags),
-    "-v", meta.cacheMount || "~/.cache/huggingface:/root/.cache/huggingface",
+    "-v", cacheMount,
     ...mountFlags,
     ...envFlags,
     ...(meta.entrypoint ? ["--entrypoint", meta.entrypoint] : []),
