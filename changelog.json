@@ -1,4 +1,5 @@
 [
+{"date":"2026-12-22T07:23:38Z","repo":"vllm-project/vllm-ascend","sha":"70f7d1bd54a0f695b97041cbf5e23d8d8602b83c","title":"[Doc][Recipe] Align the 950-series Decode settings with the validated deployment in the Qwen3.8-27B PD presets","pr":27611,"author":"AJF-cmd","recipes":[{"id":"Qwen/Qwen3.8-27B","status":"modified"}]},
 {"date":"2026-12-22T05:55:09Z","repo":"vllm-project/vllm","sha":"1a2f2d9246a8aec80f6f0c999e32938caac5ce97","title":"[Recipe] GLM-5.3: add Hygon Channel INT4 W4A8 on BW1100 (DTK 26.10)","pr":76688,"author":"yiminghub2024","recipes":[{"id":"zai-org/GLM-5.3","status":"modified"}]},
 {"date":"2026-12-21T23:07:39Z","repo":"vllm-project/vllm","sha":"2be08ef7d65a53d72fcbd2e553069f17fda8aab1","title":"[ROCm][Model] Ergo on MI300X: Model enablement and Recipe","pr":71315,"author":"hongxiayang","recipes":[{"id":"Amazon-FMR/Ergo","status":"modified"}]},
 {"date":"2026-12-21T14:45:26Z","repo":"vllm-project/vllm-ascend","sha":"f1f4d7a9c8174ab6b3617f51e580c3c6d6079753","title":"[Doc][Recipes] Add 950DT DeepInfer presets for DeepSeek-V4.1-Flash-1214","pr":27060,"author":"pgzddxx","recipes":[{"id":"deepseek-ai/DeepSeek-V4.1-Flash","status":"modified"}]},
