@@ -355,11 +355,10 @@ function poolContainerVolumes(host, { cacheMount, ascendUb }) {
 export function poolContainerCommand(host, meta) {
   if (!meta?.image || !meta.isNpu) return null;
   const hostIpc = host.ipc === "host" || (!host.shm_size && meta.ipc === "host");
-  const { npuDeviceCount, ascendUb, npuDeviceIds } = meta;
-  const hardwareDevices = new Set(ascendDeviceNodes(npuDeviceCount, ascendUb, npuDeviceIds));
+  const hardwareDevices = new Set(ascendDeviceNodes(meta));
   const flags = [
-    ascendDockerFlags(npuDeviceCount, ascendUb, npuDeviceIds, []),
-    "--privileged --net=host",
+    ascendDockerFlags(meta, []),
+    "--net=host",
     hostIpc ? "--ipc=host" : "--shm-size=" + (host.shm_size || meta.shmSize || "16g"),
     ...(host.devices || []).filter((device) => !hardwareDevices.has(device)).map((device) => "--device " + device),
     ...poolContainerVolumes(host, meta),

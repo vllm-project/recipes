@@ -188,6 +188,27 @@ test("the schema accepts a per-hardware Docker shm size and rejects shell text",
   assert.equal(validate(variants("320g --ipc=host")), false);
 });
 
+test("Ascend Docker commands use explicit device mappings without privileged mode", () => {
+  const argv = ["vllm", "serve", "org/model"];
+  for (const [id, svm] of [
+    ["ascend_310p3", true], ["ascend_910b", true], ["ascend_910b4_1_4x", true], ["ascend_910c", true],
+    ["ascend_950pr", false], ["ascend_950dt_8x", false],
+  ]) {
+    const variant = { hardware_overrides: { [id]: { docker_image: "example/ascend:test" } } };
+    const meta = computeDockerMeta(recipe(), variant, profiles[id], id);
+    const shell = buildDockerRun({ command: argv.join(" "), ...meta });
+    const docker = buildDockerArgv({ argv, meta });
+    assert.doesNotMatch(shell, /--privileged/, id);
+    assert.ok(!docker.some((arg) => arg.startsWith("--privileged")), id);
+    assert.match(shell, /--net=host/, id);
+    assert.ok(docker.includes("--net=host"), id);
+    const devices = docker.filter((_, i) => docker[i - 1] === "--device");
+    assert.deepEqual([...shell.matchAll(/--device (\S+)/g)].map((m) => m[1]), devices, id);
+    assert.ok(devices.includes("/dev/davinci0"), id);
+    assert.equal(devices.includes("/dev/devmm_svm"), svm, id);
+  }
+});
+
 test("950DT worker containers include Unified Bus resources only when the exact variant requests them", () => {
   const validate = new Ajv({ strict: false }).compile(buildRecipeSchema({ taxonomy, strategies }).properties.variants);
   const argv = ["vllm", "serve", "org/model"];

@@ -1624,7 +1624,6 @@ export function computeDockerMeta(recipe, variant, hwProfile, hwId = null, taxon
   const isPpu = hwProfile?.generation === "ppu";
   const isHcu = hwProfile?.brand === "Hygon";
   const isApple = hwProfile?.brand === "Apple";
-  const npuDeviceCount = isNpu ? hwProfile?.gpu_count ?? 1 : 0;
   // Ascend deliberately has no `brandKey` of its own: vLLM publishes no NPU
   // image, so every Ascend recipe pins one through `hardware_overrides`, which
   // the hardware image selection resolves before the brand defaults are consulted.
@@ -1632,7 +1631,11 @@ export function computeDockerMeta(recipe, variant, hwProfile, hwId = null, taxon
   // Exact variant+hardware image overrides win over variant-wide and
   // model-wide images (for example, an MI355X-only ROCm nightly).
   const { exact, general: generation } = hardwareOverrideEntries(variant?.hardware_overrides, hwProfile, hwId);
-  const ascendUb = isNpu && supportsAscendUb(hwId) && exact?.docker_ub === true;
+  const npu = {
+    npuDeviceCount: isNpu ? hwProfile?.gpu_count ?? 1 : 0,
+    ...(isNpu && { npuHardwareId: hwId }),
+    ...(isNpu && supportsAscendUb(hwId) && exact?.docker_ub === true && { ascendUb: true }),
+  };
   const imageOwner = [exact, generation, hwProfile].find((entry) => entry?.docker_image);
 
   const isCudaMap = (v) =>
@@ -1697,7 +1700,7 @@ export function computeDockerMeta(recipe, variant, hwProfile, hwId = null, taxon
     : isXpu
       ? "--device /dev/dri \\\n  -v /dev/dri/by-path:/dev/dri/by-path --shm-size=16g"
     : isNpu
-      ? ascendDockerFlags(npuDeviceCount, ascendUb)
+      ? ascendDockerFlags(npu)
     : isIntel
       ? "--shm-size=16g"	
       : "--gpus all";
@@ -1715,8 +1718,7 @@ export function computeDockerMeta(recipe, variant, hwProfile, hwId = null, taxon
     isNpu,
     isPpu,
     isHcu,
-    npuDeviceCount,
-    ...(ascendUb && { ascendUb }),
+    ...npu,
     pinned,
     cudaMap,
     nightlyRequired,
@@ -1731,7 +1733,8 @@ export function computeDockerMeta(recipe, variant, hwProfile, hwId = null, taxon
 // Keep a PD role's Docker command and argv on its assigned physical NPUs.
 export function dockerMetaForDevices(meta, devices) {
   if (!meta.isNpu || !devices) return meta;
-  return { ...meta, npuDeviceIds: devices, gpuFlags: ascendDockerFlags(meta.npuDeviceCount, meta.ascendUb, devices) };
+  const worker = { ...meta, npuDeviceIds: devices };
+  return { ...worker, gpuFlags: ascendDockerFlags(worker) };
 }
 
 // Ascend PCP normally inherits the host's mask. A worker with assigned NPUs
@@ -1758,7 +1761,7 @@ function dockerGpuArgv(meta) {
     return ["--device", "/dev/dri", "-v", "/dev/dri/by-path:/dev/dri/by-path", "--shm-size", "16g"];
   }
   if (meta.isNpu) {
-    return ascendDockerArgv(meta.npuDeviceCount, meta.ascendUb, meta.npuDeviceIds);
+    return ascendDockerArgv(meta);
   }
   if (meta.isIntel) {
     return ["--shm-size", "16g"];
@@ -1848,7 +1851,7 @@ export function buildDockerRun(options) {
     : isPpu
     ? "--network host --ipc host --privileged --init --ulimit memlock=-1:-1 --security-opt seccomp=unconfined"
     : isNpu
-    ? `--privileged --net=host ${options.ipc === "host" ? "--ipc=host" : `--shm-size=${shmSize || "16g"}`}`
+    ? `--net=host ${options.ipc === "host" ? "--ipc=host" : `--shm-size=${shmSize || "16g"}`}`
     : `--privileged --ipc=host ${hostNetwork ? "--network host" : `-p ${pubPort}:${pubPort}`}`;
   const gpuPrefix = gpuFlags ? ` ${gpuFlags} \\\n  ` : " ";
   const containerFlags = dockerRun.detach ? " -d" : "";
@@ -1885,7 +1888,7 @@ export function buildDockerArgv({ argv, env, meta, port = null, hostNetwork = fa
     : meta.isPpu
     ? ["--network", "host", "--ipc", "host", "--privileged", "--init", "--ulimit", "memlock=-1:-1", "--security-opt", "seccomp=unconfined"]
     : meta.isNpu
-    ? ["--privileged", "--net=host", ...(meta.ipc === "host" ? ["--ipc=host"] : ["--shm-size", meta.shmSize || "16g"])]
+    ? ["--net=host", ...(meta.ipc === "host" ? ["--ipc=host"] : ["--shm-size", meta.shmSize || "16g"])]
     : ["--privileged", "--ipc=host", ...(hostNetwork ? ["--network", "host"] : ["-p", `${pubPort}:${pubPort}`])];
   const base = [
     "docker", "run",

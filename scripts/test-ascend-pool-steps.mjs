@@ -54,9 +54,13 @@ test("container step adds the pool mounts to the hardware flags", () => {
   assert.deepEqual(host.volumes, ["/etc/hccn.conf:/etc/hccn.conf:ro", "/data/nvme/mooncake_offload:/nvme/mooncake_offload"]);
   assert.equal(host.host_prep, 'export MOONCAKE_SSD_DIR=/data/nvme/mooncake_offload\nmkdir -p "$MOONCAKE_SSD_DIR"');
   assert.ok(pdLaunch.inputs.some((input) => input.key === "hosts.pd0.MOONCAKE_SSD_DIR"));
-  const command = attachPoolContainers(pdLaunch, meta, dockerMetaForDevices).steps.container.hosts[0].command;
+  const a2 = { ...meta, npuHardwareId: "ascend_910b" };
+  const command = attachPoolContainers(pdLaunch, a2, dockerMetaForDevices).steps.container.hosts[0].command;
   assert.match(command, /^# Pooling adds the HCCN config and the local SSD directory\.\n/);
-  assert.match(command, /--privileged --net=host \\\n  --shm-size=100g \\\n/);
+  assert.doesNotMatch(command, /--privileged/);
+  assert.match(command, /--device \/dev\/devmm_svm\b/);
+  assert.doesNotMatch(command, /--device \/dev\/davinci2\b/);
+  assert.match(command, /--net=host \\\n  --shm-size=100g \\\n/);
   assert.match(command, /--device \/dev\/davinci1 /);
   assert.match(command, /-v \/etc\/hccn\.conf:\/etc\/hccn\.conf:ro \\\n/);
   assert.match(command, /-e MEMCACHE_CONFIG_DIR \\\n/);

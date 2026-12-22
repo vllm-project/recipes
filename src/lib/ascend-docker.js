@@ -23,18 +23,24 @@ export function supportsAscendUb(hwId) {
 // Ascend has no `--gpus`-style flag: each NPU is its own `/dev/davinci<N>`
 // node, and `davinci_manager` plus `hisi_hdc` carry device management and the
 // host-device channel.
-export function ascendDeviceNodes(deviceCount, ub, ids = Array.from({ length: deviceCount }, (_, i) => i)) {
+export function ascendDeviceNodes({ npuDeviceCount, npuDeviceIds, npuHardwareId, ascendUb }) {
+  const ids = npuDeviceIds ?? Array.from({ length: npuDeviceCount }, (_, i) => i);
+  // Follow the manual device mappings for Atlas A2, A3 and 300I Duo.
+  // Binding devmm_svm on a 950 host that lacks the node would prevent startup.
+  const svm = npuHardwareId?.startsWith("ascend_910b")
+    || npuHardwareId === "ascend_910c" || npuHardwareId === "ascend_310p3";
   return [
     ...ids.map((id) => `/dev/davinci${id}`),
     "/dev/davinci_manager",
+    ...(svm ? ["/dev/devmm_svm"] : []),
     "/dev/hisi_hdc",
-    ...(ub ? ["/dev/ummu", "/dev/uburma"] : []),
+    ...(ascendUb ? ["/dev/ummu", "/dev/uburma"] : []),
   ];
 }
 
 // Four devices per line keeps a 16-NPU node readable without wrapping.
-export function ascendDockerFlags(deviceCount, ub, ids, mounts = ascendHostMounts(ub)) {
-  const devices = ascendDeviceNodes(deviceCount, ub, ids).map((node) => `--device ${node}`);
+export function ascendDockerFlags(meta, mounts = ascendHostMounts(meta.ascendUb)) {
+  const devices = ascendDeviceNodes(meta).map((node) => `--device ${node}`);
   const lines = [];
   for (let i = 0; i < devices.length; i += 4) {
     lines.push(devices.slice(i, i + 4).join(" "));
@@ -47,9 +53,9 @@ export function ascendHostMounts(ub) {
   return ub ? [...ASCEND_HOST_MOUNTS, ...ASCEND_UB_MOUNTS] : ASCEND_HOST_MOUNTS;
 }
 
-export function ascendDockerArgv(deviceCount, ub, ids) {
+export function ascendDockerArgv(meta) {
   const argv = [];
-  for (const node of ascendDeviceNodes(deviceCount, ub, ids)) argv.push("--device", node);
-  for (const mount of ascendHostMounts(ub)) argv.push("-v", mount);
+  for (const node of ascendDeviceNodes(meta)) argv.push("--device", node);
+  for (const mount of ascendHostMounts(meta.ascendUb)) argv.push("-v", mount);
   return argv;
 }
