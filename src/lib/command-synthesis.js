@@ -1,4 +1,4 @@
-import { ascendDockerArgv, ascendDockerFlags, supportsAscendUb } from "./ascend-docker.js";
+import { ascendDockerArgv, ascendDockerFlags, ascendDockerOptions } from "./ascend-docker.js";
 import { reserveTransferPorts } from "./transfer-ports.js";
 import { resolveInstanceTopology, supportsDcpSize, validateInstanceDeviceIds, validateInstanceDeviceMask } from "./instance-topology.js";
 import { poolProcessFlags, poolRoleMeta, renderAscendPoolLaunch, renderSingleEnginePool, singleEnginePoolConnector, validateSingleEnginePool, verifyPoolProcessFlags } from "./ascend-pool-launch.js";
@@ -1633,8 +1633,7 @@ export function computeDockerMeta(recipe, variant, hwProfile, hwId = null, taxon
   const { exact, general: generation } = hardwareOverrideEntries(variant?.hardware_overrides, hwProfile, hwId);
   const npu = {
     npuDeviceCount: isNpu ? hwProfile?.gpu_count ?? 1 : 0,
-    ...(isNpu && { npuHardwareId: hwId }),
-    ...(isNpu && supportsAscendUb(hwId) && exact?.docker_ub === true && { ascendUb: true }),
+    ...(isNpu && ascendDockerOptions(hwId, exact)),
   };
   const imageOwner = [exact, generation, hwProfile].find((entry) => entry?.docker_image);
 
@@ -1732,8 +1731,8 @@ export function computeDockerMeta(recipe, variant, hwProfile, hwId = null, taxon
 
 // Keep a PD role's Docker command and argv on its assigned physical NPUs.
 export function dockerMetaForDevices(meta, devices) {
-  if (!meta.isNpu || !devices) return meta;
-  const worker = { ...meta, npuDeviceIds: devices };
+  if (!meta.isNpu) return meta;
+  const worker = { ...meta, ascendPd: true, ...(devices && { npuDeviceIds: devices }) };
   return { ...worker, gpuFlags: ascendDockerFlags(worker) };
 }
 

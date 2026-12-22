@@ -9,7 +9,7 @@
 // the build script's validators. SCHEMA.md documents every field.
 
 import { CLIENT_ENDPOINT_PATTERN, CLIENT_RESERVED_BENCHMARK_ARG_PATTERN } from "./recipe-clients.js";
-import { supportsAscendUb } from "./command-synthesis.js";
+import { ASCEND_EXTRA_DEVICES, ASCEND_EXTRA_VOLUMES, supportsAscendUb } from "./ascend-docker.js";
 
 const strings = { type: "array", items: { type: "string" } };
 const envValue = { type: ["string", "number", "boolean"] };
@@ -108,10 +108,17 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
   const installTab = { anyOf: [{ type: "boolean" }, { type: "null" }, obj({ command: { type: "string" }, note: { type: "string" } })] };
   const install = obj({ pip: installTab, docker: installTab });
 
-  // Docker IPC opt-in is read from an exact NPU profile of the selected variant.
-  const npuIpcOverrides = {
+  const paths = (allowed) => ({ type: "array", minItems: 1, uniqueItems: true, items: { enum: allowed } });
+  const npuDocker = {
+    docker_ipc: { const: "host" },
+    docker_devices: paths(ASCEND_EXTRA_DEVICES),
+    docker_volumes: paths(ASCEND_EXTRA_VOLUMES),
+    docker_pd_volumes: paths(ASCEND_EXTRA_VOLUMES),
+    docker_memlock: { const: "unlimited" },
+  };
+  const npuDockerOverrides = {
     properties: Object.fromEntries(profileIds.filter((id) => profiles[id].generation === "npu").map((id) => [id, true])),
-    additionalProperties: { properties: { docker_ipc: false } },
+    additionalProperties: { properties: Object.fromEntries(Object.keys(npuDocker).map((key) => [key, false])) },
   };
   const ubOverrides = {
     properties: Object.fromEntries(profileIds.filter(supportsAscendUb).map((id) => [id, true])),
@@ -154,7 +161,7 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
         ...extraArgsEnv({
           vram_minimum_gb: { type: "number", minimum: 0 },
           docker_image: { type: "string" },
-          docker_ipc: { const: "host" },
+          ...npuDocker,
           docker_ub: { const: true },
           docker_shm_size: { type: "string", pattern: "^[0-9]+(?:\\.[0-9]+)?[bkmgBKMG]?$" },
           docker_serve_command: { type: "string" },
@@ -178,7 +185,7 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
         },
         then: { required: ["docker_image"], properties: { docker_image: { minLength: 1 } } },
       }),
-      allOf: [npuIpcOverrides, exactOnlyOverrides, ubOverrides, removeEnvOverrides],
+      allOf: [npuDockerOverrides, exactOnlyOverrides, ubOverrides, removeEnvOverrides],
     },
   }, { required: ["precision", "vram_minimum_gb"] });
 

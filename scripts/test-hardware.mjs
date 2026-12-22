@@ -11,6 +11,7 @@ import {
   buildDockerArgv,
   buildDockerRun,
   computeDockerMeta,
+  dockerMetaForDevices,
   hardwareInstall,
   hwPipOverride,
   isFeatureSupportedOnHardware,
@@ -209,24 +210,71 @@ test("Ascend Docker commands use explicit device mappings without privileged mod
   }
 });
 
-test("950DT worker containers include Unified Bus resources only when the exact variant requests them", () => {
+test("8-device 950 profiles expose UB independently of optional topology files", () => {
   const validate = new Ajv({ strict: false }).compile(buildRecipeSchema({ taxonomy, strategies }).properties.variants);
   const argv = ["vllm", "serve", "org/model"];
-  for (const id of ["ascend_950dt", "ascend_950dt_8x", "ascend_910b", "npu", "h200"]) {
-    const ub = id === "ascend_950dt" || id === "ascend_950dt_8x";
+  for (const id of ["ascend_950dt", "ascend_950dt_8x", "ascend_950pr_8x", "ascend_950pr", "ascend_910b", "npu", "h200"]) {
+    const dt = id === "ascend_950dt" || id === "ascend_950dt_8x";
+    const ub = dt || id === "ascend_950pr_8x";
     const variant = { precision: "mxfp8", vram_minimum_gb: 1, hardware_overrides: { [id]: { docker_ub: true } } };
-    assert.equal(validate({ default: variant }), ub, id);
+    assert.equal(validate({ default: variant }), dt, id);
     if (!profiles[id]) continue;
     for (const v of [variant, {}]) {
       const meta = computeDockerMeta(recipe(), v, profiles[id], id);
       const shell = buildDockerRun({ command: argv.join(" "), ...meta });
       const docker = buildDockerArgv({ argv, meta });
-      for (const resource of ["/dev/ummu", "/dev/uburma", "/lib/route.conf:/lib/route.conf:ro"]) {
-        assert.equal(shell.includes(resource), ub && v === variant, id);
-        assert.equal(docker.includes(resource), ub && v === variant, id);
+      for (const [resource, expected] of [
+        ["/dev/ummu", ub], ["/dev/uburma", ub], ["/usr/bin/urma_admin:/usr/bin/urma_admin:ro", ub],
+        ["/usr/local/sbin:/usr/local/sbin:ro", ub || id === "ascend_950pr"],
+        ["/lib/route.conf:/lib/route.conf:ro", dt && v === variant],
+        ["/etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json:ro", dt && v === variant],
+      ]) {
+        assert.equal(shell.includes(resource), expected, id);
+        assert.equal(docker.includes(resource), expected, id);
       }
     }
   }
+});
+
+test("Ascend model resources are allowlisted on exact NPUs and shared by shell and argv", () => {
+  const validate = new Ajv({ strict: false }).compile(buildRecipeSchema({ taxonomy, strategies }).properties.variants);
+  const variants = (id, entry) => ({
+    default: { precision: "int4", vram_minimum_gb: 1, hardware_overrides: { [id]: entry } },
+  });
+  const id = "ascend_910c";
+  const entry = {
+    docker_devices: ["/dev/loop0"], docker_volumes: ["/etc/hccn.conf", "/var/log/npu"],
+    docker_pd_volumes: ["/etc/hixlep"], docker_memlock: "unlimited",
+  };
+  assert.ok(validate(variants(id, entry)));
+  for (const key of ["h200", "npu", "huawei", "default"]) {
+    for (const [name, value] of Object.entries(entry)) {
+      assert.equal(validate(variants(key, { [name]: value })), false, key + "." + name);
+    }
+  }
+  for (const bad of [
+    { docker_devices: ["/dev/sda"] }, { docker_devices: ["/dev/loop0", "/dev/loop0"] },
+    { docker_volumes: ["/var/run/docker.sock"] }, { docker_volumes: ["/etc/hccn.conf:/tmp:rw"] },
+    { docker_pd_volumes: ["/etc/hixlep --privileged"] }, { docker_memlock: "unlimited --privileged" },
+  ]) assert.equal(validate(variants(id, bad)), false);
+  const argv = ["vllm", "serve", "org/model"];
+  const base = computeDockerMeta(recipe(), variants(id, entry).default, profiles[id], id);
+  for (const meta of [base, dockerMetaForDevices(base), dockerMetaForDevices(base, [4, 5])]) {
+    const shell = buildDockerRun({ command: argv.join(" "), ...meta });
+    const docker = buildDockerArgv({ argv, meta });
+    for (const resource of ["/dev/loop0", "/etc/hccn.conf:/etc/hccn.conf:ro", "/var/log/npu:/usr/slog", "memlock=-1:-1"]) {
+      assert.equal(shell.split(resource).length, 2);
+      assert.equal(docker.filter((arg) => arg === resource).length, 1);
+    }
+    const pdVolume = "/etc/hixlep:/etc/hixlep:ro";
+    assert.equal(shell.includes(pdVolume), meta !== base);
+    assert.equal(docker.includes(pdVolume), meta !== base);
+  }
+  const other = computeDockerMeta(recipe(), variants(id, entry).default, profiles.ascend_910b, "ascend_910b");
+  assert.doesNotMatch(other.gpuFlags, /loop0|hccn|hixlep|memlock/);
+  assert.match(dockerMetaForDevices(other).gpuFlags, /hccn\.conf/);
+  assert.deepEqual(computeDockerMeta(recipe(), variants("h200", entry).default, profiles.h200, "h200"),
+    computeDockerMeta(recipe(), {}, profiles.h200, "h200"));
 });
 
 test("an Ascend variant can opt into host IPC for shared Engram tables", () => {

@@ -331,7 +331,7 @@ function poolConfigCommand(entry, body, vars, path, pathVariable, storage, defau
 }
 
 // Docker requires a unique container destination across all bind mounts.
-function poolContainerVolumes(host, { cacheMount, ascendUb }) {
+function poolContainerVolumes(host, meta) {
   const mounts = new Map();
   function add(volume, origin) {
     // Keep shell variable references together, including ${VAR:-} defaults.
@@ -344,9 +344,10 @@ function poolContainerVolumes(host, { cacheMount, ascendUb }) {
       fail(`container on ${host.host}: conflicting mounts for ${destination}: ${prior.origin} (${prior.volume}) and ${origin} (${volume})`);
     if (!prior) mounts.set(key, { source, options, origin, volume });
   }
-  for (const volume of ascendHostMounts(ascendUb)) add(volume, "hardware");
+  for (const volume of ascendHostMounts(meta)) add(volume, "hardware");
+  add("/etc/hccn.conf:/etc/hccn.conf:ro", "KV pool");
   for (const volume of host.volumes || []) add(volume, "pool preset");
-  add(cacheMount || "~/.cache/huggingface:/root/.cache/huggingface", "model cache");
+  add(meta.cacheMount || "~/.cache/huggingface:/root/.cache/huggingface", "model cache");
   return Array.from(mounts.values(), ({ volume }) => "-v " + volume);
 }
 

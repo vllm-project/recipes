@@ -54,10 +54,12 @@ test("container step adds the pool mounts to the hardware flags", () => {
   assert.deepEqual(host.volumes, ["/etc/hccn.conf:/etc/hccn.conf:ro", "/data/nvme/mooncake_offload:/nvme/mooncake_offload"]);
   assert.equal(host.host_prep, 'export MOONCAKE_SSD_DIR=/data/nvme/mooncake_offload\nmkdir -p "$MOONCAKE_SSD_DIR"');
   assert.ok(pdLaunch.inputs.some((input) => input.key === "hosts.pd0.MOONCAKE_SSD_DIR"));
-  const a2 = { ...meta, npuHardwareId: "ascend_910b" };
+  const a2 = { ...meta, npuHardwareId: "ascend_910b", ascendVolumes: ["/etc/hccn.conf"], ascendMemlock: true };
   const command = attachPoolContainers(pdLaunch, a2, dockerMetaForDevices).steps.container.hosts[0].command;
   assert.match(command, /^# Pooling adds the HCCN config and the local SSD directory\.\n/);
   assert.doesNotMatch(command, /--privileged/);
+  assert.equal(command.split("-v /etc/hccn.conf:/etc/hccn.conf:ro").length, 2);
+  assert.match(command, /--ulimit memlock=-1:-1/);
   assert.match(command, /--device \/dev\/devmm_svm\b/);
   assert.doesNotMatch(command, /--device \/dev\/davinci2\b/);
   assert.match(command, /--net=host \\\n  --shm-size=100g \\\n/);
@@ -73,6 +75,19 @@ test("container step adds the pool mounts to the hardware flags", () => {
   const unbound = attachPoolContainers(render(mooncakePreset()).pdLaunch, meta, dockerMetaForDevices).steps.container.hosts[0].command;
   assert.match(unbound, /-v "\$\{MOONCAKE_SSD_DIR\}":\/nvme\/mooncake_offload \\\n/);
   assert.equal(attachPoolContainers(undefined, meta, dockerMetaForDevices), undefined);
+});
+
+test("950DT pools can discover their topology without a rootinfo file", () => {
+  const preset = memcachePdPreset();
+  preset.pd_launch.container = { volumes: ["/etc/hixlep:/etc/hixlep:ro"] };
+  const { pdLaunch } = render(preset);
+  const dt = { ...meta, npuHardwareId: "ascend_950dt_8x", ascendPdVolumes: ["/etc/hixlep"] };
+  const [host] = attachPoolContainers(pdLaunch, dt, dockerMetaForDevices).steps.container.hosts;
+  for (const resource of ["/dev/ummu", "/dev/uburma", "/usr/bin/urma_admin:/usr/bin/urma_admin:ro",
+    "/etc/hccn.conf:/etc/hccn.conf:ro", "/etc/hixlep:/etc/hixlep:ro", "--ulimit memlock=-1:-1"]) {
+    assert.equal(host.command.split(resource).length, 2, resource);
+  }
+  assert.doesNotMatch(host.command, /--privileged|hccl_rootinfo|route\.conf|devmm_svm/);
 });
 
 test("pool container IPC and shared memory overrides take precedence over hardware defaults", () => {
