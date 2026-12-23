@@ -1,4 +1,5 @@
 [
+{"date":"2026-12-23T15:49:47Z","repo":"vllm-project/vllm-ascend","sha":"fb9346d64e2692f2d26259083c3a80f94334bfa9","title":"[Doc][Recipe] Add GLM-5.4 1M PD presets for Ascend 950DT and A3","pr":28052,"author":"SOMEONEUNSEEN","recipes":[{"id":"zai-org/GLM-5.4","status":"added"}]},
 {"date":"2026-12-23T13:43:55Z","repo":"vllm-project/vllm","sha":"65e3fb3084bb90f48282fb451ad2c28285c79b9d","title":"[Recipes] Add GLM-5.4 (MXFP8) for Blackwell and AMD Instinct MI350X / MI355X","pr":77221,"author":"JaredforReal","recipes":[{"id":"zai-org/GLM-5.4","status":"added"}]},
 {"date":"2026-12-23T09:01:21Z","repo":"vllm-project/vllm-ascend","sha":"f28fa856f0f43f9a365360d741903729b417719f","title":"[Doc][Recipe] Consolidate 950DT DP8 presets for DeepSeek-V4.1-Flash FP8 (1214)","pr":27836,"author":"pgzddxx","recipes":[{"id":"deepseek-ai/DeepSeek-V4.1-Flash","status":"modified"}]},
 {"date":"2026-12-23T09:01:01Z","repo":"vllm-project/vllm-ascend","sha":"fa6cb9ed753d1c590ed4be0ce363c82a64b7b03c","title":"[Doc][Recipe] Add DeepSeek-V4-Pro A3 PD preset for v0.34.0rc1","pr":27878,"author":"pgzddxx","recipes":[{"id":"deepseek-ai/DeepSeek-V4-Pro","status":"modified"}]},
