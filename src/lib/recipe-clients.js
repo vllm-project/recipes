@@ -19,6 +19,10 @@ function singleEngineArgv(result) {
   return (result?.singleEnginePool ?? result?.single_engine_pool)?.serve_argv;
 }
 
+export function normalizeClientHost(host) {
+  return String(host || "localhost");
+}
+
 /** Preserve the builder's existing client routing, including routerless KV. */
 export function resolveClientTarget(result, endpoints = {}) {
   const deployType = result?.deployType ?? result?.deploy_type;
@@ -31,7 +35,7 @@ export function resolveClientTarget(result, endpoints = {}) {
   return {
     hostKey,
     portKey,
-    host: String(endpoints[hostKey] || "localhost"),
+    host: normalizeClientHost(endpoints[hostKey]),
     port: String(endpoints[portKey] || defaultPort),
   };
 }
@@ -45,7 +49,8 @@ function shellQuote(value) {
     : `'${str.replace(/'/g, "'\\''")}'`;
 }
 
-export function clientUrl(host, port, endpoint) {
+export function clientUrl(rawHost, port, endpoint) {
+  const host = normalizeClientHost(rawHost);
   const urlHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
   return `http://${urlHost}:${port}${endpoint}`;
 }
@@ -86,7 +91,8 @@ export function resolveClientModelId(recipe, variantKey, result) {
 }
 
 /** Format a declared client using the selected checkpoint and deployment target. */
-export function renderJsonClient({ client, modelId, servedModelName, host, port, hostVariable }) {
+export function renderJsonClient({ client, modelId, servedModelName, host: rawHost, port, hostVariable }) {
+  const host = normalizeClientHost(rawHost);
   // Also enforce the selected-target invariants for programmatic callers.
   if (Object.prototype.hasOwnProperty.call(client.request_body, "model")) {
     throw new Error("client.request_body must not declare model; the selected variant supplies it");

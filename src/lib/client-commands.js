@@ -1,4 +1,4 @@
-import { clientUrl, optionValue, renderJsonClient } from "./recipe-clients.js";
+import { clientUrl, normalizeClientHost, optionValue, renderJsonClient } from "./recipe-clients.js";
 import { shellEnvValue, shellQuote } from "./env-format.js";
 import { substitute } from "./cluster-endpoints.js";
 
@@ -55,7 +55,8 @@ function poolingExample(argv, modelId, conversion) {
   return null;
 }
 
-export function resolveClientCommands({ argv = [], prefillArgv = [], tasks = [], modelId, host, port, endpoints, omniTask, client }) {
+export function resolveClientCommands({ argv = [], prefillArgv = [], tasks = [], modelId, host: rawHost, port, endpoints, omniTask, client }) {
+  const host = normalizeClientHost(rawHost);
   const alias = optionValue(argv, "--served-model-name") ?? optionValue(prefillArgv, "--served-model-name");
   const requestModel = substitute(alias || modelId, endpoints);
   if (client) {

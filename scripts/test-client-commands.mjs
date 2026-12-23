@@ -3,6 +3,7 @@ import test from "node:test";
 import { resolveClientCommands } from "../src/lib/client-commands.js";
 import { resolveCommand, resolveOmniCommand } from "../src/lib/command-synthesis.js";
 import { resolveOmniTasks } from "../src/lib/omni-tasks.js";
+import { clientUrl } from "../src/lib/recipe-clients.js";
 
 const client = { host: "serve.example", port: "8123" };
 
@@ -168,6 +169,21 @@ test("cURL brackets IPv6 addresses once and Bench keeps the original host", () =
   for (const host of ["[::1]", "127.0.0.1", "localhost"]) {
     const { verifyCmd } = resolveClientCommands({ ...client, modelId: "org/model", host });
     assert.ok(verifyCmd.includes(`http://${host}:8123/v1/chat/completions`), verifyCmd);
+  }
+});
+
+test("cURL and Bench use the same host for missing or non-string inputs", () => {
+  for (const [host, expected] of [
+    [undefined, "localhost"], [null, "localhost"], ["", "localhost"], [1234, "1234"],
+  ]) {
+    assert.equal(clientUrl(host, 8123, "/test"), `http://${expected}:8123/test`);
+    for (const client of [undefined, declaredClient]) {
+      const { verifyCmd, benchCmd } = resolveClientCommands({
+        modelId: "org/model", host, port: "8123", client,
+      });
+      assert.ok(verifyCmd.includes(`http://${expected}:8123/`), verifyCmd);
+      assert.ok(benchCmd.includes(`--host ${expected} `), benchCmd);
+    }
   }
 });
 
