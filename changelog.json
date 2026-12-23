@@ -1,4 +1,5 @@
 [
+{"date":"2026-12-23T01:29:54Z","repo":"vllm-project/vllm-ascend","sha":"0887a4882ca636b4926016d3cd0ab78208fac5dd","title":"[Doc][Recipe] Sync MiniMax-M3.1-Flash ModelScope checkpoints for A2, A3 and 950DT","pr":27720,"author":"oumaekumi","recipes":[{"id":"MiniMaxAI/MiniMax-M3.1-Flash","status":"modified"}]},
 {"date":"2026-12-22T22:27:27Z","repo":"vllm-project/vllm-omni","sha":"98edba71fd9e5453bb6e27716a575a0766bce7ef","title":"[Doc] Add ZONOS3-Small to recipes.vllm.ai and document the H100 image","pr":12859,"author":"ywang96","recipes":[{"id":"Zyphra/ZONOS3-Small","status":"added"}]},
 {"date":"2026-12-22T22:24:20Z","repo":"vllm-project/vllm","sha":"cacde44f53e584ad6330970f4ff82ec36d31bc27","title":"[Recipe] Ergo: add the RedHatAI/Ergo-NVFP4 checkpoint","pr":76939,"author":"kylesayrs","recipes":[{"id":"Amazon-FMR/Ergo","status":"modified"}]},
 {"date":"2026-12-22T14:12:45Z","repo":"vllm-project/vllm-ascend","sha":"b9ebb7d948aeeb3bbb92ec2dea7d01ee43c6b53f","title":"[Doc][Recipe] Set the HCCL execution timeout for DeepSeek-V4.1-Flash A3 W4A8 PD and Memcache","pr":27792,"author":"pgzddxx","recipes":[{"id":"deepseek-ai/DeepSeek-V4.1-Flash","status":"modified"}]},
