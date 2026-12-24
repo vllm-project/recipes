@@ -646,6 +646,7 @@ function writeRecipeJson(hfId, payload) {
 function renderAndWriteVariant(recipe, keys, altBaseHfId, strategies, taxonomy) {
   const hwProfiles = taxonomy.hardware_profiles || {};
   const isParentEndpoint = altBaseHfId === recipe.hf_id;
+  const shared = !isParentEndpoint && keys.length > 1;
   const variantKey = isParentEndpoint ? "default" : pickCheckpointVariant(recipe, keys, hwProfiles);
   const variant = recipe.variants?.[variantKey];
   if (!variant) return null;
@@ -675,7 +676,7 @@ function renderAndWriteVariant(recipe, keys, altBaseHfId, strategies, taxonomy) 
   // Render every (variant × hardware) combo up front.
   const renderedByHw = {};
   for (const hwId of hwIds) {
-    const key = !isParentEndpoint && keys.length > 1
+    const key = shared
       ? pickCheckpointVariant(recipe, keys, hwProfiles, hwId)
       : variantKey;
     const built = buildVariantRendering(recipe, key, hwId, strategies, taxonomy, isParentEndpoint);
@@ -688,7 +689,7 @@ function renderAndWriteVariant(recipe, keys, altBaseHfId, strategies, taxonomy) 
       }
     }
   }
-  const defaultHw = supported && !renderedByHw[preferredHw] ? Object.keys(renderedByHw)[0] : preferredHw;
+  const defaultHw = (supported || shared) && !renderedByHw[preferredHw] ? Object.keys(renderedByHw)[0] : preferredHw;
   if (!renderedByHw[defaultHw]) return null;
 
   const byHardware = {};
@@ -869,14 +870,20 @@ for (const file of findYamlFiles(modelsDir)) {
     if (!built) {
       // The subtree was cleared above. Also remove a stale top-level file if
       // a new allowlist left the checkpoint with no hardware to serve it on.
-      if (scoped) fs.rmSync(path.join(PUBLIC, `${variantModelId}.json`), { force: true });
+      if (scoped || keys.length > 1) fs.rmSync(path.join(PUBLIC, `${variantModelId}.json`), { force: true });
       continue;
     }
     const { recommended, variantsByHardware, variantKey } = built;
     const projected = scoped || keys.length > 1;
     const variantKeys = keys.filter((key) => !projected || Object.keys(variantsByHardware)
       .some((id) => !variantUnavailableReason(r, key, id, taxonomy.hardware_profiles[id])));
-    const primary = variantKeys.includes("default") ? "default" : variantKey;
+    // Every config can be ruled out, e.g. by `meta.hardware: unsupported`.
+    if (!variantKeys.length) {
+      fs.rmSync(path.join(PUBLIC, variantModelId), { recursive: true, force: true });
+      fs.rmSync(path.join(PUBLIC, `${variantModelId}.json`), { force: true });
+      continue;
+    }
+    const primary = ["default", variantKey, recommended.variant].find((key) => variantKeys.includes(key));
     const localKeys = new Map(variantKeys.map((key) => [key, key === primary ? "default" : key]));
     // Only a single-config endpoint can lift a variant's install to the model.
     let install;
