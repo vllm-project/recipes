@@ -19,7 +19,9 @@ import { resolveOmniTasks, resolveOmniTaskForHardware } from "./omni-tasks.js";
 import {
   MAX_NODES,
   effectivePdPreset,
-  pickDefaultHardware,
+  pickLinkedSelection,
+  presetVariantKey,
+  variantUnavailableReason,
   listCompatibleHardware,
   isPrecisionCompatible,
   isHardwareSupported,
@@ -243,7 +245,11 @@ export function renderCommand(recipe, variantKey, strategy, hwId, nodeCount, fea
   }
   const selKv = !linked.has("kv_offload") && sel.kv_offload && sel.kv_offload !== "off" ? sel.kv_offload : null;
   // A multi-node preset's node count, as the builder applies it.
-  if (Number.isInteger(sel.nodes) && !linked.has("nodes") && strategies[strategy]?.deploy_type === "multi_node") nodeCount = sel.nodes;
+  if (Number.isInteger(sel.nodes) && !linked.has("nodes") && strategies[strategy]?.deploy_type === "multi_node") {
+    nodeCount = recipe.meta?.supported_variants?.[hwId]
+      ? Math.max(sel.nodes, nodesForStrategy(recipe, strategy, taxonomy.hardware_profiles[hwId].gpu_count, hwId))
+      : sel.nodes;
+  }
   feats = feats.filter((f) => isFeatureAllowedForVariant(baseVariant, f));
   const applied = {
     features: feats, modes, kvOffload: kvOffload ?? selKv, nodeCount,
@@ -563,6 +569,7 @@ export function buildVariantRendering(recipe, variantKey, hwId, strategies, taxo
 
   const hwProfile = taxonomy.hardware_profiles?.[hwId] || {};
   const scalable = isHardwareScalable(hwProfile);
+  const scoped = recipe.meta?.supported_variants?.[hwId];
   // Parent JSON hardware links follow the same variant choice as page links.
   // Promoted checkpoint endpoints must retain their explicit variant.
   if (allowVariantFallback) {
@@ -572,6 +579,7 @@ export function buildVariantRendering(recipe, variantKey, hwId, strategies, taxo
       variant = recipe.variants[linkedVariant];
     }
   }
+  if (scoped && variantUnavailableReason(recipe, variantKey, hwId, hwProfile)) return null;
   if (!variantRunsOnHardware(hwProfile, variant, hwId)) {
     const fitting = allowVariantFallback ? pickFittingVariant(recipe, hwProfile, hwId) : null;
     if (!fitting) return null;
@@ -613,6 +621,7 @@ export function buildVariantRendering(recipe, variantKey, hwId, strategies, taxo
     if (!isStrategyReachable(recipe, s, strategies[s]?.deploy_type, hwProfile.gpu_count, hwId)) return false;
     return scalable || (!s.startsWith("multi_node_") && s !== "pd_cluster");
   });
+  if (scoped && !compatible.some((s) => strategies[s] && strategies[s].deploy_type !== "kv_store_lb")) return null;
   const supportsMultiNode = scalable && compatible.some((s) => s.startsWith("multi_node_"));
   const baseNodeCount = !fitsSingleNode(hwProfile, variant, hwId) && supportsMultiNode ? 2 : 1;
   let recommendedStrategy = recommendStrategy(recipe, hwProfile, baseNodeCount);
@@ -655,6 +664,7 @@ export function buildVariantRendering(recipe, variantKey, hwId, strategies, taxo
     const ok = (id) => {
       const d = strategies[id]?.deploy_type;
       if (!strategies[id] || d === "pd_cluster" || d === "kv_store_lb") return false;
+      if (scoped && !compatible.includes(id)) return false;
       if (!strategyAllowsKvOffload(strategies[id])) return false;
       return nc > 1 ? d === "multi_node" : d !== "multi_node";
     };
@@ -679,7 +689,7 @@ export function buildVariantRendering(recipe, variantKey, hwId, strategies, taxo
       // resolveCommand). Single-node instances unless the variant needs
       // multi-node sharding to fit at all. Mooncake composes with a serving
       // strategy — the kv id rides in via kvOffload, never as the strategy.
-      nc = fitsSingleNode(hwProfile, variant, hwId) ? 1 : 2;
+      nc = scoped ? recommendedNodeCount : (fitsSingleNode(hwProfile, variant, hwId) ? 1 : 2);
       servingStrategy = kvServingFor(nc);
       if (!servingStrategy && nc === 2) {
         // No multi_node_* strategy to shard with — fall back to single-node
@@ -746,23 +756,75 @@ export function requestedPoolPreset(recipe, hwId, variant, backend, pick, strate
   return matches.length === 1 ? matches[0].key : null;
 }
 
-export function resolveSelection(recipe, query, strategies, taxonomy, { poolInputs } = {}) {
+// A multi-node preset can imply a node count, but it must go through the
+// same hardware and memory checks as an explicit node count.
+export function presetNodeHint(recipe, hwId, variantKey, profile, strategies, preset) {
+  const strategy = preset?.strategy;
+  const deploy = strategies[strategy]?.deploy_type;
+  if (!recipe.meta?.supported_variants?.[hwId] || preset?.hardware !== hwId
+      || (deploy !== "single_node" && deploy !== "multi_node")
+      || !isStrategySupportedOnHardware(recipe, strategy, profile, hwId)
+      || !isStrategyReachable(recipe, strategy, deploy, profile.gpu_count, hwId)) return null;
+  if (deploy === "multi_node") return isHardwareScalable(profile)
+    ? Math.max(2, nodesForStrategy(recipe, strategy, profile.gpu_count, hwId)) : null;
+  return fitsSingleNode(profile, recipe.variants[variantKey], hwId) ? 1 : null;
+}
+
+// Resolve and check a shared link once, before either the page or the API
+// can render a command. Keep explicit invalid pairs intact for the error.
+export function resolveLinkedSelection(recipe, query, strategies, profiles, checkpoint) {
+  const requested = query.get("variant");
+  const pick = query.get("preset");
+  const initial = pickLinkedSelection(recipe, requested, query.get("hardware"), profiles, pick);
+  const lists = recipe.meta?.supported_variants;
+  if (!lists) return initial;
+  const { hwId, variantKey } = initial;
+  const allowed = lists[hwId];
+  const variant = requested || variantKey;
+  const reject = (code, message) => ({
+    ...initial, error: { code, message, hardware: hwId, variant, supported_variants: allowed || [] },
+  });
+  if (checkpoint && recipe.variants?.[variant]?.model_id !== checkpoint) {
+    return reject("checkpoint_mismatch", `Variant "${variant}" does not identify checkpoint ${checkpoint}.`);
+  }
+  if (!hwId) return reject("unsupported_variant", `No hardware supports variant "${variant}".`);
+  if (!allowed) return initial;
+  const reason = variantUnavailableReason(recipe, variant, hwId, profiles[hwId]);
+  if (reason) return reject("unsupported_variant", reason);
+  if (pick && pick !== BASELINE) {
+    const preset = recipe.presets?.[pick];
+    if (preset?.hardware !== hwId || (preset.variants?.length && !preset.variants.includes(variant))) {
+      return reject("unsupported_preset", `Preset "${pick}" is unavailable for variant "${variant}" on ${hwId}.`);
+    }
+    const strategy = query.get("strategy");
+    const nodes = strategy && strategy !== preset.strategy ? null
+      : presetNodeHint(recipe, hwId, variantKey, profiles[hwId], strategies, preset);
+    return { ...initial, preset, nodes };
+  }
+  return initial;
+}
+
+export function resolveSelection(recipe, query, strategies, taxonomy, { poolInputs, checkpoint } = {}) {
   const get = (k) => query.get(k);
   const linked = new Set(SELECTION_PARAMS.filter((k) => get(k) != null));
   const profiles = taxonomy.hardware_profiles || {};
 
-  let variantKey = pickLinkedVariant(recipe, get("variant"), get("hardware"), profiles, get("preset"));
-  let variant = recipe.variants?.[variantKey] || {};
   const reqHw = get("hardware");
-  const reqProfile = profiles[reqHw];
-  const requestedHardwareAvailable = reqProfile
-    && (!reqProfile.restricted || reqHw in (recipe.meta?.hardware || {}))
-    && isHardwareSupported(recipe, reqHw);
-  const defaultHw = pickDefaultHardware(profiles, variant, recipe);
-  const hwAllowed = requestedHardwareAvailable
-    && isPrecisionCompatible(reqProfile, variant)
-    && isVariantHardwareSupported(variant, reqHw, reqProfile);
-  const hwId = hwAllowed ? reqHw : defaultHw;
+  const reqProfile = Object.hasOwn(profiles, reqHw) ? profiles[reqHw] : null;
+  const initial = resolveLinkedSelection(recipe, query, strategies, profiles, checkpoint);
+  const { error } = initial;
+  if (error) {
+    const { hardware, variant, supported_variants } = error;
+    return {
+      error, rendering: null, hwProfile: profiles[hardware],
+      selection: { hardware, variant, preset: get("preset"), adjusted: [] },
+      options: { variants: supported_variants },
+    };
+  }
+  const { hwId } = initial;
+  let { variantKey } = initial;
+  let variant = recipe.variants?.[variantKey] || {};
+  const scoped = recipe.meta?.supported_variants?.[hwId];
   const hwProfile = profiles[hwId] || {};
   const scalable = isHardwareScalable(hwProfile);
   if (!get("variant") && !scalable && !fitsSingleNode(hwProfile, variant, hwId)) {
@@ -772,11 +834,12 @@ export function resolveSelection(recipe, query, strategies, taxonomy, { poolInpu
 
   const declaredHw = recipe.meta?.hardware || {};
   const options = {
-    hardware: listCompatibleHardware(profiles, variant, recipe).filter((id) => !profiles[id]?.restricted || id in declaredHw),
-    variants: Object.keys(recipe.variants || {}),
+    hardware: listCompatibleHardware(profiles, variant, recipe, variantKey).filter((id) => !profiles[id]?.restricted || id in declaredHw),
+    variants: scoped || Object.keys(recipe.variants || {}),
     strategies: effectiveCompatibleStrategies(recipe),
     features: Object.keys(recipe.features || {}).filter((f) => isFeatureAllowedForVariant(variant, f)),
-    presets: Object.entries(recipe.presets || {}).filter(([, p]) => p.hardware === hwId).map(([k]) => k),
+    presets: Object.entries(recipe.presets || {}).filter(([, p]) => p.hardware === hwId
+      && (!scoped || presetVariantKey(recipe, p, hwProfile, hwId))).map(([k]) => k),
   };
 
   const featureModeKeys = options.features.filter((k) => recipe.features[k]?.modes);
@@ -810,7 +873,7 @@ export function resolveSelection(recipe, query, strategies, taxonomy, { poolInpu
   let nodeCount = 1;
   if (supportsMultiNode && scalable) {
     const multi = needsMultiNode(recipe, strategies, hwProfile, variant, hwId);
-    const n = parseIntParam(get("nodes"));
+    const n = parseIntParam(get("nodes")) ?? initial.nodes;
     if (n != null) {
       if (n === 1 && multi) nodeCount = 2;
       else if (n > 1 && multiNodeUnavailable(recipe, strategies, hwProfile, variant, hwId)) nodeCount = 1;
@@ -821,6 +884,7 @@ export function resolveSelection(recipe, query, strategies, taxonomy, { poolInpu
   // Serving strategy: the linked one when this node count can run it here,
   // else the recommendation (same fallback as the Strategy row).
   const proposedPreset = get("preset");
+  const proposed = recipe.presets?.[proposedPreset];
   const poolPick = requestedPoolPreset(recipe, hwId, variantKey, get("kv_offload"), proposedPreset, get("strategy"));
   const poolStrategy = recipe.presets?.[poolPick]?.strategy;
   if (poolStrategy && poolStrategy !== "pd_cluster" && !get("nodes")) nodeCount = 1;
@@ -834,7 +898,7 @@ export function resolveSelection(recipe, query, strategies, taxonomy, { poolInpu
       && isStrategySupportedOnHardware(recipe, s, hwProfile, hwId);
   });
   const recommended = recommendStrategy(recipe, hwProfile, nodeCount);
-  const reqStrategy = get("strategy") || poolStrategy;
+  const reqStrategy = get("strategy") || poolStrategy || initial.preset?.strategy;
   const strategy = offered.includes(reqStrategy) ? reqStrategy
     : offered.includes(recommended) ? recommended
     : (offered[0] || recommended);
@@ -871,7 +935,6 @@ export function resolveSelection(recipe, query, strategies, taxonomy, { poolInpu
   }
   const kvInstances = parseIntParam(get("kv_instances"));
 
-  const proposed = recipe.presets?.[proposedPreset];
   const presetPick = poolStrategy === strategy && poolPick ? poolPick
     : proposed?.pd_launch || proposed?.single_engine_pool ? BASELINE : proposedPreset || undefined;
   const pointPick = get("point") || undefined;
@@ -967,6 +1030,7 @@ export function resolveSelection(recipe, query, strategies, taxonomy, { poolInpu
       out: applied,
     },
   );
+  if (initial.preset) note("preset", proposedPreset, rendering?.preset ?? null, "not applicable to the selected strategy or node count");
   if (applied.pdNodes) {
     pdNodes = applied.pdNodes;
     if (rendering?.pd_launch) {

@@ -90,7 +90,34 @@ test("overlay can't touch out-of-scope hardware or model config", () => {
   assert.equal(errs({ meta: { default_hardware: "ascend_910c" } }).length, 1);
   for (const hw of ["default", "h200", "blackwell", "nvidia", "amd"]) {
     assert.equal(errs({ meta: { default_variant: { [hw]: "ascend_int8" } } }).length, 1, hw);
+    assert.equal(errs({ meta: { supported_variants: { [hw]: ["default"] } } }).length, 1, hw);
   }
+});
+
+test("supported variants split by hardware scope and merge as add-only lists", () => {
+  const core = {
+    meta: { supported_variants: { h200: ["default"] } },
+    variants: { default: { precision: "bf16" } },
+  };
+  const overlay = {
+    meta: {
+      hardware: { ascend_910c: "supported" },
+      supported_variants: { ascend_910c: ["default", "int8"] },
+      default_variant: { ascend_910c: "int8" },
+    },
+    variants: { int8: { precision: "int8", supported_hardware: ["ascend_910c"] } },
+  };
+  const { recipe, errors } = applyOverlay(core, overlay, { ctx, source });
+  assert.deepEqual(errors, []);
+  assert.deepEqual(recipe.meta.supported_variants, { h200: ["default"], ascend_910c: ["default", "int8"] });
+  const split = splitOverlay(recipe, { ctx, source });
+  assert.deepEqual(split.core, core);
+  assert.deepEqual(split.overlay, overlay);
+  assert.deepEqual(applyOverlay(recipe, overlay, { ctx, source }), { recipe, errors: [] });
+  const change = { meta: { supported_variants: { ascend_910c: ["int8"] } } };
+  const conflict = applyOverlay(recipe, change, { ctx, source });
+  assert.match(conflict.errors[0], /meta\.supported_variants\.ascend_910c.*add-only/);
+  assert.deepEqual(conflict.recipe, recipe);
 });
 
 test("overlay hardware defaults select a variant and survive split → merge", () => {
@@ -210,22 +237,34 @@ test("guide sections fill their marker, else append", () => {
   assert.equal(applyOverlay(split.core, split.overlay, { ctx, source }).recipe.guide, tail.guide);
 });
 
-test("exclude_brands keeps a brand's hardware out of a core source", () => {
+test("core and overlay owners must respect hardware scope", () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "recipes-exclude-"));
   const recipe = (hardware) => yaml.dump({ meta: { title: "x", tasks: ["text"], hardware } });
   fs.mkdirSync(path.join(tmp, "core/models/org"), { recursive: true });
+  fs.mkdirSync(path.join(tmp, "ascend/models/org"), { recursive: true });
   const channel = "test-exclude";
   fs.writeFileSync(path.join(tmp, "sources.yaml"), yaml.dump({ channels: { [channel]: {
     core: { local: path.join(tmp, "core"), role: "core", scope: { exclude_brands: ["Huawei"] } },
+    ascend: { local: path.join(tmp, "ascend"), role: "overlay", scope: { brands: ["Huawei"] } },
   } } }));
   const assemble = () => spawnSync(process.execPath, [path.join(ROOT, "scripts/assemble-content.mjs")], {
     cwd: ROOT, encoding: "utf8", env: { ...process.env, RECIPES_SOURCES: path.join(tmp, "sources.yaml"), RECIPES_CHANNEL: channel },
   });
   try {
     fs.writeFileSync(path.join(tmp, "core/models/org/a.yaml"), recipe({ h200: "verified" }));
+    const ownRecipe = (id) => yaml.dump({
+      meta: { hardware: { ascend_910c: "supported" }, supported_variants: { [id]: ["default"] } },
+      variants: { default: { supported_hardware: ["ascend_910c"] } },
+    });
+    fs.writeFileSync(path.join(tmp, "ascend/models/org/b.yaml"), ownRecipe("ascend_910c"));
     assert.equal(assemble().status, 0);
     fs.writeFileSync(path.join(tmp, "core/models/org/a.yaml"), recipe({ h200: "verified", ascend_910c: "verified" }));
     assert.match(assemble().stderr, /excludes Huawei hardware, which belongs in its overlay: meta\.hardware\.ascend_910c/);
+    fs.writeFileSync(path.join(tmp, "core/models/org/a.yaml"), yaml.dump({ meta: { supported_variants: { ascend_910c: ["default"] } } }));
+    assert.match(assemble().stderr, /excludes Huawei hardware, which belongs in its overlay: meta\.supported_variants\.ascend_910c/);
+    fs.writeFileSync(path.join(tmp, "core/models/org/a.yaml"), recipe({ h200: "verified" }));
+    fs.writeFileSync(path.join(tmp, "ascend/models/org/b.yaml"), ownRecipe("h200"));
+    assert.match(assemble().stderr, /meta\.supported_variants\.h200 is outside the overlay's hardware scope/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
     fs.rmSync(path.join(ROOT, ".content", channel), { recursive: true, force: true });

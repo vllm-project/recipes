@@ -273,6 +273,12 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
         // Overlay-owned recipes only: false = no generic NVIDIA/AMD variants (derive-hardware.js).
         generic_variants: { type: "boolean" },
         default_variant: keyed(hwKey, { type: "string" }),
+        supported_variants: {
+          ...keyed(gpuId, {
+            type: "array", minItems: 1, uniqueItems: true, items: { type: "string", minLength: 1 },
+          }, "Limit each listed hardware profile to these variant keys. Omitted profiles keep their usual eligibility rules."),
+          minProperties: 1,
+        },
         hardware: keyed(gpuId, status, "verified = tested end-to-end; supported = declared (lists a restricted profile) without a verified claim; unsupported = confirmed blocker today"),
         platforms: { type: "array", items: { anyOf: [{ type: "string" }, obj({ id: { type: "string" }, install: { type: "string" }, url: { type: "string" }, blurb: { type: "string" }, script: { type: "string" } }, { required: ["id"] })] } },
       }, { required: ["title", "provider", "description", "date_updated", "tasks"] }),

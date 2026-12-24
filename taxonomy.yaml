@@ -658,6 +658,21 @@ hardware_profiles:
     requires_kv_offload_opt_in: true
     install: { pip: false }
 
+  bw1100_144gb:
+    brand: Hygon
+    generation: hcu
+    compute_arch: gfx938
+    display_name: "BW1100 144GB"
+    description: "Hygon BW1100 · 1× HCU · 144 GB HBM · DTK runtime"
+    gpu_count: 1
+    vram_gb: 144
+    multi_node: false
+    scalable: false
+    restricted: true
+    requires_variant_opt_in: true
+    requires_kv_offload_opt_in: true
+    install: { pip: false }
+
   bw1100_8x:
     brand: Hygon
     generation: hcu

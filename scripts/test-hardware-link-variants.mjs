@@ -1,7 +1,23 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { pickLinkedVariant } from "../src/lib/command-synthesis.js";
-import { applyBuilderQueryUpdates } from "../src/lib/selection-params.js";
+import {
+  listCompatibleHardware, pickDefaultHardware, pickFittingVariant, pickLinkedVariant,
+  presetVariantKey, resolveCommand, resolveOmniCommand, variantUnavailableReason,
+} from "../src/lib/command-synthesis.js";
+import { buildVariantRendering, resolveSelection } from "../src/lib/recipe-render.js";
+import { selectionMarkdown } from "../src/lib/recipe-markdown.js";
+import { matchingPresets, withPreset } from "../src/lib/recipe-presets.js";
+import { loadStrategies } from "../src/lib/strategies.js";
+import { loadTaxonomy } from "../src/lib/taxonomy.js";
+import { applyBuilderQueryUpdates, presetLinkQuery } from "../src/lib/selection-params.js";
+
+test("a hardware-scoped link can pin the literal default checkpoint", () => {
+  const params = new URLSearchParams("hardware=b200&variant=fp8");
+  applyBuilderQueryUpdates(params, { variant: "default" }, "single_node_tp", "single_node_tp", true);
+  assert.equal(params.get("variant"), "default");
+  applyBuilderQueryUpdates(params, { variant: "default" });
+  assert.equal(params.has("variant"), false);
+});
 
 test("builder navigation resets PD coordinates only when the deployment changes", () => {
   const linked = "prefill_instance=1&decode_instance=2&prefill_rank=1&decode_rank=3";
@@ -136,4 +152,201 @@ test("a linked preset keeps a variant it covers over the hardware recommendation
   assert.equal(pickLinkedVariant(withPresets, null, "ascend_910b", profiles, "anyVariant"), "ascend_bf16");
   assert.equal(pickLinkedVariant(withPresets, null, "ascend_910b", profiles, "elsewhere"), "ascend_bf16");
   assert.equal(pickLinkedVariant(withPresets, "ascend_bf16", "ascend_910b", profiles, "core"), "ascend_bf16");
+});
+
+const taxonomy = loadTaxonomy();
+const strategies = loadStrategies();
+const hardware = taxonomy.hardware_profiles;
+const scoped = {
+  hf_id: "example/Family",
+  meta: {
+    tasks: ["text"], hardware: { ascend_910b: "supported", ascend_950dt: "supported" },
+    supported_variants: {
+      h200: ["fp8"], b200: ["default", "fp8"], ascend_910b: ["int8"], ascend_950dt: ["default"],
+    },
+    default_variant: { b200: "fp8" },
+  },
+  model: { model_id: "example/Family", architecture: "dense" },
+  variants: {
+    default: { precision: "bf16", vram_minimum_gb: 32 },
+    fp8: { precision: "fp8", model_id: "example/FP8", vram_minimum_gb: 16 },
+    int8: { precision: "int8", model_id: "example/Int8", supported_hardware: ["ascend_910b"] },
+    future: { precision: "bf16", model_id: "example/Future", vram_minimum_gb: 48 },
+  },
+  compatible_strategies: ["single_node_tp", "multi_node_tp"],
+  presets: {
+    generic: { hardware: "h200", default: true, args: ["--enforce-eager"] },
+    original: { hardware: "b200", variants: ["default"], strategy: "multi_node_tp", select: { nodes: 4 } },
+  },
+  guide: "Unrelated example: vllm serve example/Future",
+};
+const select = (query, r = scoped) => resolveSelection(r, new URLSearchParams(query), strategies, taxonomy);
+
+test("hardware lists narrow both core and overlay candidates without affecting unlisted hardware", () => {
+  for (const [id, key] of [["h200", "fp8"], ["b200", "fp8"], ["ascend_910b", "int8"], ["ascend_950dt", "default"]]) {
+    const result = select({ hardware: id });
+    assert.equal(result.rendering.hardware, id);
+    assert.equal(result.rendering.variant, key);
+    assert.deepEqual(result.options.variants, scoped.meta.supported_variants[id]);
+    assert.equal(pickFittingVariant(scoped, hardware[id], id), key);
+    assert.equal(buildVariantRendering(scoped, "future", id, strategies, taxonomy), null);
+  }
+  assert.equal(select({}).rendering.variant, "fp8");
+  assert.equal(select({ hardware: "b200", variant: "default" }).rendering.variant, "default");
+  const legacy = structuredClone(scoped);
+  delete legacy.meta.supported_variants;
+  const query = { hardware: "h100", variant: "future" };
+  assert.deepEqual(select(query).selection, select(query, legacy).selection);
+  assert.deepEqual(select(query).rendering, select(query, legacy).rendering);
+  assert.ok(!select(query).options.hardware.includes("h200"));
+  assert.equal(select({ hardware: "h200", variant: "future" }, legacy).rendering.variant, "future");
+  const future = scoped.variants.future;
+  assert.ok(!listCompatibleHardware(hardware, future, scoped).includes("h200"));
+  assert.notEqual(pickDefaultHardware(hardware, future, scoped), "h200");
+  assert.ok(variantUnavailableReason(scoped, "fp8", "h200", { ...hardware.h200, requires_variant_opt_in: true }));
+  assert.ok(variantUnavailableReason(scoped, "fp8", "h200", { ...hardware.h200, scalable: false, vram_gb: 8 }));
+});
+
+test("explicit variant and preset errors preserve the request and emit no commands or guide", () => {
+  for (const [id, key, preset, code] of [
+    ["h200", "default", "baseline", "unsupported_variant"],
+    ["b200", "future", "original", "unsupported_variant"],
+    ["ascend_950dt", "int8", "baseline", "unsupported_variant"],
+    ["ascend_910b", "unknown", "baseline", "unsupported_variant"],
+    ["b200", "fp8", "original", "unsupported_preset"],
+    ["h200", "fp8", "removed", "unsupported_preset"],
+  ]) {
+    const result = select({ hardware: id, variant: key, preset, frontend: "python" });
+    assert.equal(result.rendering, null);
+    assert.equal(result.error.code, code);
+    assert.deepEqual(result.error.supported_variants, scoped.meta.supported_variants[id]);
+    assert.deepEqual(result.selection, { hardware: id, variant: key, preset, adjusted: [] });
+    const md = selectionMarkdown(scoped, result, { strategies, taxonomy, urls: { page: "/example/Family" } });
+    assert.ok(md.includes(code));
+    assert.doesNotMatch(md, /vllm serve|docker |pip install|curl |## Guide/);
+  }
+  assert.throws(() => resolveCommand(scoped, "future", "single_node_tp", "h200", [], strategies, taxonomy), /not supported/);
+  assert.throws(() => resolveOmniCommand(scoped, "future", null, hardware.h200, "h200"), /not supported/);
+});
+
+test("preset recommendations, variant-specific links and Baseline respect the hardware list", () => {
+  const tuned = select({ hardware: "h200" }).rendering;
+  assert.equal(tuned.variant, "fp8");
+  assert.match(tuned.command, /--enforce-eager/);
+  const baseline = select({ hardware: "h200", preset: "baseline" }).rendering;
+  assert.equal(baseline.variant, "fp8");
+  assert.doesNotMatch(baseline.command, /--enforce-eager/);
+  for (const query of [{ preset: "original" }, { hardware: "b200", preset: "original", strategy: "multi_node_tp" }]) {
+    const { rendering } = select(query);
+    assert.equal(rendering.variant, "default");
+    assert.equal(rendering.preset, "original");
+    assert.equal(rendering.node_count, 4);
+  }
+  assert.deepEqual(matchingPresets(scoped, "h200", "single_node_tp", "future"), []);
+  assert.equal(withPreset(scoped, "generic", "h200", "single_node_tp", { variantKey: "future" }), scoped);
+  const pick = (variants) => presetVariantKey(scoped, { variants }, hardware.h200, "h200");
+  assert.equal(pick(["future", "fp8"]), "fp8");
+  assert.equal(pick(["future"]), null);
+});
+
+test("a preset link that omits variant=default survives the hardware recommendation with or without a list", () => {
+  const legacy = structuredClone(scoped);
+  delete legacy.meta.supported_variants;
+  const query = presetLinkQuery("original", scoped.presets.original);
+  assert.equal(new URLSearchParams(query).has("variant"), false);
+  for (const recipe of [legacy, scoped]) {
+    const { selection } = select(query, recipe);
+    assert.equal(selection.variant, "default");
+    assert.equal(selection.preset, "original");
+    assert.equal(selection.strategy, "multi_node_tp");
+    assert.equal(selection.nodes, 4);
+  }
+});
+
+test("switching listed hardware preserves compatible KV offload and clears the previous preset", () => {
+  const r = { ...scoped, kv_offload_support: { offloading_cpu: "verified" } };
+  const params = new URLSearchParams("hardware=h200&variant=fp8&preset=generic&kv_offload=offloading_cpu");
+  for (const id of ["h200", "b200", "h200"]) {
+    if (params.get("hardware") !== id) {
+      applyBuilderQueryUpdates(params, { hardware: id, preset: "", point: "" });
+      assert.equal(params.has("preset"), false);
+    }
+    const { selection, rendering } = select(params, r);
+    assert.equal(selection.hardware, id);
+    assert.equal(selection.variant, "fp8");
+    assert.equal(selection.kv_offload, "offloading_cpu");
+    assert.match(rendering.command, /OffloadingConnector/);
+  }
+});
+
+test("a preset cannot force a single node against strategy or memory constraints", () => {
+  for (const constraint of ["unsupported", "memory", "gpu floor"]) {
+    const r = structuredClone(scoped);
+    r.presets.tuned = { hardware: "h200", strategy: "single_node_tp", args: ["--enforce-eager"] };
+    delete r.presets.generic;
+    if (constraint === "unsupported") r.strategy_hardware = { single_node_tp: { h200: "unsupported" } };
+    if (constraint === "memory") r.variants.fp8.vram_minimum_gb = 1700;
+    if (constraint === "gpu floor") r.strategy_min_gpus = { single_node_tp: 16 };
+    const query = { hardware: "h200", variant: "fp8", preset: "tuned" };
+    const { selection, rendering } = select(query, r);
+    assert.equal(selection.strategy, "multi_node_tp", constraint);
+    assert.equal(selection.nodes, 2);
+    assert.equal(selection.preset, null);
+    assert.ok(selection.adjusted.some((a) => a.param === "preset" && a.requested === "tuned"));
+    assert.doesNotMatch(rendering.head_command, /--enforce-eager/);
+
+    // The old, unlisted path already enforces the same hardware constraints.
+    delete r.meta.supported_variants;
+    const legacy = select(query, r);
+    assert.deepEqual(legacy.rendering, rendering);
+    assert.deepEqual(legacy.selection.adjusted, []);
+  }
+});
+
+test("a multi-node preset cannot shrink below the strategy's GPU floor", () => {
+  const r = structuredClone(scoped);
+  r.strategy_min_gpus = { multi_node_tp: 32 };
+  r.presets.original.select.nodes = 2;
+  const { selection, rendering } = select({ preset: "original" }, r);
+  assert.equal(selection.preset, "original");
+  assert.equal(selection.nodes, 4);
+  assert.equal(rendering.node_count, 4);
+});
+
+test("explicit strategy and node choices win over a conflicting preset", () => {
+  for (const change of [{ strategy: "single_node_tp" }, { nodes: "1" }]) {
+    const { selection } = select({ hardware: "b200", preset: "original", ...change });
+    assert.equal(selection.strategy, "single_node_tp");
+    assert.equal(selection.nodes, 1);
+    assert.equal(selection.preset, null);
+    assert.ok(selection.adjusted.some((a) => a.param === "preset" && a.requested === "original"));
+  }
+});
+
+test("unlisted profiles keep legacy fallback for stale variants and presets", () => {
+  const legacy = structuredClone(scoped);
+  delete legacy.meta.supported_variants;
+  for (const hardware of ["h100", "h200"]) {
+    const query = { hardware, variant: "missing", preset: "missing" };
+    const old = select(query, legacy);
+    assert.equal(old.selection.variant, "default");
+    assert.ok(old.rendering);
+    if (hardware === "h100") {
+      const unlisted = select(query);
+      assert.deepEqual(unlisted.selection, old.selection);
+      assert.deepEqual(unlisted.rendering, old.rendering);
+    } else assert.equal(select(query).error.code, "unsupported_variant");
+  }
+});
+
+test("a scoped hardware recommendation and its KV alternatives respect strategy exclusions", () => {
+  const recipe = { ...scoped, strategy_hardware: { single_node_tp: { h200: "unsupported" } } };
+  const { recommended, alternatives } = buildVariantRendering(recipe, "default", "h200", strategies, taxonomy, true);
+  assert.equal(recommended.strategy, "multi_node_tp");
+  assert.equal(recommended.node_count, 2);
+  assert.ok(alternatives.kv_store_distributed_mooncake);
+  for (const alternative of Object.values(alternatives)) {
+    assert.equal(alternative.serving_strategy, "multi_node_tp");
+    assert.equal(alternative.node_count, 2);
+  }
 });

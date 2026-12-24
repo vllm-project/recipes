@@ -78,6 +78,7 @@ function noteInScope(note, ctx) {
 export const OVERLAY_RULES = [
   ["meta", "hardware", "@hw"],
   ["meta", "default_variant", "@hw"],
+  ["meta", "supported_variants", "@hw"],
   ["hardware_overrides", "@hw"],
   ["hardware_notes", "@hw"],
   { path: ["notes"], append: noteInScope },

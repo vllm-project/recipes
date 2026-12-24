@@ -9,7 +9,7 @@ import yaml from "js-yaml";
 import { AscendMountConflictError } from "../src/lib/ascend-docker.js";
 import { contentDir, loadProvenance } from "../src/lib/content-root.js";
 import { deriveGenericVariants, derivationChanges } from "../src/lib/derive-hardware.js";
-import { buildVariantRendering } from "../src/lib/recipe-render.js";
+import { buildVariantRendering, resolveSelection } from "../src/lib/recipe-render.js";
 import { hiddenTwinVariants, variantDisplay, recipeCoverage, recipeDerivation } from "../src/lib/recipe-coverage.js";
 import { variantRunsOnHardware } from "../src/lib/command-synthesis.js";
 
@@ -73,6 +73,22 @@ test("a variant serving the page's checkpoint gets a generic sibling with vLLM's
   assert.equal(r.docker_image, "vllm/vllm-openai:latest");
   assert.match(r.command, /^vllm serve org\/m \\\n {2}--runner pooling/);
   assert.doesNotMatch(r.command, /bfloat16/);
+});
+
+test("an Ascend variant list leaves derived NVIDIA and AMD variants available", () => {
+  const source = ascendRecipe();
+  source.meta.supported_variants = { ascend_910c: ["w8a8"] };
+  const { recipe } = deriveGenericVariants(source, "org/m", opts);
+  const select = (params) => resolveSelection({ ...recipe, hf_id: "org/m" }, new URLSearchParams(params), strategies, taxonomy);
+  for (const hardware of ["h200", "mi355x"]) {
+    const { rendering } = select({ hardware });
+    assert.equal(rendering.hardware, hardware);
+    assert.equal(rendering.variant, "default_generic");
+  }
+  assert.equal(select({ hardware: "ascend_910c" }).rendering.variant, "w8a8");
+  const invalid = select({ hardware: "ascend_910c", variant: "default_generic" });
+  assert.equal(invalid.error.code, "unsupported_variant");
+  assert.equal(invalid.rendering, null);
 });
 
 test("no sibling for another checkpoint or for args naming a file on the platform's image", () => {

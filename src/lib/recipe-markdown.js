@@ -388,6 +388,15 @@ function derivedLines(recipe, resolved) {
 }
 
 export function selectionMarkdown(recipe, resolved, { strategies, taxonomy, urls }) {
+  if (resolved.error) {
+    const { code, message, hardware, supported_variants } = resolved.error;
+    return [
+      `# ${recipe.hf_id} — unsupported selection`, "",
+      `    ${code}: ${message.replace(/\s+/g, " ")}`, "",
+      ...(supported_variants.length ? [`Supported variants on \`${hardware}\`: ${supported_variants.map((v) => `\`${v}\``).join(", ")}.`, ""] : []),
+      `[Choose a different configuration](${urls.page})`, "",
+    ].join("\n");
+  }
   const { rendering, options, selection } = resolved;
   const pool = rendering?.pd_launch || rendering?.single_engine_pool;
   const poolSetupUrl = pool?.setup_url || taxonomy.kv_offload?.[rendering?.kv_offload]?.docs_url;
@@ -417,7 +426,9 @@ export function selectionMarkdown(recipe, resolved, { strategies, taxonomy, urls
     "",
     "## Other configurations",
     "",
-    `Change the query string (the same parameters as the page URL) and fetch this URL again. Unknown or incompatible values fall back to the recipe default, so check the Configuration line.`,
+    recipe.meta?.supported_variants?.[selection.hardware]
+      ? "Use a listed variant for this hardware. An unsupported variant or a preset that excludes the requested hardware or variant returns HTTP 422."
+      : `Change the query string (the same parameters as the page URL) and fetch this URL again. Unknown or incompatible values fall back to the recipe default, so check the Configuration line.`,
     "",
     `- \`hardware\`: ${options.hardware.map((h) => `\`${h}\``).join(", ")}`,
     `- \`variant\`: ${options.variants.map((v) => `\`${v}\``).join(", ")}`,
