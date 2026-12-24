@@ -14,6 +14,9 @@ const ASCEND_HOST_PATHS = [
 // syntax with the schema because previews can bypass schema validation.
 export const ASCEND_DOCKER_PATH = /^(?:\/(?!\.{1,2}(?:\/|$))[\w.@%+=,-]+)+\/?$/;
 
+// A conflicting bind is invalid recipe data, even when a PD layout can fall back.
+export class AscendMountConflictError extends Error {}
+
 function dockerPaths(values) {
   if (!Array.isArray(values)) return [];
   return values.filter((path) => typeof path === "string" && ASCEND_DOCKER_PATH.test(path))
@@ -80,7 +83,7 @@ export function ascendHostMounts(meta) {
     for (const path of ascendPdVolumes) paths.add(path);
   }
   if (paths.has("/var/log/npu") && paths.has("/usr/slog"))
-    throw new RangeError("Conflicting Ascend mounts for /usr/slog");
+    throw new AscendMountConflictError("Conflicting Ascend mounts for /usr/slog from /var/log/npu and /usr/slog");
   const volumes = ASCEND_HOST_PATHS.map((path) => path + ":" + path);
   for (const path of paths) {
     if (ASCEND_HOST_PATHS.includes(path)) continue;
@@ -103,7 +106,7 @@ export function ascendMountTable(context) {
     const options = mode.split(",").sort().join(",");
     const prior = mounts.get(key);
     if (prior && (prior.source !== source || prior.options !== options))
-      throw new RangeError(`${context}: conflicting mounts for ${destination}: ${prior.origin} (${prior.volume}) and ${origin} (${volume})`);
+      throw new AscendMountConflictError(`${context}: conflicting mounts for ${destination}: ${prior.origin} (${prior.volume}) and ${origin} (${volume})`);
     if (prior) return false;
     mounts.set(key, { source, options, origin, volume });
     return true;

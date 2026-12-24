@@ -85,10 +85,32 @@ test("950DT pools can discover their topology without a rootinfo file", () => {
   const dt = { ...meta, npuHardwareId: "ascend_950dt_8x", ascendPdVolumes: ["/etc/hixlep"] };
   const [host] = attachPoolContainers(pdLaunch, dt, dockerMetaForDevices).steps.container.hosts;
   for (const resource of ["/dev/ummu", "/dev/uburma", "/usr/bin/urma_admin:/usr/bin/urma_admin:ro",
-    "/etc/hccn.conf:/etc/hccn.conf:ro", "/etc/hixlep:/etc/hixlep:ro", "--ulimit memlock=-1:-1"]) {
+    "/etc/hixlep:/etc/hixlep:ro", "--ulimit memlock=-1:-1"]) {
     assert.equal(host.command.split(resource).length, 2, resource);
   }
-  assert.doesNotMatch(host.command, /--privileged|hccl_rootinfo|route\.conf|devmm_svm/);
+  assert.doesNotMatch(host.command, /--privileged|hccl_rootinfo|route\.conf|devmm_svm|hccn\.conf/);
+});
+
+test("only A2 and A3 pools require hccn.conf by default", () => {
+  const file = "/etc/hccn.conf";
+  const binding = file + ":" + file + ":ro";
+  const command = (id, extra = {}, volumes = []) => {
+    const preset = memcachePdPreset();
+    preset.pd_launch.container = { volumes };
+    const hw = { ...meta, npuHardwareId: id, ...extra };
+    const launch = attachPoolContainers(render(preset).pdLaunch, hw, dockerMetaForDevices);
+    return launch.steps.container.hosts[0].command;
+  };
+  for (const id of ["ascend_910b", "ascend_910c"]) {
+    assert.ok(command(id).includes(binding), id);
+  }
+  for (const id of ["ascend_950dt", "ascend_950dt_8x", "ascend_950pr_8x"]) {
+    assert.ok(!command(id).includes(file), id);
+    for (const output of [command(id, { ascendVolumes: [file] }), command(id, { ascendPdVolumes: [file] }),
+      command(id, {}, [binding]), command(id, { ascendPdVolumes: [file] }, [binding])]) {
+      assert.equal(output.split(binding).length, 2, id);
+    }
+  }
 });
 
 test("pool mounts ignore trailing slashes on static host paths and preserve shell templates", () => {

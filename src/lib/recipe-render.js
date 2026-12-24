@@ -11,6 +11,7 @@ import { pdInstanceIndex, SELECTION_PARAMS } from "./selection-params.js";
 import { selectPdDecode } from "./pd-decode-selection.js";
 import { pdInstanceTransfer } from "./pd-instances.js";
 import { poolClients, renderRecipeClients } from "./recipe-clients.js";
+import { AscendMountConflictError } from "./ascend-docker.js";
 import { attachPoolContainers } from "./ascend-pool-launch.js";
 
 export { SELECTION_PARAMS };
@@ -273,6 +274,10 @@ export function renderCommand(recipe, variantKey, strategy, hwId, nodeCount, fea
     applied.pdRouter, opts.pdTransport ?? "http", applied.dcp, presetKey, pointPick, applied.pdConnector, opts.poolInputs
   );
   const failed = (e) => {
+    if (e instanceof AscendMountConflictError) {
+      const preset = presetKey && presetKey !== BASELINE ? ` / ${presetKey}${pointPick ? "@" + pointPick : ""}` : "";
+      throw new AscendMountConflictError(`${recipe.hf_id} (${variantKey} / ${hwId} / ${strategy}${preset}): ${e.message}`, { cause: e });
+    }
     // A preset is authored config with nothing to fall back to: fail the build
     // (and the source repo's PR check) rather than drop its rendering.
     if (strict) throw new Error(`Invalid preset ${presetPick}${pointPick ? ` at point ${pointPick}` : ""} in ${recipe.hf_id} (${hwId} / ${strategy}): ${e.message}`);

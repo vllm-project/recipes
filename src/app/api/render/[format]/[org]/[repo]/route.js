@@ -8,6 +8,7 @@ import { findVariantRedirect, getRecipeByHfId } from "@/lib/recipes";
 import { loadStrategies } from "@/lib/strategies";
 import { loadTaxonomy } from "@/lib/taxonomy";
 import { resolveSelection } from "@/lib/recipe-render";
+import { AscendMountConflictError } from "@/lib/ascend-docker";
 import { selectionMarkdown, selectionUrls } from "@/lib/recipe-markdown";
 import { derivedVariantInfo, recipeCoverage } from "@/lib/recipe-coverage";
 
@@ -34,7 +35,15 @@ export async function GET(request, { params }) {
 
   const strategies = loadStrategies();
   const taxonomy = loadTaxonomy();
-  const resolved = resolveSelection(recipe, query, strategies, taxonomy);
+  let resolved;
+  try {
+    resolved = resolveSelection(recipe, query, strategies, taxonomy);
+  } catch (error) {
+    if (!(error instanceof AscendMountConflictError)) throw error;
+    return format === "json"
+      ? Response.json({ hf_id: recipe.hf_id, error: error.message }, { status: 422 })
+      : new Response(error.message + "\n", { status: 422, headers: { "Content-Type": "text/plain; charset=utf-8" } });
+  }
   const urls = selectionUrls(url.origin, recipe.hf_id, query, resolved.selection.hardware);
 
   if (format === "json") {

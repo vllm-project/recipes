@@ -562,7 +562,7 @@ Top-level keys, in this order:
 
   A2, A3 and 300I Duo add `/dev/devmm_svm`. The 950 profiles mount `/usr/local/sbin`. Eight-device 950DT and 950PR profiles also map `/dev/ummu`, `/dev/uburma` and `/usr/bin/urma_admin` for UB communication, independently of topology file selection. Eight-device 950 PD workers and pools request unlimited locked memory.
 
-  A2/A3 prefill and decode (PD) workers and all KV pool containers mount `/etc/hccn.conf` read-only. Ordinary single-node and multi-node deployments can run without this file. Add it to `docker_volumes` when the model's deployment guide requires it.
+  A2/A3 prefill and decode (PD) workers and their KV pool containers mount `/etc/hccn.conf` read-only. On 950 hosts, request this file only when the deployment needs it. Use `docker_pd_volumes` for PD workers and their pools, or `pd_launch.container.volumes` for a specific pool preset. Use `docker_volumes` if ordinary single-node or multi-node deployments also require it.
 
   The following fields apply only to an exact Ascend profile under `variants.<variant>.hardware_overrides`. They also apply to the variant's pool containers. Use the pool preset's `pd_launch.container` for storage or host-specific mounts.
 

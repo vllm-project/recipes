@@ -6,6 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import yaml from "js-yaml";
+import { AscendMountConflictError } from "../src/lib/ascend-docker.js";
 import { contentDir, loadProvenance } from "../src/lib/content-root.js";
 import { deriveGenericVariants, derivationChanges } from "../src/lib/derive-hardware.js";
 import { buildVariantRendering } from "../src/lib/recipe-render.js";
@@ -95,6 +96,14 @@ test("the self-check: derivation leaves every Ascend rendering as it was, and ca
   const tampered = structuredClone(after);
   tampered.model.base_env.PYTORCH_NPU_ALLOC_CONF = "other";
   assert.ok(derivationChanges(before, tampered, "org/m", check).some((c) => c.startsWith("ascend_910c × default")));
+});
+
+test("the derivation check rejects matching Ascend mount conflicts on both sides", () => {
+  const before = ascendRecipe();
+  before.variants.default.hardware_overrides.ascend_910c.docker_volumes = ["/var/log/npu", "/usr/slog"];
+  const { recipe: after } = deriveGenericVariants(before, "org/m", opts);
+  assert.throws(() => derivationChanges(before, after, "org/m", { ...opts, strategies }),
+    (e) => e instanceof AscendMountConflictError && /org\/m.*ascend_910c.*conflicting .*mounts for \/usr\/slog/i.test(e.message));
 });
 
 test("assembled content: derived recipes are recorded, and their NVIDIA renderings carry no platform env", () => {

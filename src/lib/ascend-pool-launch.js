@@ -333,7 +333,6 @@ function poolConfigCommand(entry, body, vars, path, pathVariable, storage, defau
 function poolContainerVolumes(host, meta) {
   const { add, volumes } = ascendMountTable(`pd_launch: container on ${host.host}`);
   for (const volume of ascendHostMounts(meta)) add(volume, "hardware");
-  add("/etc/hccn.conf:/etc/hccn.conf:ro", "KV pool");
   for (const volume of host.volumes || []) add(volume, "pool preset");
   add(meta.cacheMount || "~/.cache/huggingface:/root/.cache/huggingface", "model cache");
   return volumes().map((volume) => "-v " + volume);
