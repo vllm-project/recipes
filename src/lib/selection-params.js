@@ -15,10 +15,13 @@ export function pdInstanceIndex(value, count) {
 
 const layoutKeys = new Set(["hardware", "variant", "strategy", "preset", "point"]);
 
-export function applyBuilderQueryUpdates(params, updates, recommended, currentStrategy) {
+export function applyBuilderQueryUpdates(params, updates, recommended, currentStrategy, preserveDefaultVariant = false) {
   let layoutChanged = false;
   for (const [key, value] of Object.entries(updates)) {
-    const next = value && value !== "default" && value !== recommended ? String(value) : null;
+    // A hardware's preferred variant can differ from the literal "default"
+    // checkpoint. Keep an explicit choice of that checkpoint in shared links.
+    const explicitVariant = key === "variant" && preserveDefaultVariant;
+    const next = value && (explicitVariant || (value !== "default" && value !== recommended)) ? String(value) : null;
     if (layoutKeys.has(key) && params.get(key) !== next) layoutChanged = true;
     if (next === null) params.delete(key);
     else params.set(key, next);

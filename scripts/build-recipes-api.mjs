@@ -32,6 +32,7 @@ import { CONTEXT_KINDS, validateContextEntries } from "../src/lib/recipe-context
 import { missingGuideSections } from "../src/lib/recipe-lint.js";
 import {
   pickDefaultHardware,
+  pickLinkedSelection,
   listCompatibleHardware,
   fitsSingleNode,
   variantVramMinimumGb,
@@ -56,8 +57,11 @@ import {
   versionBelow,
   FALLBACK_FRONTEND,
   kvOffloadOptionErrors,
+  hardwareKeyedValue,
+  variantUnavailableReason,
 } from "../src/lib/command-synthesis.js";
 import { contentChannel, contentDir, loadProvenance } from "../src/lib/content-root.js";
+import { pickCheckpointVariant } from "../src/lib/recipes.js";
 import { buildVariantRendering, defaultFeaturesFor, pickPdNodes, renderCommand, resolveSelection, synthesizeInstall } from "../src/lib/recipe-render.js";
 import { assembleChannel } from "./assemble-content.mjs";
 import { recipeCoverage } from "../src/lib/recipe-coverage.js";
@@ -386,6 +390,23 @@ function validateReferences(recipe, sourceFile, taxonomy, platformIds) {
     if (!variants.has(v)) errors.push(`meta.default_variant.${hwKey}: no variant "${v}" (known: ${[...variants].join(", ")})`);
   }
 
+  // Check the assembled recipe: a hardware overlay can refer to the owner's
+  // original checkpoint as well as to variants it contributes itself.
+  for (const [id, keys] of Object.entries(recipe.meta?.supported_variants || {})) {
+    const where = `meta.supported_variants.${id}`;
+    const profile = taxonomy.hardware_profiles[id];
+    for (const key of keys) {
+      const reason = variantUnavailableReason(recipe, key, id, profile);
+      if (reason) errors.push(`${where}: ${reason}`);
+    }
+    const preferred = hardwareKeyedValue(recipe.meta.default_variant, profile, id);
+    if (preferred == null && keys.length > 1) {
+      errors.push(`${where}: multiple variants require a meta.default_variant for ${id}`);
+    } else if (preferred != null && !keys.includes(preferred)) {
+      errors.push(`${where}: meta.default_variant resolves to "${preferred}", which is not listed`);
+    }
+  }
+
   // `default_strategy` only takes effect on a strategy the recipe offers; on any
   // other it is ignored and the recipe opens on the TP-first heuristic instead.
   // A `single_node_*` pick is still honored at >1 node through its multi_node
@@ -523,14 +544,18 @@ if (schemaFailures.length) {
   throw new Error(`Recipes don't match the schema (SCHEMA.md, /recipe.schema.json):\n  ${schemaFailures.join("\n  ")}`);
 }
 
-// The promoted checkpoint is the only variant in this file, under the key `default`.
-function contextForPromotedVariant(entries, variantKey, allowsFeature) {
+function localVariants(keys, localKeys) {
+  return keys.map((key) => localKeys.get(key)).filter(Boolean);
+}
+
+// Keep conditions applying to any of the checkpoint's configs, using local keys.
+function contextForPromotedVariant(entries, localKeys, allowsFeature) {
   return entries.flatMap((entry) => {
     if (!entry.when) return [entry];
     const when = { ...entry.when };
     if (when.variants?.length) {
-      if (!when.variants.includes(variantKey)) return [];
-      when.variants = ["default"];
+      when.variants = localVariants(when.variants, localKeys);
+      if (!when.variants.length) return [];
     }
     if (when.features?.length) {
       when.features = when.features.filter(allowsFeature);
@@ -538,6 +563,60 @@ function contextForPromotedVariant(entries, variantKey, allowsFeature) {
     }
     return [{ ...entry, when }];
   });
+}
+
+// A checkpoint can have separate per-hardware configs sharing a model_id.
+// Keep each config's args and hardware selectors together, even when the
+// promoted recipe renames its primary key to "default". Renderings still
+// use the parent keys so their page queries reproduce the same commands.
+function projectCheckpointSupport(promoted, parent, localKeys, variantsByHardware) {
+  const { meta, recommended_command: { hardware, by_hardware } } = promoted;
+  meta.hardware = { ...meta.hardware };
+  meta.supported_variants = {};
+  for (const [id, keys] of Object.entries(parent.meta.supported_variants)) {
+    if (!by_hardware[id]) meta.hardware[id] = "unsupported";
+    else meta.supported_variants[id] = localVariants(keys, localKeys);
+  }
+  // Derive defaults from the actual commands, including unlisted hardware
+  // where the parent's recommendation may select another config.
+  delete meta.default_variant;
+  for (const [id, key] of Object.entries(variantsByHardware)) {
+    const local = localKeys.get(key);
+    const allowed = meta.supported_variants[id];
+    if (allowed ? allowed.length > 1 : local !== "default") (meta.default_variant ??= {})[id] = local;
+  }
+  if (!Object.keys(meta.supported_variants).length) delete meta.supported_variants;
+  if (meta.default_hardware) meta.default_hardware = hardware;
+
+  // A mode tied to the family's "default" must not silently apply to the
+  // checkpoint's own "default". An empty mode allowlist means unrestricted.
+  if (parent.features) promoted.features = { ...parent.features };
+  for (const [key, feature] of Object.entries(parent.features || {})) {
+    if (!feature.modes) continue;
+    const modes = {};
+    for (const [name, mode] of Object.entries(feature.modes)) {
+      const variants = localVariants(mode.variants || [], localKeys);
+      if (!mode.variants?.length) modes[name] = mode;
+      else if (variants.length) modes[name] = { ...mode, variants };
+    }
+    promoted.features[key] = { ...feature, modes, default_mode: modes[feature.default_mode] && feature.default_mode };
+  }
+
+  if (!parent.presets) return;
+  promoted.presets = {};
+  for (const [key, p] of Object.entries(parent.presets)) {
+    if (!by_hardware[p.hardware]) continue;
+    const profile = taxonomy.hardware_profiles[p.hardware];
+    const preset = { ...p };
+    if (p.variants?.length) {
+      preset.variants = p.variants.filter((k) =>
+        localKeys.has(k) && !variantUnavailableReason(parent, k, p.hardware, profile)).map((k) => localKeys.get(k));
+      if (!preset.variants.length) continue;
+    }
+    // The parent's preset link may serve a different checkpoint.
+    if (!localKeys.has(presetVariantKey(parent, p, profile, p.hardware))) delete preset.json;
+    promoted.presets[key] = preset;
+  }
 }
 
 // Write the public recipe JSON (parent or promoted) with HEAD_KEYS ordering.
@@ -550,10 +629,8 @@ function writeRecipeJson(hfId, payload) {
   return ordered;
 }
 
-// Render one variant's full hardware × strategy matrix and write all the
-// per-resource JSON files. Returns the parent's `recommended_command` object
-// (the default-hardware rendering with `alternatives` path map + `by_hardware`
-// path map) or null if the variant can't be rendered on its default hardware.
+// Render a family or checkpoint's hardware × strategy matrix. Keep the key
+// chosen on each hardware profile so the metadata matches the commands.
 //
 // `altBaseHfId` is the base directory for written files — the parent recipe's
 // hf_id, or a promoted variant's hf_id (e.g. zai-org/GLM-5.1-FP8). Output:
@@ -566,7 +643,10 @@ function writeRecipeJson(hfId, payload) {
 // The default-hw entry in `by_hardware` re-uses the legacy `/strategies/`
 // paths to avoid duplicating identical files; non-default hw entries each get
 // their own `/hw/<hw>/strategies/` subtree.
-function renderAndWriteVariant(recipe, variantKey, altBaseHfId, strategies, taxonomy) {
+function renderAndWriteVariant(recipe, keys, altBaseHfId, strategies, taxonomy) {
+  const hwProfiles = taxonomy.hardware_profiles || {};
+  const isParentEndpoint = altBaseHfId === recipe.hf_id;
+  const variantKey = isParentEndpoint ? "default" : pickCheckpointVariant(recipe, keys, hwProfiles);
   const variant = recipe.variants?.[variantKey];
   if (!variant) return null;
   if ((recipe.meta?.tasks || []).includes("omni")) return null;
@@ -576,34 +656,43 @@ function renderAndWriteVariant(recipe, variantKey, altBaseHfId, strategies, taxo
   // as stale, directly-addressable JSON files from an earlier build.
   fs.rmSync(path.join(PUBLIC, altBaseHfId), { recursive: true, force: true });
 
-  const hwProfiles = taxonomy.hardware_profiles || {};
-  const defaultHw = pickDefaultHardware(hwProfiles, variant, recipe);
+  const supported = recipe.meta?.supported_variants;
+  const preferredHw = isParentEndpoint && supported
+    ? pickLinkedSelection(recipe, null, null, hwProfiles).hwId
+    : pickDefaultHardware(hwProfiles, variant, recipe, variantKey);
+  if (!preferredHw && !isParentEndpoint) return null;
   // Mirror the UI rule: `restricted` profiles (TPU, etc.) only surface for
   // recipes that explicitly opt in via `meta.hardware.<id>`. Otherwise we'd
   // emit speculative TPU commands for every NVIDIA recipe.
   const declaredHw = recipe.meta?.hardware || {};
   // Only the parent family endpoint may offer a sibling precision. A promoted
   // checkpoint can itself be named "default" but must keep that checkpoint.
-  const isParentEndpoint = altBaseHfId === recipe.hf_id;
-  const candidates = isParentEndpoint
-    ? Object.values(recipe.variants || {})
-    : [variant];
-  const compatibleHw = [...new Set(candidates.flatMap(
-    (candidate) => listCompatibleHardware(hwProfiles, candidate, recipe)
-  ))]
+  const compatibleHw = keys.flatMap((key) => listCompatibleHardware(hwProfiles, recipe.variants[key], recipe, key))
     .filter((id) => !hwProfiles[id]?.restricted || id in declaredHw);
-  // Ensure default is first; de-dupe.
-  const hwIds = Array.from(new Set([defaultHw, ...compatibleHw]));
+  // Ensure the default is first and render each hardware only once.
+  const hwIds = [...new Set([preferredHw, ...compatibleHw].filter(Boolean))];
 
   // Render every (variant × hardware) combo up front.
   const renderedByHw = {};
   for (const hwId of hwIds) {
-    const built = buildVariantRendering(recipe, variantKey, hwId, strategies, taxonomy, isParentEndpoint);
+    const key = !isParentEndpoint && keys.length > 1
+      ? pickCheckpointVariant(recipe, keys, hwProfiles, hwId)
+      : variantKey;
+    const built = buildVariantRendering(recipe, key, hwId, strategies, taxonomy, isParentEndpoint);
     if (built) renderedByHw[hwId] = built;
   }
+  if (isParentEndpoint && supported) {
+    for (const id of Object.keys(supported)) {
+      if (!renderedByHw[id]) {
+        throw new Error(`${recipe.hf_id}: meta.supported_variants.${id}: no renderable strategy for the default variant`);
+      }
+    }
+  }
+  const defaultHw = supported && !renderedByHw[preferredHw] ? Object.keys(renderedByHw)[0] : preferredHw;
   if (!renderedByHw[defaultHw]) return null;
 
   const byHardware = {};
+  const variantsByHardware = {};
   for (const [hwId, { recommended, alternatives }] of Object.entries(renderedByHw)) {
     const isDefault = hwId === defaultHw;
     const stratDir = isDefault
@@ -620,12 +709,13 @@ function renderAndWriteVariant(recipe, variantKey, altBaseHfId, strategies, taxo
     const hwPath = `${altBaseHfId}/hw/${hwId}.json`;
     writeJson(hwPath, recommended);
     byHardware[hwId] = `/${hwPath}`;
+    variantsByHardware[hwId] = recommended.variant;
   }
 
   // Parent's recommended_command = default-hw rendering + by_hardware index.
   // Shallow clone so the on-disk per-hw default file stays clean of the index.
-  const defaultRecommended = { ...renderedByHw[defaultHw].recommended, by_hardware: byHardware };
-  return defaultRecommended;
+  const recommended = { ...renderedByHw[defaultHw].recommended, by_hardware: byHardware };
+  return { recommended, variantsByHardware, variantKey };
 }
 
 // Every tuned preset rendered at each of its points, so agents can read the
@@ -647,13 +737,16 @@ function writePresetRenderings(recipe, hfId, strategies, taxonomy) {
     const variantKey = presetVariantKey(recipe, p, hwProfile, hwId);
     const variant = recipe.variants?.[variantKey];
     if (!variant) continue;
-    // A preset without `strategy` renders under the strategy its page link
-    // (`?hardware=&variant=&preset=`) opens on. The bare recommendation can
-    // name one this hardware opts out of (`strategy_hardware`, e.g. single-node
-    // TP on an NPU), which the page would replace and the file would publish.
-    const strategy = p.strategy || resolveSelection(
-      recipe, new URLSearchParams({ hardware: hwId, variant: variantKey, preset: key }), strategies, taxonomy,
-    ).selection.strategy;
+    // Match the page when the preset leaves its strategy implicit. On a
+    // listed profile, never publish a fallback as the requested preset.
+    const scoped = recipe.meta?.supported_variants?.[hwId];
+    let strategy = p.strategy;
+    if (!strategy || scoped) {
+      const query = new URLSearchParams({ hardware: hwId, variant: variantKey, preset: key });
+      const { selection } = resolveSelection(recipe, query, strategies, taxonomy);
+      if (scoped && selection.preset !== key) continue;
+      strategy = selection.strategy;
+    }
     const deploy = strategies[strategy]?.deploy_type;
     const feats = defaultFeaturesFor(recipe, hwId, variantKey);
     const points = presetPoints(p);
@@ -735,8 +828,8 @@ for (const file of findYamlFiles(modelsDir)) {
   // have to reimplement command-synthesis. Mirrors the website's default
   // selections.
   const parentHfId = `${hfOrg}/${hfRepo}`;
-  const defaultRecommended = renderAndWriteVariant(r, "default", parentHfId, strategies, taxonomy);
-  if (defaultRecommended) r.recommended_command = defaultRecommended;
+  const family = renderAndWriteVariant(r, Object.keys(r.variants || {}), parentHfId, strategies, taxonomy);
+  if (family) r.recommended_command = family.recommended;
   // Each preset at each point, written into the subtree rebuilt above, with a
   // `json:` pointer on the recipe's own preset entry.
   for (const [key, link] of Object.entries(writePresetRenderings(r, parentHfId, strategies, taxonomy))) {
@@ -751,7 +844,10 @@ for (const file of findYamlFiles(modelsDir)) {
   // by the collision check below. Renderings for promoted variants are gathered
   // here and written after the parent JSON so we can store `json:` pointers in
   // parent.variants.<v>.
-  const promotedRenderings = [];  // { variantKey, variantHfId, recommended }
+  // With hardware lists a checkpoint can have separate configs sharing its
+  // model_id. Group those once, preserving the old per-key order otherwise.
+  const scoped = r.meta.supported_variants;
+  const groups = new Map();
   for (const [variantKey, variantCfg] of Object.entries(r.variants || {})) {
     const variantModelId = variantCfg?.model_id;
     if (!variantModelId || typeof variantModelId !== "string" || !variantModelId.includes("/")) continue;
@@ -761,21 +857,40 @@ for (const file of findYamlFiles(modelsDir)) {
       collisionCount++;
       continue;
     }
-    const variantRecommended = renderAndWriteVariant(r, variantKey, variantModelId, strategies, taxonomy);
-    if (!variantRecommended) continue;
-    const hwId = variantRecommended.hardware;
-    const dockerMeta = computeDockerMeta(r, variantCfg, taxonomy.hardware_profiles[hwId], hwId);
-    promotedRenderings.push({
-      variantKey, variantModelId, recommended: variantRecommended,
-      install: variantCfg.install || !dockerMeta.dockerEnabled
-        ? synthesizeInstall(r, variantCfg, dockerMeta) : undefined,
-    });
+    const group = scoped ? variantModelId : variantKey;
+    if (!groups.has(group)) groups.set(group, []);
+    groups.get(group).push(variantKey);
+  }
+
+  const promotedRenderings = [];
+  for (const keys of groups.values()) {
+    const variantModelId = r.variants[keys[0]].model_id;
+    const built = renderAndWriteVariant(r, keys, variantModelId, strategies, taxonomy);
+    if (!built) {
+      // The subtree was cleared above. Also remove a stale top-level file if
+      // a new allowlist left the checkpoint with no hardware to serve it on.
+      if (scoped) fs.rmSync(path.join(PUBLIC, `${variantModelId}.json`), { force: true });
+      continue;
+    }
+    const { recommended, variantsByHardware, variantKey } = built;
+    const variantKeys = keys.filter((key) => !scoped || Object.keys(variantsByHardware)
+      .some((id) => !variantUnavailableReason(r, key, id, taxonomy.hardware_profiles[id])));
+    const primary = variantKeys.includes("default") ? "default" : variantKey;
+    const localKeys = new Map(variantKeys.map((key) => [key, key === primary ? "default" : key]));
+    // Only a single-config endpoint can lift a variant's install to the model.
+    let install;
+    if (localKeys.size === 1) {
+      const cfg = r.variants[primary];
+      const docker = computeDockerMeta(r, cfg, taxonomy.hardware_profiles[recommended.hardware], recommended.hardware);
+      if (cfg.install || !docker.dockerEnabled) install = synthesizeInstall(r, cfg, docker);
+    }
+    promotedRenderings.push({ variantModelId, primary, recommended, variantsByHardware, localKeys, install });
   }
 
   // Annotate parent variants with `json:` pointers so consumers can navigate.
   if (r.variants) {
-    for (const { variantKey, variantModelId } of promotedRenderings) {
-      r.variants[variantKey] = { ...r.variants[variantKey], json: `/${variantModelId}.json` };
+    for (const { localKeys, variantModelId } of promotedRenderings) {
+      for (const key of localKeys.keys()) r.variants[key] = { ...r.variants[key], json: `/${variantModelId}.json` };
     }
   }
 
@@ -813,27 +928,29 @@ for (const file of findYamlFiles(modelsDir)) {
   const out = writeRecipeJson(parentHfId, r);
   recipes.push(out);
 
-  // Now write the promoted-variant JSONs. Each is a self-contained recipe
-  // shape with hf_id / model.model_id rewritten and `variants.default` set to
-  // the variant's config (model_id stripped — it's at top-level now). The
-  // sibling-variant info is lost on purpose; consumers can follow
-  // `meta.derived_from` back to the parent for the full family view.
-  for (const { variantKey, variantModelId, recommended, install } of promotedRenderings) {
-    const variantCfg = r.variants?.[variantKey] || {};
-    const { model_id: _vMid, json: _vJson, ...variantCore } = variantCfg;
+  // Keep each config's own constraints on shared checkpoints. A global model
+  // override would otherwise leak the primary config into the other ones.
+  for (const { primary, localKeys, variantModelId, recommended, variantsByHardware, install } of promotedRenderings) {
+    const variants = {};
+    for (const [key, local] of localKeys) {
+      const { model_id, json, ...config } = r.variants[key];
+      variants[local] = config;
+    }
+    const variantCfg = localKeys.size === 1 ? variants.default : {};
     const promoted = {
       ...r,
       hf_id: variantModelId,
-      meta: { ...r.meta, derived_from: parentHfId, variant: variantKey },
+      meta: { ...r.meta, derived_from: parentHfId, variant: primary },
       model: {
         ...r.model,
         model_id: variantModelId,
         base_args: variantCfg.base_args ?? r.model?.base_args,
         ...(install && { install }),
       },
-      variants: { default: variantCore },
+      variants,
       recommended_command: recommended,
     };
+    if (scoped) projectCheckpointSupport(promoted, r, localKeys, variantsByHardware);
     const model = promoted.model;
     const floor = variantCfg.min_vllm_version;
     if (floor && (!model.min_vllm_version || versionBelow(model.min_vllm_version, floor))) {
@@ -845,9 +962,10 @@ for (const file of findYamlFiles(modelsDir)) {
         if (!isFrontendSupported(r, id, variantCfg)) model[`${id}_frontend`] = "unsupported";
       }
     }
-    const allowsFeature = (key) => isFeatureAllowedForVariant(variantCfg, key);
-    if (variantCfg.supported_features) {
-      promoted.features = Object.fromEntries(Object.entries(r.features || {}).filter(([key]) => allowsFeature(key)));
+    const configs = Object.values(variants);
+    const allowsFeature = (key) => configs.some((cfg) => isFeatureAllowedForVariant(cfg, key));
+    if (configs.every((cfg) => cfg.supported_features)) {
+      promoted.features = Object.fromEntries(Object.entries(promoted.features || {}).filter(([key]) => allowsFeature(key)));
       if (r.opt_in_features) promoted.opt_in_features = r.opt_in_features.filter(allowsFeature);
       if (r.hardware_opt_in_features) {
         promoted.hardware_opt_in_features = Object.fromEntries(Object.entries(r.hardware_opt_in_features)
@@ -855,7 +973,7 @@ for (const file of findYamlFiles(modelsDir)) {
       }
     }
     for (const kind of CONTEXT_KINDS) {
-      if (r[kind]) promoted[kind] = contextForPromotedVariant(r[kind], variantKey, allowsFeature);
+      if (r[kind]) promoted[kind] = contextForPromotedVariant(r[kind], localKeys, allowsFeature);
     }
     writeRecipeJson(variantModelId, promoted);
     promotedIndexEntries.push({
@@ -863,6 +981,7 @@ for (const file of findYamlFiles(modelsDir)) {
       title: promoted.meta?.title,
       provider: promoted.meta?.provider,
       derived_from: parentHfId,
+      url: r.meta.supported_variants ? `/${variantModelId}` : `/${parentHfId}`,
     });
     promotedCount++;
   }
@@ -885,7 +1004,7 @@ const index = [
     hf_id: e.hf_id,
     title: e.title,
     provider: e.provider,
-    url: `/${e.derived_from}`,  // site route — variant lives under the parent page
+    url: e.url,
     json: `/${e.hf_id}.json`,
     derived_from: e.derived_from,
   })),
