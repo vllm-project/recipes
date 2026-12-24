@@ -40,6 +40,24 @@ function option(argv, flag) {
   return argv[index + 1];
 }
 
+test("direct Ascend PD adds workers only to the opted-in preset's proxy", () => {
+  const recipe = fixture("ascend_910c");
+  const baseline = render(recipe);
+  assert.ok(!baseline.router.argv.includes("--workers"));
+  const preset = recipe.presets.ascend_pd;
+  preset.router_workers = 4;
+  const { router, prefill, decode } = render(recipe);
+  assert.deepEqual(router.argv, [...baseline.router.argv, "--workers", "4"]);
+  assert.equal(router.command, baseline.router.command + " --workers 4");
+  assert.equal(router.dockerCommand, baseline.router.dockerCommand + " --workers 4");
+  assert.deepEqual(prefill, baseline.prefill);
+  assert.deepEqual(decode, baseline.decode);
+  for (const count of [0, -1, 1.5, "4", Number.MAX_SAFE_INTEGER + 1]) {
+    preset.router_workers = count;
+    assert.throws(() => render(recipe), /router_workers/);
+  }
+});
+
 test("a dedicated PCP role can pin devices while the other role inherits its host mask", () => {
   const recipe = fixture("ascend_910c", 2);
   const roles = recipe.presets.ascend_pd.roles;

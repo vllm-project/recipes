@@ -520,6 +520,10 @@ export function validatePresets(recipe, taxonomy, strategyIds, kvStoreIds = [], 
       if (!recipe.variants?.[v]) errors.push(`${where}.variants: no variant "${v}"`);
     }
     const isPd = p.strategy === "pd_cluster";
+    if (p.router_workers !== undefined && (!isPd || p.pd_launch || p.select?.pd_router !== "ascend"
+        || taxonomy?.hardware_profiles?.[p.hardware]?.brand !== "Huawei")) {
+      errors.push(`${where}.router_workers: only a direct Ascend PD preset sets the proxy worker count`);
+    }
     if (p.single_engine_pool) {
       try { validateSingleEnginePool(p, taxonomy?.hardware_profiles?.[p.hardware]); }
       catch (error) { errors.push(`${where}: ${error.message}`); }

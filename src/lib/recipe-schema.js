@@ -471,6 +471,7 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
           data_parallel_lb: { const: "internal" },
           shared_node: { type: "boolean" },
           router_port: routerPort,
+          router_workers: { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER },
           variants: { type: "array", minItems: 1, items: { type: "string" } },
           workload: { type: "string" },
           description: { type: "string" },

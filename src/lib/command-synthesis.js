@@ -3628,6 +3628,12 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
       const argv = ["python", ascend.script, "--host", "0.0.0.0", "--port", "$ROUTER_PORT",
         "--prefiller-hosts", ...pEndpoints.map((ep) => ep.host), "--prefiller-ports", ...pEndpoints.map((ep) => String(ep.port)),
         "--decoder-hosts", ...dEndpoints.map((ep) => ep.host), "--decoder-ports", ...dEndpoints.map((ep) => String(ep.port))];
+      if (preset?.router_workers !== undefined) {
+        if (!Number.isSafeInteger(preset.router_workers) || preset.router_workers < 1) {
+          throw new RangeError("router_workers must be a positive safe integer");
+        }
+        argv.push("--workers", String(preset.router_workers));
+      }
       const proxyArgs = argv.slice(1).map(shellQuote).join(" ");
       const image = computeDockerMeta(recipe, variant, hwProfile, hwProfileId).image;
       ascendRouter = { label: ascend.display_name, command: `python ${proxyArgs}`, argv,

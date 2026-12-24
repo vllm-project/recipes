@@ -1345,6 +1345,10 @@ Cluster env panel. Configure the Prefill and Decode HTTP ports separately.
 JSON exposes the configured port as `router.port` and uses `$ROUTER_PORT` in
 command templates. Markdown sets the default in router and registration commands.
 
+For direct Ascend PD (`select.pd_router: ascend`), set `router_workers` on the
+preset to a positive integer to pass `--workers` to the proxy at every point.
+Omit it to use the proxy's default. Pool layouts use `pd_launch.proxy.args`.
+
 ## JSON POST clients
 
 `client` supplies the non-Omni builder's cURL and Bench examples, including

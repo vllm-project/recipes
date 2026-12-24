@@ -744,6 +744,9 @@ test("preset validation: points, select, arg ops and variants", () => {
   const one = (extra) => errs({ a: { label: "a", hardware: "b200", strategy: "single_node_tp", ...extra } });
   assert.ok(one({ variants: ["int4"] }).some((e) => /no variant "int4"/.test(e)));
   assert.ok(one({ select: { pd_router: "dynamo" } }).some((e) => /pd_router/.test(e)));
+  assert.ok(one({ router_workers: 4 }).some((e) => /router_workers/.test(e)));
+  assert.ok(one({ strategy: "pd_cluster", select: { pd_router: "smg" }, router_workers: 4 })
+    .some((e) => /router_workers/.test(e)));
   assert.ok(one({ select: { frontend: "go" } }).some((e) => /unknown frontend/.test(e)));
   assert.ok(one({ select: { features: { nope: true } } }).some((e) => /no feature "nope"/.test(e)));
   assert.ok(one({ select: { features: { spec_decoding: "dflash" } } }).some((e) => /no mode "dflash"/.test(e)));
