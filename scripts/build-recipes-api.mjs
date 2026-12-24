@@ -573,7 +573,7 @@ function projectCheckpointSupport(promoted, parent, localKeys, variantsByHardwar
   const { meta, recommended_command: { hardware, by_hardware } } = promoted;
   meta.hardware = { ...meta.hardware };
   meta.supported_variants = {};
-  for (const [id, keys] of Object.entries(parent.meta.supported_variants)) {
+  for (const [id, keys] of Object.entries(parent.meta.supported_variants || {})) {
     if (!by_hardware[id]) meta.hardware[id] = "unsupported";
     else meta.supported_variants[id] = localVariants(keys, localKeys);
   }
@@ -844,8 +844,9 @@ for (const file of findYamlFiles(modelsDir)) {
   // by the collision check below. Renderings for promoted variants are gathered
   // here and written after the parent JSON so we can store `json:` pointers in
   // parent.variants.<v>.
-  // With hardware lists a checkpoint can have separate configs sharing its
-  // model_id. Group those once, preserving the old per-key order otherwise.
+  // A checkpoint can have separate configs sharing its model_id (one per
+  // hardware, say). They share one endpoint, so render them together: one at a
+  // time, each would clear the files the previous one wrote.
   const scoped = r.meta.supported_variants;
   const groups = new Map();
   for (const [variantKey, variantCfg] of Object.entries(r.variants || {})) {
@@ -857,9 +858,8 @@ for (const file of findYamlFiles(modelsDir)) {
       collisionCount++;
       continue;
     }
-    const group = scoped ? variantModelId : variantKey;
-    if (!groups.has(group)) groups.set(group, []);
-    groups.get(group).push(variantKey);
+    if (!groups.has(variantModelId)) groups.set(variantModelId, []);
+    groups.get(variantModelId).push(variantKey);
   }
 
   const promotedRenderings = [];
@@ -873,7 +873,8 @@ for (const file of findYamlFiles(modelsDir)) {
       continue;
     }
     const { recommended, variantsByHardware, variantKey } = built;
-    const variantKeys = keys.filter((key) => !scoped || Object.keys(variantsByHardware)
+    const projected = scoped || keys.length > 1;
+    const variantKeys = keys.filter((key) => !projected || Object.keys(variantsByHardware)
       .some((id) => !variantUnavailableReason(r, key, id, taxonomy.hardware_profiles[id])));
     const primary = variantKeys.includes("default") ? "default" : variantKey;
     const localKeys = new Map(variantKeys.map((key) => [key, key === primary ? "default" : key]));
@@ -884,7 +885,7 @@ for (const file of findYamlFiles(modelsDir)) {
       const docker = computeDockerMeta(r, cfg, taxonomy.hardware_profiles[recommended.hardware], recommended.hardware);
       if (cfg.install || !docker.dockerEnabled) install = synthesizeInstall(r, cfg, docker);
     }
-    promotedRenderings.push({ variantModelId, primary, recommended, variantsByHardware, localKeys, install });
+    promotedRenderings.push({ variantModelId, projected, primary, recommended, variantsByHardware, localKeys, install });
   }
 
   // Annotate parent variants with `json:` pointers so consumers can navigate.
@@ -930,7 +931,7 @@ for (const file of findYamlFiles(modelsDir)) {
 
   // Keep each config's own constraints on shared checkpoints. A global model
   // override would otherwise leak the primary config into the other ones.
-  for (const { primary, localKeys, variantModelId, recommended, variantsByHardware, install } of promotedRenderings) {
+  for (const { primary, projected, localKeys, variantModelId, recommended, variantsByHardware, install } of promotedRenderings) {
     const variants = {};
     for (const [key, local] of localKeys) {
       const { model_id, json, ...config } = r.variants[key];
@@ -950,19 +951,22 @@ for (const file of findYamlFiles(modelsDir)) {
       variants,
       recommended_command: recommended,
     };
-    if (scoped) projectCheckpointSupport(promoted, r, localKeys, variantsByHardware);
+    if (projected) projectCheckpointSupport(promoted, r, localKeys, variantsByHardware);
     const model = promoted.model;
-    const floor = variantCfg.min_vllm_version;
+    const configs = Object.values(variants);
+    // A limit every config has holds for the checkpoint.
+    const floors = configs.map((cfg) => cfg.min_vllm_version);
+    const floor = floors.every(Boolean) && floors.reduce((a, b) => versionBelow(b, a) ? b : a);
     if (floor && (!model.min_vllm_version || versionBelow(model.min_vllm_version, floor))) {
       model.min_vllm_version = floor;
     }
-    if (variantCfg.supported_frontends) {
-      model.default_frontend = resolveFrontend(r, undefined, taxonomy, variantCfg);
+    if (configs.every((cfg) => cfg.supported_frontends)) {
+      const limit = { supported_frontends: configs.flatMap((cfg) => cfg.supported_frontends) };
+      model.default_frontend = resolveFrontend(r, undefined, taxonomy, limit);
       for (const id of Object.keys(taxonomy.frontends)) {
-        if (!isFrontendSupported(r, id, variantCfg)) model[`${id}_frontend`] = "unsupported";
+        if (!isFrontendSupported(r, id, limit)) model[`${id}_frontend`] = "unsupported";
       }
     }
-    const configs = Object.values(variants);
     const allowsFeature = (key) => configs.some((cfg) => isFeatureAllowedForVariant(cfg, key));
     if (configs.every((cfg) => cfg.supported_features)) {
       promoted.features = Object.fromEntries(Object.entries(promoted.features || {}).filter(([key]) => allowsFeature(key)));

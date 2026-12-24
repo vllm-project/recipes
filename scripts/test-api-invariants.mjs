@@ -310,6 +310,29 @@ test("a shared checkpoint retains unlisted hardware defaults and per-variant met
   assert.equal(checkpointVariantKey(recipe, small.hf_id, query, profiles), "small");
 });
 
+test("configs sharing a checkpoint publish one endpoint without hardware lists", (t) => {
+  const { recipe, build, read, exists } = checkpointBuild(t);
+  recipe.model.default_frontend = "rust";
+  Object.assign(recipe.variants.small, { supported_frontends: ["python"], min_vllm_version: "98.0.0" });
+  Object.assign(recipe.variants.other, { supported_frontends: ["python"], min_vllm_version: "99.0.0" });
+  build();
+  const small = read("example/Small.json");
+  assert.deepEqual(Object.keys(small.variants), ["default", "other"]);
+  // Limits both configs have hold for the checkpoint.
+  assert.equal(small.model.default_frontend, "python");
+  assert.equal(small.model.rust_frontend, "unsupported");
+  assert.equal(small.model.min_vllm_version, "98.0.0");
+  assert.equal(small.recommended_command.hardware, "h200");
+  assert.deepEqual(small.meta.default_variant, { h100: "other" });
+  assert.equal(small.meta.supported_variants, undefined);
+  assert.deepEqual(Object.keys(small.recommended_command.by_hardware).sort(), ["b200", "h100", "h200"]);
+  for (const [id, key] of [["h200", "small"], ["b200", "small"], ["h100", "other"]]) {
+    assert.ok(exists(`example/Small/hw/${id}.json`), id);
+    assert.equal(read(`example/Small/hw/${id}.json`).variant, key);
+    assert.equal(checkpointVariantKey(recipe, small.hf_id, new URLSearchParams({ hardware: id }), profiles), key);
+  }
+});
+
 test("a published rendering serves the checkpoint its variant names", () => {
   const wrong = [];
   let checked = 0;
