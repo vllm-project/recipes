@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  listCompatibleHardware, pickDefaultHardware, pickFittingVariant, pickLinkedVariant,
+  listCompatibleHardware, nodeCountForSelectionChange, pickDefaultHardware, pickFittingVariant, pickLinkedVariant,
   presetVariantKey, resolveCommand, resolveOmniCommand, variantUnavailableReason,
 } from "../src/lib/command-synthesis.js";
 import { buildVariantRendering, resolveSelection } from "../src/lib/recipe-render.js";
@@ -349,4 +349,36 @@ test("a scoped hardware recommendation and its KV alternatives respect strategy 
     assert.equal(alternative.serving_strategy, "multi_node_tp");
     assert.equal(alternative.node_count, 2);
   }
+});
+
+test("switching to a variant that cannot fit single-node bumps node count to match reload", () => {
+  const r = {
+    meta: { hardware: { h200: "verified", ascend_910b: "supported" } },
+    compatible_strategies: ["single_node_tp", "multi_node_tp"],
+    variants: {
+      default: { precision: "fp8", vram_minimum_gb: 805 },
+      ascend_w8a8: { precision: "int8", vram_minimum_gb: 834, supported_hardware: ["ascend_910b"] },
+    },
+  };
+  const ascendProfile = taxonomy.hardware_profiles.ascend_910b;
+  const bumped = nodeCountForSelectionChange(
+    r, strategies, ascendProfile, r.variants.ascend_w8a8, "ascend_910b", 1,
+  );
+  const reloaded = resolveSelection(
+    r, new URLSearchParams({ variant: "ascend_w8a8", hardware: "ascend_910b" }), strategies, taxonomy,
+  );
+  assert.equal(bumped, 2);
+  assert.equal(bumped, reloaded.selection.nodes);
+
+  // Staying on a compatible single-node variant keeps nodeCount unchanged.
+  assert.equal(
+    nodeCountForSelectionChange(r, strategies, taxonomy.hardware_profiles.h200, r.variants.default, "h200", 1),
+    null,
+  );
+
+  // Switching to non-scalable hardware unbumps multi-node back to 1.
+  assert.equal(
+    nodeCountForSelectionChange(r, strategies, { ...ascendProfile, scalable: false }, r.variants.ascend_w8a8, "ascend_910b", 2),
+    1,
+  );
 });

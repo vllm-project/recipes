@@ -10,7 +10,7 @@ import { checkpointLink } from "@/lib/checkpoint-link";
 import { brandsLabel, hiddenTwinVariants, variantDisplay, isUncoveredHardware, recipeCoverage, uncoveredHardwareReason } from "@/lib/recipe-coverage";
 import { formatInstanceTopology } from "@/lib/instance-topology";
 import { HuggingFaceIcon, ModelScopeIcon } from "@/components/icons/PlatformLogos";
-import { hubPipInstall, maxVersion, resolveInstall, nvidiaNightlyPipInstall, isFeatureAllowedForVariant, restoreVariantDefaults, FEATURE_MUTEX, hardwareInstall, hwPipOverride, multiNodeFloor, resolveCommand, recommendStrategy, isPrecisionCompatible, acceleratorUnit, isHardwareSupported, isVariantHardwareSupported, fitsSingleNode, isHardwareScalable, isKvStoreBrandSupported, variantRunsOnHardware, variantVramMinimumGb, variantUnavailableReason, pickFittingVariant, pickLinkedVariant, presetVariantKey, nodeCountForStrategyPick, pickDefaultHardware, resolveSingleNodeTp, lastIntFlag, computeDockerMeta, dockerMetaForDevices, cu129DockerImage, LAST_CU129_RELEASE, buildDockerRun, effectivePdPreset, resolveOmniCommand, pdPoolModes, pdPcpDeployment, pdLayoutRouters, pdPoolDefaultNodes, fixedPdRoleMode, pdRoleParallelism, defaultModeFor, isModeSupported, isModeAllowedForVariant, resolveModeKey, isFeatureAllowedForStrategy, isFeatureSupportedOnHardware, isKvOffloadAllowedForStrategy, isKvOffloadSupportedForRecipe, isKvOffloadBrandSupported, isKvOffloadInstallable, isPipInstallAvailable, kvOffloadInstallSteps, resolveKvOffloadOption, strategyAllowsKvOffload, MAX_NODES, nodesForStrategy, isStrategyReachable, isStrategySupportedOnHardware, effectiveCompatibleStrategies, needsMultiNode, multiNodeUnavailable, resolveFrontend, isFrontendSupported, isDynamoSupportedOnHardware, smgUnsupportedReason, pdConnectorUnavailableReason, ascendPdUnavailableReason } from "@/lib/command-synthesis";
+import { hubPipInstall, maxVersion, resolveInstall, nvidiaNightlyPipInstall, isFeatureAllowedForVariant, restoreVariantDefaults, FEATURE_MUTEX, hardwareInstall, hwPipOverride, multiNodeFloor, resolveCommand, recommendStrategy, isPrecisionCompatible, acceleratorUnit, isHardwareSupported, isVariantHardwareSupported, fitsSingleNode, isHardwareScalable, isKvStoreBrandSupported, variantRunsOnHardware, variantVramMinimumGb, variantUnavailableReason, pickFittingVariant, pickLinkedVariant, presetVariantKey, nodeCountForSelectionChange, nodeCountForStrategyPick, pickDefaultHardware, resolveSingleNodeTp, lastIntFlag, computeDockerMeta, dockerMetaForDevices, cu129DockerImage, LAST_CU129_RELEASE, buildDockerRun, effectivePdPreset, resolveOmniCommand, pdPoolModes, pdPcpDeployment, pdLayoutRouters, pdPoolDefaultNodes, fixedPdRoleMode, pdRoleParallelism, defaultModeFor, isModeSupported, isModeAllowedForVariant, resolveModeKey, isFeatureAllowedForStrategy, isFeatureSupportedOnHardware, isKvOffloadAllowedForStrategy, isKvOffloadSupportedForRecipe, isKvOffloadBrandSupported, isKvOffloadInstallable, isPipInstallAvailable, kvOffloadInstallSteps, resolveKvOffloadOption, strategyAllowsKvOffload, MAX_NODES, nodesForStrategy, isStrategyReachable, isStrategySupportedOnHardware, effectiveCompatibleStrategies, needsMultiNode, multiNodeUnavailable, resolveFrontend, isFrontendSupported, isDynamoSupportedOnHardware, smgUnsupportedReason, pdConnectorUnavailableReason, ascendPdUnavailableReason } from "@/lib/command-synthesis";
 import { envToExports } from "@/lib/env-format";
 import { resolveOmniTasks, resolveOmniTaskForHardware } from "@/lib/omni-tasks";
 import { effectivePreset, isAscendPoolOption, matchingPoolPresets, matchingPresets, poolPresetForSelection, presetPoints, presetSelect, resolvePresetKey, strategySelectionUpdate, withPreset } from "@/lib/recipe-presets";
@@ -1662,6 +1662,31 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
       setHwId(next);
       updates.hardware = next;
     }
+    const nextHwId = updates.hardware || hwId;
+    const nextProfile = taxonomy.hardware_profiles?.[nextHwId] || {};
+    if (!presetKey) {
+      const nextNodes = nodeCountForSelectionChange(
+        recipe,
+        strategies,
+        nextProfile,
+        v,
+        nextHwId,
+        nodeCount,
+        { supportsMultiNode, strategyOverride: updates.hardware ? "" : strategyOverride },
+      );
+      if (updates.hardware) {
+        setStrategyOverride("");
+        Object.assign(updates, { strategy: "", preset: "", point: "" });
+      }
+      if (nextNodes !== null) {
+        setNodeCount(nextNodes);
+        updates.nodes = nextNodes === 1 ? "" : String(nextNodes);
+        saveRecipeState(recipe.hf_id, {
+          ...(updates.hardware ? { strategy: undefined } : {}),
+          nodes: nextNodes,
+        });
+      }
+    }
     if (key !== variant && (scopedVariants || recipe.meta?.supported_variants?.[updates.hardware])) {
       Object.assign(updates, { preset: "", point: "" }, resetUnsupportedFrontend(v));
     }
@@ -1780,21 +1805,16 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
     // 2 nodes and pick the multi-node sibling. Tied to the click so a
     // deliberate Single-/Multi-node click afterwards still wins. Non-scalable
     // hardware never bumps — it's single-node by definition.
-    const fitsNew = !needsMultiNode(recipe, strategies, newProfile, activeVariant, id);
-    const recipeDefault = recipe.default_strategy;
-    const recipeDefaultsSingleNode =
-      typeof recipeDefault === "string" && recipeDefault.startsWith("single_node_");
-    const shouldBumpNodes = nodeCount === 1 && supportsMultiNode && newScalable && !fitsNew && newProfile?.generation !== "xpu";
-    // Bump straight to the picked (else recommended) strategy's strategy_min_gpus
-    // floor on the new hardware when it sits above 2 (K3 on H100, K3.1 on TPU).
-    const bumpedNodes = shouldBumpNodes
-      ? multiNodeFloor(recipe, strategies, newProfile, id, strategyOverride)
-      : 2;
-    // Intel XPU is validated single-node only — always clamp back to 1 node.
-    const shouldUnbumpNodes = nodeCount > 1 && (!newScalable || newProfile?.generation === "xpu" || (fitsNew && recipeDefaultsSingleNode)
-      || multiNodeUnavailable(recipe, strategies, newProfile, activeVariant, id));
-    if (shouldBumpNodes) setNodeCount(bumpedNodes);
-    if (shouldUnbumpNodes) setNodeCount(1);
+    const nextNodes = nodeCountForSelectionChange(
+      recipe,
+      strategies,
+      newProfile,
+      activeVariant,
+      id,
+      nodeCount,
+      { supportsMultiNode, strategyOverride },
+    );
+    if (nextNodes !== null) setNodeCount(nextNodes);
     const nextPreset = id === hwId ? resolvePresetKey(recipe, id, activeStrategy, null, variantUpdate || variant) : null;
     const presetFeatures = presetSelect(recipe, nextPreset)?.features;
     next = restoreVariantDefaults(next, currentVariant, defaultFeaturesFor(id, variantUpdate || variant), presetFeatures);
@@ -1805,7 +1825,7 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
       preset: "",
       point: "",
       ...(scopedSwitch && resetUnsupportedFrontend(activeVariant)),
-      nodes: shouldBumpNodes ? String(bumpedNodes) : shouldUnbumpNodes ? "" : undefined,
+      nodes: nextNodes === null ? undefined : nextNodes === 1 ? "" : String(nextNodes),
       features: featuresToUrl(next, id, variantUpdate || variant, presetFeatures),
       ...(nextModes !== featureModes ? { fmode: scopedSwitch && variantUpdate ? "" : featureModesToUrl(nextModes, variant) } : {}),
       ...(variantUpdate ? { variant: variantUpdate } : {}),
@@ -1816,7 +1836,7 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
     // doesn't leave stale strategy/nodes/features cached for this recipe.
     saveRecipeState(recipe.hf_id, {
       strategy: undefined,
-      nodes: shouldBumpNodes ? bumpedNodes : shouldUnbumpNodes ? 1 : nodeCount,
+      nodes: nextNodes ?? nodeCount,
       features: next,
       ...(nextModes !== featureModes ? { featureModes: nextModes } : {}),
       ...(kvOffloadOk ? {} : { ...kvOffloadPreference(recipe), kvInstances: undefined }),
