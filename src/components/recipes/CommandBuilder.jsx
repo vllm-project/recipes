@@ -1678,12 +1678,14 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
         setStrategyOverride("");
         Object.assign(updates, { strategy: "", preset: "", point: "" });
       }
-      if (nextNodes !== null) {
-        setNodeCount(nextNodes);
-        updates.nodes = nextNodes === 1 ? "" : String(nextNodes);
+      if (nextNodes !== null || updates.hardware) {
+        if (nextNodes !== null) {
+          setNodeCount(nextNodes);
+          updates.nodes = nextNodes === 1 ? "" : String(nextNodes);
+        }
         saveRecipeState(recipe.hf_id, {
           ...(updates.hardware ? { strategy: undefined } : {}),
-          nodes: nextNodes,
+          ...(nextNodes !== null ? { nodes: nextNodes } : {}),
         });
       }
     }
