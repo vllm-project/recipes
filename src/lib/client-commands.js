@@ -1,6 +1,11 @@
-import { optionValue, renderJsonClient } from "./recipe-clients.js";
-import { shellQuote } from "./env-format.js";
+import { clientUrl, normalizeClientHost, optionValue, renderJsonClient } from "./recipe-clients.js";
+import { shellEnvValue, shellQuote } from "./env-format.js";
 import { substitute } from "./cluster-endpoints.js";
+
+// Quote IPv6 brackets for the shell while preserving host and port references.
+export function curlUrl(host, port, endpoint) {
+  return shellEnvValue(clientUrl(host, port, endpoint));
+}
 
 const POOLING_EXAMPLES = {
   embed: {
@@ -50,7 +55,8 @@ function poolingExample(argv, modelId, conversion) {
   return null;
 }
 
-export function resolveClientCommands({ argv = [], prefillArgv = [], tasks = [], modelId, host, port, endpoints, omniTask, client }) {
+export function resolveClientCommands({ argv = [], prefillArgv = [], tasks = [], modelId, host: rawHost, port, endpoints, omniTask, client }) {
+  const host = normalizeClientHost(rawHost);
   const alias = optionValue(argv, "--served-model-name") ?? optionValue(prefillArgv, "--served-model-name");
   const requestModel = substitute(alias || modelId, endpoints);
   if (client) {
@@ -78,7 +84,7 @@ export function resolveClientCommands({ argv = [], prefillArgv = [], tasks = [],
     const { endpoint, body, backend, dataset } = example;
     const payload = JSON.stringify({ model: requestModel, ...body }, null, 2).replaceAll("'", "'\\''");
     return {
-      verifyCmd: `curl http://${host}:${port}${endpoint} \\
+      verifyCmd: `curl ${curlUrl(host, port, endpoint)} \\
   -H "Content-Type: application/json" \\
   -d '${payload}'`,
       benchCmd: `vllm bench serve \\
@@ -95,7 +101,7 @@ export function resolveClientCommands({ argv = [], prefillArgv = [], tasks = [],
   }
 
   return {
-    verifyCmd: omniTask?.example?.({ host, port, modelId: requestModel }) ?? `curl http://${host}:${port}/v1/chat/completions \\
+    verifyCmd: omniTask?.example?.({ host, port, modelId: requestModel }) ?? `curl ${curlUrl(host, port, "/v1/chat/completions")} \\
   -H "Content-Type: application/json" \\
   -d '{
     "model": ${JSON.stringify(requestModel).replaceAll("'", "'\\''")},
