@@ -898,6 +898,25 @@ function kvOptionConfig(option) {
   return i >= 0 ? JSON.parse(args[i + 1]) : null;
 }
 
+// The selected taxonomy option owns the volume name. Only the container
+// destination follows the final serving config, including preset JSON edits.
+function kvFilesystemMounts(option, args) {
+  if (!option?.docker_volume) return [];
+  const config = rawTransferConfigOf(args);
+  if (config?.kv_connector !== "OffloadingConnector") return [];
+  const tiers = config.kv_connector_extra_config?.secondary_tiers;
+  if (!Array.isArray(tiers)) return [];
+  const roots = [...new Set(tiers.filter((tier) => tier?.type === "fs" && typeof tier.root_dir === "string" && tier.root_dir.startsWith("/"))
+    .map((tier) => tier.root_dir))];
+  return roots.map((root, index) => {
+    const volume = index ? `${option.docker_volume}-${index + 1}` : option.docker_volume;
+    // Docker reads --mount as CSV, even when it is passed as one argv entry.
+    const target = `dst=${root}`;
+    const field = /[",\r\n]/.test(target) ? `"${target.replaceAll('"', '""')}"` : target;
+    return `type=volume,src=${volume},${field}`;
+  });
+}
+
 /**
  * Default parallelism of one PD pool: recipe override → strategy YAML → "tp".
  * Not snapped to pdPoolModes; callers do that.
@@ -1875,8 +1894,11 @@ export function buildDockerRun(options) {
   const dockerRun = options.dockerRun || {};
   const modelId = command.match(/^vllm serve (\S+)/)?.[1] || "MODEL";
   const localMount = localModelMount(modelId);
-  const mountFlags = [...localMount, ...configPathMounts(env, options.quoteEnv)]
-    .map((m) => `-v ${m}`)
+  const bindFlags = [...localMount, ...configPathMounts(env, options.quoteEnv)].map((m) => `-v ${m}`);
+  const mountFlags = [
+    ...bindFlags,
+    ...(options.kvFilesystemMounts || []).map((m) => `--mount ${shellQuote(m)}`),
+  ]
     .join(" \\\n  ");
   // A missing host path makes the bind mount silently yield an empty directory,
   // so state the prerequisite right above the command that depends on it. This
@@ -1928,6 +1950,7 @@ export function buildDockerArgv({ argv, env, meta, port = null, hostNetwork = fa
   for (const m of [...localModelMount(cmdArgs[0]), ...configPathMounts(env)]) {
     mountFlags.push("-v", m);
   }
+  for (const mount of meta.kvFilesystemMounts || []) mountFlags.push("--mount", mount);
   const runtimeFlags = meta.isHcu
     ? ["--network", "host", "--ipc", "host", "--privileged", "--init", "--ulimit", "stack=-1:-1", "--ulimit", "memlock=-1:-1", "--security-opt", "seccomp=unconfined"]
     : meta.isPpu
@@ -3905,6 +3928,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
       deployType: "multi_node",
       nodeCount,
       ...nativeTopology(headArgs),
+      kvFilesystemMounts: kvFilesystemMounts(kvOpt, headArgs),
       headCommand: formatCommand(headArgs),
       // Rank 1 stays on the singular keys — the long-standing shape consumers
       // (and the JSON API) already read; the full per-rank list rides alongside.
@@ -3992,6 +4016,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
   return {
     deployType,
     ...nativeTopology(singleArgs),
+    kvFilesystemMounts: kvFilesystemMounts(kvOpt, singleArgs),
     ...(singlePool ? renderSingleEnginePool(preset, formatArgv(singleArgs), env, poolInputs)
       : { command: formatCommand(singleArgs), argv: formatArgv(singleArgs), env }),
     // Its last line ends with `&&`, so `<setup>` + newline + `<command>` stops
