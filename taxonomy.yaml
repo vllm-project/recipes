@@ -414,6 +414,65 @@ hardware_profiles:
     multi_node: false
     restricted: true
 
+  # ── AMD EPYC CPU (zentorch) ──
+  # Brand is "AMD EPYC", not "AMD": `brand: AMD` selects the ROCm and AMD GPU
+  # paths (isAmd in command-synthesis.js). `generation: cpu` keeps the CPU
+  # render path and the recipe-level `hardware_overrides.cpu` blocks.
+  # The stock CPU image has no zentorch, so Docker is off. The install pins the
+  # latest release (0.35.0) with the `vllm[zen]` extra; zentorch is documented as
+  # unsupported on 0.27.x, so 0.28.0 is the floor. FP16 runs on Venice only
+  # (AVX512-FP16); on Turin, FP16 checkpoints are served as BF16.
+  # gpu_count: 0 because EPYC runs have no GPUs. CPU profiles skip the TP cap
+  # (`isCpu` in command-synthesis.js) and the VRAM badge is hidden at 0
+  # (`gpu_count > 0` guards in CommandBuilder.jsx).
+  # `scalable: false` keeps EPYC single-node: no multi-node zentorch run has been
+  # validated, so the multi-node and Mooncake paths stay off.
+  turin:
+    brand: "AMD EPYC"
+    generation: cpu
+    display_name: "EPYC Turin"
+    description: "AMD EPYC 9005 Turin (Zen 5) · x86 CPU backend · zentorch"
+    gpu_count: 0
+    vram_gb: 1024
+    multi_node: false
+    scalable: false
+    restricted: true
+    install:
+      pip:
+        command: |-
+          uv venv --python 3.12 --seed --managed-python
+          source .venv/bin/activate
+          export VLLM_VERSION=0.35.0
+          uv pip install "vllm[zen]" \
+            --extra-index-url https://wheels.vllm.ai/${VLLM_VERSION}/cpu \
+            --index-strategy first-index \
+            --torch-backend cpu
+        note: "EPYC runs through zentorch, which the `zen` extra installs. The stock vLLM CPU image has no zentorch, so there is no Docker path."
+      docker: false
+
+  venice:
+    brand: "AMD EPYC"
+    generation: cpu
+    display_name: "EPYC Venice"
+    description: "AMD EPYC Venice (Zen 6) · x86 CPU backend · zentorch · AVX512-FP16"
+    gpu_count: 0
+    vram_gb: 1024
+    multi_node: false
+    scalable: false
+    restricted: true
+    install:
+      pip:
+        command: |-
+          uv venv --python 3.12 --seed --managed-python
+          source .venv/bin/activate
+          export VLLM_VERSION=0.35.0
+          uv pip install "vllm[zen]" \
+            --extra-index-url https://wheels.vllm.ai/${VLLM_VERSION}/cpu \
+            --index-strategy first-index \
+            --torch-backend cpu
+        note: "EPYC runs through zentorch, which the `zen` extra installs. The stock vLLM CPU image has no zentorch, so there is no Docker path."
+      docker: false
+
   # ── Intel Arc Pro XPU ──
   # `restricted: true` keeps it out of the picker unless a recipe explicitly
   # lists it in `meta.hardware` — XPU support ships in the separate
