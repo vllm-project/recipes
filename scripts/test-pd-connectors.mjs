@@ -265,9 +265,14 @@ test("a pool's tp takes a hardware-keyed map, read by the commands and the route
   assert.match(b300.router.command, /--intra-node-data-parallel-size 8/);
 });
 
-const ascend = (r, rank = 0, connector = "mooncake_ascend", strats = strategies, features = [], pools = ascendPdPools(rank), kv = null) =>
-  resolveCommand(r, "default", "pd_cluster", "ascend_950dt", features, strats, taxonomy, [], 1,
+const ascend = (r, rank = 0, connector = "mooncake_ascend", strats = strategies, features = [], pools = ascendPdPools(rank), kv = null, tax = taxonomy) =>
+  resolveCommand(r, "default", "pd_cluster", "ascend_950dt", features, strats, tax, [], 1,
     pools, {}, kv, null, "python", "ascend", "http", null, "ascend_pd", undefined, connector);
+
+// Synthetic tests below exercise Ascend PD MultiConnector mechanics with Simple
+// offload; production taxonomy gates Simple off on NPU.
+const ascendOffloadTaxonomy = structuredClone(taxonomy);
+delete ascendOffloadTaxonomy.kv_offload?.simple?.hardware?.npu;
 
 test("Ascend catalog defaults survive absent overrides and reject invalid final configs", () => {
   const defaults = ascend(ascendPdRecipe());
@@ -299,7 +304,7 @@ test("Ascend catalog configs use ordinary named preset edits for implementations
       if (kv) preset.roles.prefill.json_args["--kv-transfer-config"].SimpleCPUOffloadConnector = {
         kv_connector_extra_config: { cpu_bytes_to_use_per_rank: null, cpu_bytes_to_use: 9 },
       };
-      const rendered = ascend(fixture, 0, "mooncake_ascend", strategies, [], ascendPdPools(), kv);
+      const rendered = ascend(fixture, 0, "mooncake_ascend", strategies, [], ascendPdPools(), kv, kv ? ascendOffloadTaxonomy : taxonomy);
       assert.equal(rendered.kvConnector.selected, "mooncake_ascend");
       assert.equal(rendered.kvConnector.unavailableReason, null);
       for (const role of ["prefill", "decode"]) {
@@ -441,10 +446,10 @@ test("Ascend DEP uses native external DP modes with every rank and endpoint", ()
 });
 
 // Render the preset's own node counts and point, as the JSON API build does.
-function renderAscendPreset(fixture, point) {
+function renderAscendPreset(fixture, point, tax = taxonomy) {
   const hw = fixture.presets.ascend_pd.hardware;
-  const nodes = pickPdNodes(taxonomy.hardware_profiles[hw], fixture.variants.default, fixture, strategies, hw, "ascend_pd", point, "default");
-  return renderCommand(fixture, "default", "pd_cluster", hw, 1, [], strategies, taxonomy, nodes, null, "ascend_pd", point, true);
+  const nodes = pickPdNodes(tax.hardware_profiles[hw], fixture.variants.default, fixture, strategies, hw, "ascend_pd", point, "default");
+  return renderCommand(fixture, "default", "pd_cluster", hw, 1, [], strategies, tax, nodes, null, "ascend_pd", point, true);
 }
 
 test("shared A3 PD uses one host, two eight-NPU pools and four external decode endpoints", () => {
@@ -804,7 +809,7 @@ test("PD topology placeholders, role edits and connector selection share the fin
   assert.equal(flag(r.decode.argv, "--max-model-len"), "1024");
   assert.equal(JSON.parse(flag(r.decode.argv, "--speculative-config")).num_speculative_tokens, 3);
   for (const role of ["prefill", "decode"]) assert.ok(!ascend(fixture)[role].argv.includes("--speculative-config"));
-  const stored = ascend(fixture, 0, "mooncake_ascend", strategies, [], ascendPdPools(), "simple");
+  const stored = ascend(fixture, 0, "mooncake_ascend", strategies, [], ascendPdPools(), "simple", ascendOffloadTaxonomy);
   assert.deepEqual(kvCfg(stored, "prefill").kv_connector_extra_config.connectors.map((c) => c.kv_connector),
     ["MooncakeConnectorV2", "SimpleCPUOffloadConnector"]);
   assert.equal(kvCfg(stored, "decode").kv_connector, "MooncakeConnectorV2");
@@ -1020,7 +1025,7 @@ test("each instance applies root and child KV edits after connector composition"
     const port = i === 0 ? 30000 : 30200;
     instance.json_args = { "--kv-transfer-config": { kv_port: port, MooncakeConnectorV2: { kv_port: port } } };
   }
-  const r = renderAscendPreset(fixture);
+  const r = renderAscendPreset(fixture, undefined, ascendOffloadTaxonomy);
   for (const [index, nodes] of instanceNodes(r.prefill, 2).entries()) {
     for (const node of nodes) {
       const config = JSON.parse(flag(node.argv, "--kv-transfer-config"));
@@ -1045,11 +1050,11 @@ test("MultiConnector sets the instance ID once and rejects conflicting child IDs
   role.instances = [{ engine_id: "P" }];
   const transfer = { engine_id: "P" };
   role.json_args["--kv-transfer-config"] = { MooncakeConnectorV2: transfer };
-  const cfg = kvCfg(renderAscendPreset(fixture), "prefill");
+  const cfg = kvCfg(renderAscendPreset(fixture, undefined, ascendOffloadTaxonomy), "prefill");
   assert.equal(cfg.engine_id, "P");
   assert.ok(cfg.kv_connector_extra_config.connectors.every((c) => !Object.hasOwn(c, "engine_id")));
   transfer.engine_id = "other-P";
-  assert.throws(() => renderAscendPreset(fixture), /child engine_id conflicts/);
+  assert.throws(() => renderAscendPreset(fixture, undefined, ascendOffloadTaxonomy), /child engine_id conflicts/);
 });
 
 test("PD query selection selects one launch and publishes all instance launches in JSON, Docker and Markdown", () => {

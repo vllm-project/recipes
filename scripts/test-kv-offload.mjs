@@ -44,6 +44,19 @@ test("IAXL hardware gate: Xeon CPUs and NVIDIA, minus Grace/Vera-based nodes and
   for (const id of ["gb200", "gb300", "dgx_station_gb300", "dgx_spark_gb10", "vr200", "mi300x", "arc_pro_b60"]) assert.ok(!isKvOffloadBrandSupported(iaxl, hw(id), id), id);
 });
 
+test("Huawei NPU hardware gate: Simple and LMCache are unsupported on all Ascend profiles", () => {
+  const huawei = Object.entries(taxonomy.hardware_profiles).filter(([, p]) => p.generation === "npu").map(([id]) => id);
+  assert.ok(huawei.length > 0);
+  for (const id of huawei) {
+    assert.equal(isKvOffloadBrandSupported(taxonomy.kv_offload.simple, hw(id), id), false, `simple on ${id}`);
+    assert.equal(isKvOffloadBrandSupported(taxonomy.kv_offload.lmcache, hw(id), id), false, `lmcache on ${id}`);
+  }
+  for (const id of ["h100", "h200", "mi355x"]) {
+    assert.equal(isKvOffloadBrandSupported(taxonomy.kv_offload.simple, hw(id), id), true, `simple on ${id}`);
+    assert.equal(isKvOffloadBrandSupported(taxonomy.kv_offload.lmcache, hw(id), id), true, `lmcache on ${id}`);
+  }
+});
+
 test("IAXL on Xeon CPU renders the CPU build, its env and the setvars.sh setup", () => {
   const r = run(recipe(), "xeon6", "iaxl");
   assert.equal(r.env.DEVICE, "cpu");
@@ -146,6 +159,34 @@ test("agent renderings carry IAXL's setup and install steps, and no docker comma
   const lmcache = page("hardware=h100&strategy=single_node_tp&kv_offload=lmcache").rendering;
   assert.match(lmcache.docker_command, /docker run/);
   assert.equal(lmcache.setup, undefined);
+});
+
+test("resolveSelection drops Simple and LMCache on Huawei NPU and records the adjusted reason", () => {
+  const r = {
+    ...recipe(),
+    meta: { title: "t", hardware: { ascend_910b: "supported", h200: "verified" } },
+    variants: { default: { precision: "bf16", vram_minimum_gb: 20, supported_hardware: ["ascend_910b", "h200"] } },
+  };
+  for (const kv of ["simple", "lmcache"]) {
+    const resolved = resolveSelection(
+      r,
+      new URLSearchParams(`hardware=ascend_910b&strategy=single_node_tp&kv_offload=${kv}`),
+      strategies,
+      taxonomy,
+    );
+    assert.equal(resolved.selection.hardware, "ascend_910b");
+    assert.equal(resolved.selection.kv_offload, null);
+    assert.ok(resolved.selection.adjusted.some((a) => a.param === "kv_offload" && a.requested === kv && a.used === "off"));
+    assert.ok(!resolved.rendering.command.includes(kv === "simple" ? "SimpleCPUOffload" : "LMCacheMPConnector"));
+  }
+  const gpu = resolveSelection(
+    r,
+    new URLSearchParams("hardware=h200&strategy=single_node_tp&kv_offload=lmcache"),
+    strategies,
+    taxonomy,
+  );
+  assert.equal(gpu.selection.kv_offload, "lmcache");
+  assert.match(gpu.rendering.command, /LMCacheMPConnector/);
 });
 
 // Options that render only from a pip install (`docker: false`) can't run on a

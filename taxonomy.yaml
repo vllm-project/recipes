@@ -799,9 +799,11 @@ kv_offload:
     args:
       - "--kv-transfer-config"
       - '{"kv_connector":"SimpleCPUOffloadConnector","kv_role":"kv_both","kv_connector_extra_config":{"cpu_bytes_to_use_per_rank":236223201280,"lazy_offload":false}}'
-    # vLLM-TorchTPU has no implementation of this connector.
+    # vLLM-TorchTPU has no implementation of this connector; Huawei Ascend NPU
+    # is not validated for this offload path.
     hardware:
       tpu: unsupported
+      npu: unsupported
     # Under Prefill/Decode it joins the prefill role's KV transfer connector
     # in a MultiConnector (a host KV tier behind prefill, as the AgentX PD
     # lanes run); decode keeps the plain transfer connector.
@@ -851,6 +853,9 @@ kv_offload:
       - single_node_tp
       - single_node_tep
       - single_node_dep
+    # Huawei Ascend NPU has no validated LMCache path.
+    hardware:
+      npu: unsupported
     args:
       - "--kv-transfer-config"
       - '{"kv_connector":"LMCacheMPConnector","kv_role":"kv_both","kv_connector_extra_config":{"lmcache.mp.port":5555,"lmcache.mp.mq_timeout":300}}'
