@@ -1,4 +1,5 @@
 [
+{"date":"2026-12-26T07:23:23Z","repo":"vllm-project/vllm","sha":"9eb61b757553a0823ccc1ddb46b26a1ab7812898","title":"[Recipes] GLM-5.3-Flash: add Hygon BW1100 8x channel FP8 W8A8","pr":77814,"author":"yiminghub2024","recipes":[{"id":"zai-org/GLM-5.3-Flash","status":"modified"}]},
 {"date":"2026-12-26T03:38:39Z","repo":"vllm-project/vllm-omni","sha":"d0053288d6cb07c98dc354f2efdf0bca9b40d6e4","title":"[Hardware][NVIDIA] Validate Vidu S3 Mini realtime streaming on A800 (SM80)","pr":12567,"author":"zyforsure","recipes":[{"id":"GensPI/Vidu-S3","status":"modified"}]},
 {"date":"2026-12-25T13:03:21Z","repo":"vllm-project/vllm","sha":"999a4e760afe903c0e887dbf1969166fb621f077","title":"[Recipe] Add Ling-3.3-flash","pr":77850,"author":"zexplorerhj","recipes":[{"id":"inclusionAI/Ling-3.3-flash","status":"added"}]},
 {"date":"2026-12-25T09:58:11Z","repo":"vllm-project/vllm-ascend","sha":"839b6ff648b38e61ce896cbdf5f9086cb2c0b576","title":"[Doc][Recipe] Clarify GLM-5.3 A3 MemCache DRAM sizing","pr":28502,"author":"Wyz-134","recipes":[{"id":"zai-org/GLM-5.3","status":"modified"}]},
