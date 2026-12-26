@@ -11,6 +11,7 @@ import {
   buildDockerArgv,
   buildDockerRun,
   computeDockerMeta,
+  dockerMetaForDevices,
   hardwareInstall,
   hwPipOverride,
   isFeatureSupportedOnHardware,
@@ -188,24 +189,151 @@ test("the schema accepts a per-hardware Docker shm size and rejects shell text",
   assert.equal(validate(variants("320g --ipc=host")), false);
 });
 
-test("950DT worker containers include Unified Bus resources only when the exact variant requests them", () => {
+test("Ascend Docker commands use explicit device mappings without privileged mode", () => {
+  const argv = ["vllm", "serve", "org/model"];
+  for (const [id, svm] of [
+    ["ascend_310p3", true], ["ascend_910b", true], ["ascend_910b4_1_4x", true], ["ascend_910c", true],
+    ["ascend_950pr", false], ["ascend_950dt_8x", false],
+  ]) {
+    const variant = { hardware_overrides: { [id]: { docker_image: "example/ascend:test" } } };
+    const meta = computeDockerMeta(recipe(), variant, profiles[id], id);
+    const shell = buildDockerRun({ command: argv.join(" "), ...meta });
+    const docker = buildDockerArgv({ argv, meta });
+    assert.doesNotMatch(shell, /--privileged/, id);
+    assert.ok(!docker.some((arg) => arg.startsWith("--privileged")), id);
+    assert.match(shell, /--net=host/, id);
+    assert.ok(docker.includes("--net=host"), id);
+    const devices = docker.filter((_, i) => docker[i - 1] === "--device");
+    assert.deepEqual([...shell.matchAll(/--device (\S+)/g)].map((m) => m[1]), devices, id);
+    assert.ok(devices.includes("/dev/davinci0"), id);
+    assert.equal(devices.includes("/dev/devmm_svm"), svm, id);
+  }
+});
+
+test("8-device 950 profiles expose UB independently of optional topology files", () => {
   const validate = new Ajv({ strict: false }).compile(buildRecipeSchema({ taxonomy, strategies }).properties.variants);
   const argv = ["vllm", "serve", "org/model"];
-  for (const id of ["ascend_950dt", "ascend_950dt_8x", "ascend_910b", "npu", "h200"]) {
-    const ub = id === "ascend_950dt" || id === "ascend_950dt_8x";
+  for (const id of ["ascend_950dt", "ascend_950dt_8x", "ascend_950pr_8x", "ascend_950pr", "ascend_910b", "npu", "h200"]) {
+    const dt = id === "ascend_950dt" || id === "ascend_950dt_8x";
+    const ub = dt || id === "ascend_950pr_8x";
     const variant = { precision: "mxfp8", vram_minimum_gb: 1, hardware_overrides: { [id]: { docker_ub: true } } };
-    assert.equal(validate({ default: variant }), ub, id);
+    assert.equal(validate({ default: variant }), dt, id);
     if (!profiles[id]) continue;
     for (const v of [variant, {}]) {
       const meta = computeDockerMeta(recipe(), v, profiles[id], id);
       const shell = buildDockerRun({ command: argv.join(" "), ...meta });
       const docker = buildDockerArgv({ argv, meta });
-      for (const resource of ["/dev/ummu", "/dev/uburma", "/lib/route.conf:/lib/route.conf:ro"]) {
-        assert.equal(shell.includes(resource), ub && v === variant, id);
-        assert.equal(docker.includes(resource), ub && v === variant, id);
+      for (const [resource, expected] of [
+        ["/dev/ummu", ub], ["/dev/uburma", ub], ["/usr/bin/urma_admin:/usr/bin/urma_admin:ro", ub],
+        ["/usr/local/sbin:/usr/local/sbin:ro", ub || id === "ascend_950pr"],
+        ["/lib/route.conf:/lib/route.conf:ro", dt && v === variant],
+        ["/etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json:ro", dt && v === variant],
+      ]) {
+        assert.equal(shell.includes(resource), expected, id);
+        assert.equal(docker.includes(resource), expected, id);
       }
     }
   }
+});
+
+test("single-device 950PR PD workers request unlimited memlock only when configured", () => {
+  const argv = ["vllm", "serve", "org/model"];
+  const id = "ascend_950pr";
+  for (const enabled of [false, true]) {
+    const variant = { hardware_overrides: { [id]: enabled ? { docker_memlock: "unlimited" } : {} } };
+    const meta = dockerMetaForDevices(computeDockerMeta(recipe(), variant, profiles[id], id));
+    assert.equal(buildDockerRun({ command: argv.join(" "), ...meta }).includes("--ulimit memlock"), enabled);
+    assert.equal(buildDockerArgv({ argv, meta }).includes("memlock=-1:-1"), enabled);
+  }
+});
+
+test("Ascend model paths on exact NPUs are shared by shell and argv", () => {
+  const validate = new Ajv({ strict: false }).compile(buildRecipeSchema({ taxonomy, strategies }).properties.variants);
+  const variants = (id, entry) => ({
+    default: { precision: "int4", vram_minimum_gb: 1, hardware_overrides: { [id]: entry } },
+  });
+  const id = "ascend_910c";
+  const entry = {
+    docker_devices: ["/dev/loop0", "/dev/accel/aux-1", "/dev/davinci_manager", "/dev/davinci0"],
+    docker_volumes: ["/etc/hccn.conf", "/var/log/npu", "/opt/vendor/v2.1/", "/usr/local/dcmi"],
+    docker_pd_volumes: ["/etc/hixlep", "/etc/hccn.conf", "/opt/vendor/v2.1", "/etc/vendor/pd.conf"],
+    docker_memlock: "unlimited",
+  };
+  assert.ok(validate(variants(id, entry)));
+  for (const key of ["h200", "npu", "huawei", "default"]) {
+    for (const [name, value] of Object.entries(entry)) {
+      assert.equal(validate(variants(key, { [name]: value })), false, key + "." + name);
+    }
+  }
+  for (const bad of [
+    { docker_devices: [] }, { docker_devices: ["/dev/loop0", "/dev/loop0"] },
+    { docker_volumes: ["relative"] }, { docker_volumes: ["/etc/hccn.conf:/tmp:rw"] },
+    { docker_pd_volumes: ["/etc/hixlep --privileged"] }, { docker_memlock: "unlimited --privileged" },
+  ]) assert.equal(validate(variants(id, bad)), false);
+  const argv = ["vllm", "serve", "org/model"];
+  const base = computeDockerMeta(recipe(), variants(id, entry).default, profiles[id], id);
+  for (const meta of [base, dockerMetaForDevices(base), dockerMetaForDevices(base, [4, 5])]) {
+    const shell = buildDockerRun({ command: argv.join(" "), ...meta });
+    const docker = buildDockerArgv({ argv, meta });
+    for (const resource of ["/dev/loop0", "/dev/accel/aux-1", "/dev/davinci_manager", "/usr/local/dcmi:/usr/local/dcmi",
+      "/etc/hccn.conf:/etc/hccn.conf:ro", "/opt/vendor/v2.1:/opt/vendor/v2.1:ro", "/var/log/npu:/usr/slog", "memlock=-1:-1"]) {
+      assert.equal(shell.split(resource).length, 2);
+      assert.equal(docker.filter((arg) => arg === resource).length, 1);
+    }
+    for (const path of ["/etc/hixlep", "/etc/vendor/pd.conf"]) {
+      const mount = path + ":" + path + ":ro";
+      assert.equal(shell.includes(mount), meta !== base);
+      assert.equal(docker.includes(mount), meta !== base);
+    }
+    assert.equal(docker.filter((arg) => arg === "/dev/davinci0").length, meta.npuDeviceIds ? 0 : 1);
+    assert.equal(shell.includes("--device /dev/davinci0"), !meta.npuDeviceIds);
+  }
+  const other = computeDockerMeta(recipe(), variants(id, entry).default, profiles.ascend_910b, "ascend_910b");
+  assert.doesNotMatch(other.gpuFlags, /loop0|hccn|hixlep|memlock|vendor|aux-1/);
+  assert.match(dockerMetaForDevices(other).gpuFlags, /hccn\.conf/);
+  assert.deepEqual(computeDockerMeta(recipe(), variants("h200", entry).default, profiles.h200, "h200"),
+    computeDockerMeta(recipe(), {}, profiles.h200, "h200"));
+});
+
+test("Ascend workers merge model and config files with recipe mounts and reject cache conflicts", () => {
+  const id = "ascend_910b";
+  const config = "/etc/vendor/config.json";
+  const model = "/mnt/weights";
+  const env = { TEST_CONFIG_PATH: config };
+  const argv = ["vllm", "serve", model];
+  const metaFor = (paths) => computeDockerMeta(recipe(), {
+    hardware_overrides: { [id]: { docker_volumes: paths } },
+  }, profiles[id], id);
+  const meta = metaFor([config, model]);
+  const shell = buildDockerRun({ command: argv.join(" "), env, ...meta });
+  const docker = buildDockerArgv({ argv, env, meta });
+  for (const path of [config, model]) {
+    const mount = path + ":" + path + ":ro";
+    assert.equal(shell.split(mount).length, 2);
+    assert.equal(docker.filter((arg) => arg === mount).length, 1);
+  }
+  const conflict = metaFor(["/root/.cache/huggingface"]);
+  assert.throws(() => buildDockerRun({ command: argv.join(" "), ...conflict }), /conflicting mounts.*model cache/);
+  assert.throws(() => buildDockerArgv({ argv, meta: conflict }), /conflicting mounts.*model cache/);
+});
+
+test("Ascend path syntax is enforced in the schema and unvalidated previews", () => {
+  const validate = new Ajv({ strict: false }).compile(buildRecipeSchema({ taxonomy, strategies }).properties.variants);
+  const id = "ascend_910c";
+  const variant = (entry) => ({ precision: "int4", vram_minimum_gb: 1, hardware_overrides: { [id]: entry } });
+  const argv = ["vllm", "serve", "org/model"];
+  const baseline = dockerMetaForDevices(computeDockerMeta(recipe(), variant({}), profiles[id], id));
+  for (const field of ["docker_devices", "docker_volumes", "docker_pd_volumes"]) {
+    for (const path of [42, "/", "../dir", "/a/../b", "/a/./b", "/a//b", "/a:/b:rw", "/a --privileged", "/a\n", "/a$HOME", "/a;id"]) {
+      const v = variant({ [field]: [path] });
+      assert.equal(validate({ default: v }), false, field + " " + path);
+      const meta = dockerMetaForDevices(computeDockerMeta(recipe(), v, profiles[id], id));
+      assert.equal(meta.gpuFlags, baseline.gpuFlags);
+      assert.deepEqual(buildDockerArgv({ argv, meta }), buildDockerArgv({ argv, meta: baseline }));
+    }
+  }
+  const conflict = variant({ docker_volumes: ["/var/log/npu", "/usr/slog"] });
+  assert.throws(() => computeDockerMeta(recipe(), conflict, profiles[id], id), /conflicting .*mounts for \/usr\/slog/i);
 });
 
 test("an Ascend variant can opt into host IPC for shared Engram tables", () => {

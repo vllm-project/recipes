@@ -1,6 +1,7 @@
 "use client";
 
-import { useState, useMemo, useCallback, useEffect, useId, useRef } from "react";
+import { Component, useState, useMemo, useCallback, useEffect, useId, useRef } from "react";
+import { AscendMountConflictError } from "@/lib/ascend-docker";
 import { createPortal } from "react-dom";
 import { track } from "@vercel/analytics";
 import { useSearchParams } from "next/navigation";
@@ -364,6 +365,27 @@ const MOONCAKE_PILL_ORDER = 3;
 function hardwareSelectorLabel(selector, profiles) {
   if (selector.startsWith("arch:")) return `${selector.slice(5).toUpperCase()} GPUs`;
   return profiles?.[selector]?.display_name || selector;
+}
+
+// Docker commands are assembled inside the individual command blocks. Keep
+// the configuration controls available if a selection has conflicting mounts.
+class AscendCommandBoundary extends Component {
+  state = { error: null };
+
+  static getDerivedStateFromError(error) {
+    if (!(error instanceof AscendMountConflictError)) throw error;
+    return { error };
+  }
+
+  componentDidUpdate(previous, previousState) {
+    if (previousState.error && previous.selection !== this.props.selection) this.setState({ error: null });
+  }
+
+  render() {
+    return this.state.error
+      ? <p role="alert" className="px-4 py-5 text-sm text-amber-600">{this.state.error.message}</p>
+      : this.props.children;
+  }
 }
 
 export function CommandBuilder(props) {
@@ -1410,7 +1432,8 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
         if (error instanceof RangeError && /^(PCP |Instance topology: |single_engine_pool\b)/.test(error.message)) {
           return { result: { deployType: strategies[activeStrategy]?.deploy_type, nodeCount, deploymentError: error.message, preset: failedPreset } };
         }
-        if (!(error instanceof RangeError) || !/^(PD |pd_launch\b)/.test(error.message)) throw error;
+        const pdError = error instanceof RangeError && /^(PD |pd_launch\b)/.test(error.message);
+        if (!pdError && !(error instanceof AscendMountConflictError)) throw error;
         return { result: { deployType: "pd_cluster", nodeCount, prefill: {}, decode: {}, router: {},
           pdRouter: workerRouter, orchestrator: workerRouter === "ascend" ? "ascend-proxy" : workerRouter,
           deploymentError: error.message,
@@ -2551,7 +2574,13 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
   // variant × GPU image, which computeDockerMeta already prefers).
   const presetImage = result?.preset?.image?.vllm || null;
   const dockerMeta = useMemo(() => {
-    const meta = computeDockerMeta(recipe, currentVariant, hwProfile, hwId, taxonomy, presetImage);
+    let meta;
+    try {
+      meta = computeDockerMeta(recipe, currentVariant, hwProfile, hwId, taxonomy, presetImage);
+    } catch (error) {
+      if (!(error instanceof AscendMountConflictError)) throw error;
+      return { isNpu: true, dockerEnabled: false, mountError: error.message };
+    }
     if (!meta.image || meta.brandKey !== "nvidia") return meta;
 
     // Explicit CUDA map (e.g. `{cu129: ..., cu130: ...}`) — pick the matching
@@ -2971,13 +3000,13 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
               onReset={poolLayout ? () => setSiteBindings((before) => ({ ...before, [presetPick]: {} })) : resetEndpoints}
             />
           );
-          return (
+          const output = (
         <div
           className={`rounded-2xl overflow-hidden bg-[var(--command-bg)] border border-border transition-shadow ${changed ? "ring-2 ring-vllm-blue/30" : ""
             }`}
         >
-          {result.deploymentError ? (
-            <p role="alert" className="px-4 py-5 text-sm text-amber-600">{result.deploymentError}</p>
+          {result.deploymentError || dockerMeta.mountError ? (
+            <p role="alert" className="px-4 py-5 text-sm text-amber-600">{result.deploymentError || dockerMeta.mountError}</p>
           ) : isPd ? (
             <PdClusterBlock
               key={result.pdLaunch ? selectedPreset : undefined}
@@ -3045,6 +3074,9 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
           )}
         </div>
           );
+          return dockerMeta.isNpu
+            ? <AscendCommandBoundary selection={shareQuery + "|" + effectiveInstallMode}>{output}</AscendCommandBoundary>
+            : output;
         })()}
 
         {/* ── Configuration ── */}
