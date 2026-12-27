@@ -612,7 +612,7 @@ hardware_profiles:
   ascend_910b4:
     brand: Huawei
     generation: npu
-    display_name: "Ascend 910B4 (A2)"
+    display_name: "Ascend 910B"
     description: "Huawei Ascend 910B4 · 1× NPU · 32 GB HBM · Atlas 800I A2 · vLLM Ascend backend"
     gpu_count: 1
     vram_gb: 32
