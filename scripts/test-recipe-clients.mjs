@@ -90,6 +90,7 @@ test("schema accepts clients and rejects incomplete, unknown or incompatible dec
 
 test("schema and helper reject benchmark target and workload overrides", () => {
   for (const arg of [
+    "--served-model-name", "--served-model-name=wrong", "--served_model_name=wrong",
     "--model", "--model=example/wrong", "--host", "--host=wrong", "--port", "--port=9000",
     "--endpoint", "--endpoint=/wrong", "--backend", "--backend=openai", "--dataset",
     "--dataset-name", "--dataset-name=random", "--dataset_name=random", "--base-url=http://wrong", "-m", "-mexample/wrong", "--host wrong",

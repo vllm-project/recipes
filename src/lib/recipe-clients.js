@@ -3,7 +3,7 @@
 // checkpoint and existing cluster endpoint controls own the target.
 
 export const CLIENT_ENDPOINT_PATTERN = "^/(?!/)[A-Za-z0-9._~/-]*$";
-export const CLIENT_RESERVED_BENCHMARK_ARG_PATTERN = "^(?:--(?:model|host|port|endpoint|backend|base[-_]url|dataset(?:[-_]name)?)(?:[=\\s]|$)|-m)";
+export const CLIENT_RESERVED_BENCHMARK_ARG_PATTERN = "^(?:--(?:model|served[-_]model[-_]name|host|port|endpoint|backend|base[-_]url|dataset(?:[-_]name)?)(?:[=\\s]|$)|-m)";
 const RESERVED_BENCHMARK_ARG_RE = new RegExp(CLIENT_RESERVED_BENCHMARK_ARG_PATTERN);
 
 export function optionValue(argv = [], flag) {
