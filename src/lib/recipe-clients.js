@@ -58,12 +58,23 @@ export function clientUrl(rawHost, port, endpoint) {
   return `http://${urlHost}:${port}${endpoint}`;
 }
 
+// Reasoning output counts against max_tokens, so a short budget can end the
+// example request before the model returns any answer.
+export function exampleMaxTokens(fallback, ...argvs) {
+  // Dynamo workers take the parser as --dyn-reasoning-parser.
+  const flags = ["--reasoning-parser", "--dyn-reasoning-parser"];
+  return argvs.some((argv) => flags.some((flag) => optionValue(argv, flag))) ? 1024 : fallback;
+}
+
 // A proxy bound to one interface must be contacted on that interface, even locally.
 export function poolClients(recipe, result, poolInputs = {}) {
   const argv = result.prefill.processes[0].serve_argv;
   const servedModelName = optionValue(argv, "--served-model-name");
   const client = recipe.client || { endpoint: "/v1/chat/completions",
-    request_body: { messages: [{ role: "user", content: "Hello" }], max_tokens: 16 },
+    request_body: {
+      messages: [{ role: "user", content: "Hello" }],
+      max_tokens: exampleMaxTokens(16, argv, result.decode?.processes?.[0]?.serve_argv),
+    },
     benchmark: { backend: "openai-chat", dataset_name: "random" } };
   const bind = result.pdLaunch?.proxy.bind;
   const ref = bind && /^\$(?:\{(HOST_[A-Z0-9_]+)\}|(HOST_[A-Z0-9_]+))$/.exec(bind);

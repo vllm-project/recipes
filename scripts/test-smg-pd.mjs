@@ -6,6 +6,7 @@ import path from "node:path";
 import { test } from "node:test";
 import yaml from "js-yaml";
 import { resolveCommand, buildDockerRun, computeDockerMeta } from "../src/lib/command-synthesis.js";
+import { resolveClientCommands } from "../src/lib/client-commands.js";
 import { detectPlaceholdersAll, substitute, substituteEnv } from "../src/lib/cluster-endpoints.js";
 
 test("endpoint inputs replace complete bare and braced variables in commands and env", () => {
@@ -423,4 +424,18 @@ test("gRPC Text Only remains an opt-in feature on both pools", () => {
       }
     }
   }
+});
+
+test("the gRPC gateway's reasoning parser raises the example's token budget", () => {
+  const [id] = grpcModels.find(([, reasoning]) => reasoning);
+  const model = read(`models/${id}.yaml`);
+  const budget = (features) => {
+    const result = resolve({ model, transport: "grpc", pools: grpcPools, frontend: "rust", features });
+    assert.ok(!result.decode.argv.includes("--reasoning-parser"));
+    const { verifyCmd } = resolveClientCommands({ modelId: id, host: "localhost", port: "30000",
+      argv: result.decode.argv, prefillArgv: result.prefill.argv, gatewayArgv: result.gatewayArgv });
+    return Number(/"max_tokens":\s*(\d+)/.exec(verifyCmd)[1]);
+  };
+  assert.equal(budget(["reasoning"]), 1024);
+  assert.equal(budget([]), 32);
 });

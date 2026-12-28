@@ -265,3 +265,19 @@ test("the last repeated serving option determines the inferred client", () => {
     assert.ok(commands.verifyCmd.includes("http://serve.example:8123" + endpoint), argv.join(" "));
   }
 });
+
+test("a reasoning parser raises the example's token budget", () => {
+  const modelId = "Qwen/Qwen3-4B";
+  const parser = ["--reasoning-parser", "qwen3"];
+  for (const [options, expected] of [
+    [{ argv: parser }, 1024],
+    [{ argv: ["--reasoning-parser=qwen3"] }, 1024],
+    [{ argv: ["--dyn-reasoning-parser", "basic"] }, 1024],
+    [{ argv: [], gatewayArgv: parser }, 1024],
+    [{ argv: [], prefillArgv: parser }, 1024],
+    [{ argv: ["--tool-call-parser", "hermes"] }, 32],
+  ]) {
+    const { verifyCmd } = resolveClientCommands({ ...client, modelId, tasks: ["text"], ...options });
+    assert.equal(requestBody(verifyCmd).max_tokens, expected);
+  }
+});
