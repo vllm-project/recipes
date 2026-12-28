@@ -44,6 +44,8 @@ curl -s "${page}.json?hardware=h100&strategy=multi_node_tp&nodes=2" | jq -r '.he
 
 The same ones the page URL uses. Values the recipe can't run fall back to its defaults, and \`selection.adjusted\` (JSON) or a note under the Configuration line (Markdown) says what changed and why.
 
+For hardware listed in \`meta.supported_variants\`, an unsupported variant or a preset that excludes the requested hardware or variant returns **HTTP 422** in both formats, with no commands. JSON preserves the requested selection and includes \`error.code\`, \`error.message\` and \`error.supported_variants\`. Omit the variant to use the hardware recommendation or the selected preset's checkpoint. Strategy and node-count conflicts use the normal fallback rules. This restriction also applies to \`preset=baseline\` and direct checkpoint URLs.
+
 | Parameter | Value |
 |---|---|
 | \`hardware\` | A hardware profile id, e.g. \`h200\`, \`b200\`, \`gb300\`, \`mi355x\` ([taxonomy](${siteUrl}/taxonomy.json)) |
@@ -59,6 +61,10 @@ The same ones the page URL uses. Values the recipe can't run fall back to its de
 | \`prefill_rank\`, \`decode_rank\` | Zero-based node index within the selected Prefill or Decode instance |
 
 Each recipe's Markdown lists the values it accepts under **Other configurations**.
+
+When every variant's \`supported_hardware\` leaves out a whole brand (a recipe written for Xeon or Ascend), the recipe JSON and the configuration JSON carry \`coverage: { brands, missing_brands, owner, contribute_url }\` and the Markdown opens with a **Coverage** note. A missing brand means the recipe has no configuration for it: whether vLLM runs the model there is unknown, not confirmed either way. Hardware ruled out by precision (NVFP4 on AMD) or by \`meta.hardware: unsupported\` is a real limit and never counts as missing.
+
+A recipe vllm-ascend owns can also offer NVIDIA and AMD through generic variants (\`<variant>_generic\`): the same checkpoint with vLLM's defaults, derived at build time and not verified on that hardware. The recipe JSON lists them in \`source.derived.variants\` (generic → original variant); a configuration JSON rendering one carries \`derived: { from_variant, source, owner, verified: false }\`, and the Markdown says so under the description.
 
 Select the PD router and KV connector independently, subject to catalog compatibility.
 For Ascend, \`pd_router=ascend\` selects Ascend Router; \`pd_connector=mooncake_ascend\`

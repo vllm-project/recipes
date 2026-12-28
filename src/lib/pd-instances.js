@@ -54,18 +54,20 @@ export function validatePdInstanceDelta(delta) {
     // A DP RPC port can differ per independent group. Its address and ranks cannot.
     return layoutFlags.has(key) || (/^--(?:no-)?data-parallel-/.test(key) && key !== "--data-parallel-rpc-port");
   };
-  for (const field of ["args", "remove_args"]) {
+  const topologyEnv = (key) => layoutEnv.has(key) || /^VLLM_DP_/.test(key);
+  for (const field of ["args", "remove_args", "remove_env"]) {
     if (delta[field] === undefined) continue;
     if (!Array.isArray(delta[field]) || delta[field].some((token) => typeof token !== "string")) {
       errors.push(`${field}: expected an array of strings`);
       continue;
     }
+    const isRestricted = field === "remove_env" ? topologyEnv : restricted;
     for (const token of delta[field]) {
-      if (restricted(token)) errors.push(`${field}: ${token} is owned by the role topology or transfer configuration`);
+      if (isRestricted(token)) errors.push(`${field}: ${token} is owned by the role topology or transfer configuration`);
     }
   }
   for (const key of Object.keys(delta.env || {})) {
-    if (layoutEnv.has(key) || /^VLLM_DP_/.test(key)) errors.push(`env.${key}: set device, rank and host topology on the role`);
+    if (topologyEnv(key)) errors.push(`env.${key}: set device, rank and host topology on the role`);
   }
   for (const [flag, edit] of Object.entries(delta.json_args || {})) {
     if (flag.replaceAll("_", "-") === "--kv-transfer-config") {

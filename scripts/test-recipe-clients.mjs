@@ -6,7 +6,7 @@ import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 import yaml from "js-yaml";
 import Ajv from "ajv";
-import { renderRecipeClients, resolveClientTarget } from "../src/lib/recipe-clients.js";
+import { poolClients, renderRecipeClients, resolveClientTarget } from "../src/lib/recipe-clients.js";
 import { resolveClientCommands } from "../src/lib/client-commands.js";
 import { buildRecipeSchema } from "../src/lib/recipe-schema.js";
 import { buildVariantRendering, renderCommand, resolveSelection } from "../src/lib/recipe-render.js";
@@ -90,6 +90,7 @@ test("schema accepts clients and rejects incomplete, unknown or incompatible dec
 
 test("schema and helper reject benchmark target and workload overrides", () => {
   for (const arg of [
+    "--served-model-name", "--served-model-name=wrong", "--served_model_name=wrong",
     "--model", "--model=example/wrong", "--host", "--host=wrong", "--port", "--port=9000",
     "--endpoint", "--endpoint=/wrong", "--backend", "--backend=openai", "--dataset",
     "--dataset-name", "--dataset-name=random", "--dataset_name=random", "--base-url=http://wrong", "-m", "-mexample/wrong", "--host wrong",
@@ -153,6 +154,21 @@ test("declared clients use the served alias in both the builder and exported com
   assert.ok(verifyCmd.includes('"model": "score-api"'));
   assert.ok(benchCmd.includes("--model example/alternate-checkpoint"));
   assert.ok(benchCmd.includes("--served-model-name score-api"));
+});
+
+test("clients honor the last server alias across flag spellings and keep its value intact", () => {
+  const argv = ["vllm", "serve", "checkpoint", "--served-model-name", "old", "--served_model_name=score_api"];
+  const output = renderRecipeClients(fixture, "alternate", { head_argv: argv });
+  assert.equal(output.model_id, "score_api");
+  assert.ok(output.verify_command.includes('"model": "score_api"'));
+  assert.ok(output.benchmark_command.includes("--served-model-name score_api"));
+
+  const pool = poolClients(fixture, {
+    prefill: { processes: [{ serve_argv: ["vllm", "serve", "checkpoint", "--served_model_name", "pool_api"] }] },
+    router: { host: "router", port: 30000 },
+  });
+  assert.equal(pool.model_id, "pool_api");
+  assert.ok(pool.benchmark_command.includes("--served-model-name pool_api"));
 });
 
 test("real shell preserves Qwen data, apostrophes, newlines and literal dollars", { skip: !posixShell && "POSIX shell unavailable" }, () => {

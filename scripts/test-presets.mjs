@@ -28,13 +28,16 @@ function yamlFiles(dir) {
   });
 }
 
-const render = (recipe, strategy, hw, preset) => {
-  const r = resolveCommand(recipe, "default", strategy, hw, [], strategies, taxonomy,
+const render = (recipe, strategy, hw, preset, variant = "default") => {
+  const r = resolveCommand(recipe, variant, strategy, hw, [], strategies, taxonomy,
     [], 1, null, {}, null, null, undefined, null, "http", null, preset);
   if (!r) return r;
   const { preset: _p, ...rest } = r;
   return JSON.parse(JSON.stringify(rest));
 };
+
+// The variant a link to this hardware opens on: `default` may not run there.
+const variantOn = (recipe, hw) => presetVariantKey(recipe, null, taxonomy.hardware_profiles[hw], hw) ?? "default";
 
 // Move every exact-GPU strategy block (and its role blocks) into a
 // `default: true` preset: the shape a recipe migrates to.
@@ -50,16 +53,24 @@ function migrate(recipe) {
       ]),
     ].filter((k) => taxonomy.hardware_profiles[k]));
     for (const hw of ids) {
+      // A recipe with its own default preset here can't take a second one
+      // (one default per GPU + strategy + variants): the migrated block would
+      // lose to the existing preset, so the shape this test checks can't exist.
+      const hasDefault = Object.values(recipe.presets || {}).some((p) => p.default && p.hardware === hw
+        && (!p.strategy || p.strategy === s) && (!p.variants?.length || p.variants.includes(variantOn(recipe, hw))));
+      if (hasDefault) continue;
       const p = { label: `${hw} ${s}`, hardware: hw, strategy: s, default: true };
       const ho = so.hardware_overrides?.[hw];
       if (ho?.extra_args) p.args = ho.extra_args;
       if (ho?.extra_env) p.env = ho.extra_env;
+      if (ho?.remove_env) p.remove_env = ho.remove_env;
       delete so.hardware_overrides?.[hw];
       for (const role of ["prefill", "decode"]) {
         const rho = so[role]?.hardware_overrides?.[hw];
         const r = {};
         if (rho?.extra_args) r.args = rho.extra_args;
         if (rho?.extra_env) r.env = rho.extra_env;
+        if (rho?.remove_env) r.remove_env = rho.remove_env;
         delete so[role]?.hardware_overrides?.[hw];
         for (const k of ["nodes", "parallelism"]) {
           const map = so[role]?.[k];
@@ -80,9 +91,10 @@ test("moving exact-GPU strategy blocks into default presets renders identically"
     const recipe = yaml.load(fs.readFileSync(file, "utf8"));
     const { recipe: migrated, moved } = migrate(recipe);
     for (const [s, hw] of moved) {
-      assert.deepEqual(render(migrated, s, hw), render(recipe, s, hw), `${file} ${s} ${hw}`);
+      const variant = variantOn(recipe, hw);
+      assert.deepEqual(render(migrated, s, hw, undefined, variant), render(recipe, s, hw, undefined, variant), `${file} ${s} ${hw} ${variant}`);
       if (s === "pd_cluster") {
-        const mounted = withPreset(migrated, resolvePresetKey(migrated, hw, s), hw, s);
+        const mounted = withPreset(migrated, resolvePresetKey(migrated, hw, s, undefined, variant), hw, s);
         const prof = taxonomy.hardware_profiles[hw];
         for (const role of ["prefill", "decode"]) {
           assert.equal(pdRoleNodes(mounted, role, prof, hw), pdRoleNodes(recipe, role, prof, hw), `${file} ${hw} ${role} nodes`);
@@ -264,6 +276,47 @@ test("only multi-node DP presets declare internal data parallel load balancing",
   }
 });
 
+test("PD presets and points can remove and restore inherited environment variables per role", () => {
+  const r = structuredClone(recipe);
+  r.model.base_env = { SHARED: "base", BOTH_ROLES: "base" };
+  r.strategy_overrides = {
+    pd_cluster: { remove_env: ["SHARED"], hardware_overrides: { gb200: { extra_env: { FROM_HARDWARE: "hardware" } } } },
+  };
+  r.presets.pd = {
+    ...r.presets.pd, env: { SHARED: "preset" }, remove_env: ["FROM_HARDWARE"],
+    roles: { decode: { remove_env: ["SHARED"] } },
+    points: {
+      inherit: { label: "Inherit" },
+      restore_only: { label: "Restore only", env: { FROM_HARDWARE: "point" } },
+      restore: {
+        label: "Restore", env: { FROM_HARDWARE: "point" }, remove_env: ["SHARED"],
+        roles: { decode: { env: { SHARED: "decode point" }, remove_env: ["BOTH_ROLES"] } },
+      },
+    },
+  };
+  assert.ok(!Object.hasOwn(effectivePreset(r.presets.pd, "restore_only"), "remove_env"));
+  const renderPoint = (preset, point) => resolveCommand(r, "default", "pd_cluster", "gb200", [], strategies, taxonomy,
+    [], 1, null, {}, null, null, undefined, null, "http", null, preset, point);
+  const baseline = renderPoint(BASELINE);
+  assert.equal(baseline.prefill.env.FROM_HARDWARE, "hardware");
+  assert.ok(!Object.hasOwn(baseline.prefill.env, "SHARED"));
+
+  const inherited = renderPoint("pd", "inherit");
+  assert.equal(inherited.prefill.env.SHARED, "preset");
+  assert.ok(!Object.hasOwn(inherited.decode.env, "SHARED"));
+  for (const worker of [inherited.prefill, inherited.decode]) {
+    assert.ok(!Object.hasOwn(worker.env, "FROM_HARDWARE"));
+    assert.equal(worker.env.BOTH_ROLES, "base");
+  }
+
+  const restored = renderPoint("pd", "restore");
+  for (const worker of [restored.prefill, restored.decode]) assert.equal(worker.env.FROM_HARDWARE, "point");
+  assert.ok(!Object.hasOwn(restored.prefill.env, "SHARED"));
+  assert.equal(restored.prefill.env.BOTH_ROLES, "base");
+  assert.equal(restored.decode.env.SHARED, "decode point");
+  assert.ok(!Object.hasOwn(restored.decode.env, "BOTH_ROLES"));
+});
+
 test("a PD preset and its points supply an editable router port", () => {
   const r = structuredClone(recipe);
   const preset = r.presets.pd;
@@ -424,10 +477,10 @@ test("PD instance entries accept role deltas and report invalid overrides at the
   assert.deepEqual(errors, ["presets.ascend_pd.points.tuned.roles.decode.instances[1]: --max-num-seqs is both added and removed"]);
 });
 
-test("invalid PD instance argument lists return a field error from validation and rendering", () => {
+test("invalid PD instance lists return a field error from validation and rendering", () => {
   const r = ascendPdRecipe();
   const preset = r.presets.ascend_pd;
-  for (const field of ["args", "remove_args"]) {
+  for (const field of ["args", "remove_args", "remove_env"]) {
     for (const value of [42, false, {}, "--host", null, [42]]) {
       preset.roles.prefill.instances = [{}, { args: [], remove_args: ["--port"], [field]: value }];
       const reason = `${field}: expected an array of strings`;

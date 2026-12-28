@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import path from "node:path";
 import { test } from "node:test";
 import { resolveSelection } from "../src/lib/recipe-render.js";
+import { validatePoolPreset } from "../src/lib/recipe-presets.js";
 import { loadStrategies } from "../src/lib/strategies.js";
 import { loadTaxonomy } from "../src/lib/taxonomy.js";
 import { poolRecipe } from "./fixtures/ascend-pool.mjs";
@@ -66,6 +67,40 @@ for (const config of configurations) test(config.model + " pool library path und
   const bound = poolCommand("pd", config.value, { LD_LIBRARY_PATH: inherited, PYTHON_LIB_DIR: python });
   assert.equal(bound.value, config.expected(python, inherited));
   assert.equal(applyAssignment(bound.assignment), bound.value);
+});
+
+test("pool unset_env respects remove_env before exporting explicit process settings", () => {
+  const recipe = poolRecipe();
+  const plan = recipe.presets.pd;
+  plan.env = { HCCL_CONNECT_TIMEOUT: "600", HCCL_BUFFSIZE: "256" };
+  plan.remove_env = ["HCCL_BUFFSIZE"];
+  plan.roles.prefill.remove_env = ["HCCL_CONNECT_TIMEOUT"];
+  plan.pd_launch.unset_env = ["HCCL_CONNECT_TIMEOUT", "HCCL_BUFFSIZE"];
+  const query = new URLSearchParams({ preset: "pd", hardware: plan.hardware, strategy: plan.strategy,
+    variant: plan.variants[0], kv_offload: plan.select.kv_offload });
+  const render = () => resolveSelection(recipe, query, strategies, taxonomy).rendering;
+  const { prefill, decode } = render();
+  const worker = prefill.node_commands[0].processes[0];
+  assert.match(worker.command, /^unset .*HCCL_CONNECT_TIMEOUT/m);
+  assert.doesNotMatch(worker.command, /^export (HCCL_CONNECT_TIMEOUT|HCCL_BUFFSIZE)=/m);
+  assert.equal(worker.env.HCCL_CONNECT_TIMEOUT, undefined);
+  const peer = decode.node_commands[0].processes[0];
+  assert.equal(peer.env.HCCL_CONNECT_TIMEOUT, "600");
+  assert.equal(peer.env.HCCL_BUFFSIZE, undefined);
+
+  plan.roles.prefill.processes[0].env = { HCCL_CONNECT_TIMEOUT: "900" };
+  assert.equal(render().prefill.node_commands[0].processes[0].env.HCCL_CONNECT_TIMEOUT, "900");
+});
+
+test("pool validation only requires variables referenced by active process environments", () => {
+  const plan = poolRecipe().presets.pd;
+  plan.env = { CACHE_DIR: "$CACHE_ROOT/models" };
+  plan.pd_launch.unset_env = ["CACHE_ROOT"];
+  plan.roles.prefill.remove_env = ["CACHE_DIR"];
+  const validate = () => validatePoolPreset(plan, { brand: "Huawei", gpu_count: 8 });
+  assert.throws(validate, /unset_env conflicts with required variable CACHE_ROOT/);
+  plan.roles.decode.remove_env = ["CACHE_DIR"];
+  assert.doesNotThrow(validate);
 });
 
 test("pool parameters with other shell operators remain literal", () => {

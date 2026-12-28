@@ -1,10 +1,11 @@
-import { ascendDockerArgv, ascendDockerFlags, supportsAscendUb } from "./ascend-docker.js";
+import { ascendDockerArgv, ascendDockerFlags, ascendDockerOptions, ascendWorkerMounts } from "./ascend-docker.js";
 import { reserveTransferPorts } from "./transfer-ports.js";
 import { resolveInstanceTopology, supportsDcpSize, validateInstanceDeviceIds, validateInstanceDeviceMask } from "./instance-topology.js";
 import { poolProcessFlags, poolRoleMeta, renderAscendPoolLaunch, renderSingleEnginePool, singleEnginePoolConnector, validateSingleEnginePool, verifyPoolProcessFlags } from "./ascend-pool-launch.js";
 import { BASELINE, applyPresetArgOps, effectivePreset, overrideCompanion, toggleOwnedFlags, matchingPresets, presetImage, presetPoints, resolvePresetKey, supportsInstanceTopology, validatePoolPreset, withPreset } from "./recipe-presets.js";
 import { isEnvPassthrough, shellEnvAssignment, shellEnvValue, shellQuote } from "./env-format.js";
 import { pdInstanceHostValue, pdInstanceTransfer, pdNodeHost, recordPdInstanceTransfer, setPdInstanceEngineId, validatePdInstanceDelta } from "./pd-instances.js";
+import { applyEnvLayer, removeEnvKeys } from "./recipe-env.js";
 export { supportsAscendUb } from "./ascend-docker.js";
 
 /**
@@ -68,7 +69,7 @@ export function nvidiaNightlyPipInstall(minVersion) {
 source .venv/bin/activate
 uv pip install -U vllm --torch-backend=auto \\
   --extra-index-url https://wheels.vllm.ai/nightly`,
-    note: `vLLM ${minVersion} isn't released yet — nightly required. Nightly wheels are built for CUDA 13.2 (cu132) and need an NVIDIA driver that supports it.`,
+    note: `${minVersion ? `vLLM ${minVersion} isn't released yet — nightly required` : "Nightly required"}. Nightly wheels are built for CUDA 13.2 (cu132) and need an NVIDIA driver that supports it.`,
   };
 }
 
@@ -118,7 +119,7 @@ function autoFitTp(vramMinGb, perGpuVram, gpuCount) {
  * > `default`. The first key present wins; undefined when none match. Shared
  * by variant `tp` maps and `strategy_hardware` gates.
  */
-function hardwareKeyedValue(map, hwProfile, hwProfileId) {
+export function hardwareKeyedValue(map, hwProfile, hwProfileId) {
   if (!map || typeof map !== "object") return undefined;
   const gen = normalizeGeneration(hwProfile?.generation || hwProfile?.gpu_generation);
   const brand = typeof hwProfile?.brand === "string" ? hwProfile.brand.toLowerCase() : null;
@@ -477,6 +478,51 @@ export function minGpusForStrategy(recipe, key, gpuId) {
 /** Nodes needed to clear that floor at `gpusPerNode` GPUs per node. */
 export function nodesForStrategy(recipe, key, gpusPerNode, gpuId) {
   return Math.ceil(minGpusForStrategy(recipe, key, gpuId) / (gpusPerNode || 8)) || 1;
+}
+
+/**
+ * The node count a Strategy pick moves to. The builder offers single_node_*
+ * only at 1 node and multi_node_* only above it, so a pick from elsewhere (a
+ * preset of another strategy) must move the count, or the pick is dropped and
+ * the page silently stays put. Multi-node grows to its GPU floor (at least
+ * 2); other strategies only grow to theirs.
+ */
+export function nodeCountForStrategyPick(recipe, strategies, strategy, nodeCount, gpusPerNode, gpuId) {
+  const deploy = strategies?.[strategy]?.deploy_type;
+  if (deploy === "single_node") return 1;
+  const needed = nodesForStrategy(recipe, strategy, gpusPerNode, gpuId);
+  return Math.max(nodeCount, deploy === "multi_node" ? Math.max(2, needed) : needed);
+}
+
+/**
+ * Reconcile the builder's node count when switching hardware or variant.
+ * Bumps 1 -> multiNodeFloor when the new (hardware, variant) pair cannot run
+ * single-node; unbumps >1 -> 1 when the target hardware cannot scale, is XPU,
+ * offers no multi-node strategy, or fits single-node on a recipe whose default
+ * is single-node. Returns `null` when the current `nodeCount` can stand.
+ */
+export function nodeCountForSelectionChange(
+  recipe,
+  strategies,
+  hwProfile,
+  variant,
+  hwId,
+  nodeCount,
+  { supportsMultiNode = true, strategyOverride = "" } = {},
+) {
+  const scalable = isHardwareScalable(hwProfile);
+  const fitsSingle = !needsMultiNode(recipe, strategies, hwProfile, variant, hwId);
+  const recipeDefaultsSingleNode =
+    typeof recipe.default_strategy === "string" && recipe.default_strategy.startsWith("single_node_");
+  if (nodeCount === 1 && supportsMultiNode && scalable && !fitsSingle && hwProfile?.generation !== "xpu") {
+    return multiNodeFloor(recipe, strategies, hwProfile, hwId, strategyOverride);
+  }
+  if (nodeCount > 1 && (!scalable || hwProfile?.generation === "xpu"
+    || (fitsSingle && recipeDefaultsSingleNode)
+    || multiNodeUnavailable(recipe, strategies, hwProfile, variant, hwId))) {
+    return 1;
+  }
+  return null;
 }
 
 /**
@@ -1227,18 +1273,21 @@ export function resolveModeKey(feature, featureKey, variantObj, variantKey, hwPr
   return allowed[0];
 }
 
-/**
- * List hardware profiles compatible with a variant by precision constraint
- * only. VRAM is NOT a blocking constraint — users can scale out via multi-node
- * TP/DP, so any profile that satisfies the precision requirement is valid.
- */
-export function listCompatibleHardware(hwProfiles, variant, recipe) {
+// The hardware list and default picker predate variant keys. Callers with a
+// key should pass it explicitly (two YAML variants can alias the same object).
+function compatibleHardware(recipe, key, variant, id, profile) {
+  if (recipe?.meta?.supported_variants?.[id]) {
+    key ??= Object.keys(recipe.variants).find((k) => recipe.variants[k] === variant);
+    return !variantUnavailableReason(recipe, key, id, profile);
+  }
+  return isPrecisionCompatible(profile, variant)
+    && isHardwareSupported(recipe, id)
+    && isVariantHardwareSupported(variant, id, profile);
+}
+
+export function listCompatibleHardware(hwProfiles, variant, recipe, variantKey) {
   return Object.entries(hwProfiles)
-    .filter(([id, p]) =>
-      isPrecisionCompatible(p, variant)
-      && isHardwareSupported(recipe, id)
-      && isVariantHardwareSupported(variant, id, p)
-    )
+    .filter(([id, p]) => compatibleHardware(recipe, variantKey, variant, id, p))
     .map(([id]) => id);
 }
 
@@ -1308,6 +1357,31 @@ export function variantRunsOnHardware(hwProfile, variant, hwId = null) {
   return fitsSingleNode(hwProfile, variant, hwId);
 }
 
+// A hardware's list narrows the existing constraints. It can never grant
+// access to a restricted profile or override the checkpoint's own selectors.
+export function variantUnavailableReason(recipe, key, hwId, profile) {
+  const variant = recipe.variants?.[key];
+  if (!variant || !Object.hasOwn(recipe.variants, key)) return `Unknown variant "${key}".`;
+  if (!profile || !isHardwareSupported(recipe, hwId)
+      || (profile.restricted && !(hwId in (recipe.meta?.hardware || {})))) {
+    return `Hardware "${hwId}" is unavailable for this recipe.`;
+  }
+  const allowed = recipe.meta?.supported_variants?.[hwId];
+  if (Array.isArray(allowed) && !allowed.includes(key)) return `Variant "${key}" is not supported on ${hwId}.`;
+  if (!variantRunsOnHardware(profile, variant, hwId)) {
+    const why = !isPrecisionCompatible(profile, variant) ? "precision"
+      : !isVariantHardwareSupported(variant, hwId, profile) ? "supported_hardware" : "insufficient memory";
+    return `Variant "${key}" is incompatible with ${hwId} (${why}).`;
+  }
+  return null;
+}
+
+function checkVariant(recipe, key, hwId, profile) {
+  if (!recipe?.meta?.supported_variants?.[hwId]) return;
+  const reason = variantUnavailableReason(recipe, key, hwId, profile);
+  if (reason) throw new RangeError(reason);
+}
+
 /**
  * For non-scalable hardware: pick the best variant that actually runs on it —
  * precision-compatible and single-node-fitting, preferring the
@@ -1319,13 +1393,11 @@ export function variantRunsOnHardware(hwProfile, variant, hwId = null) {
  */
 export function pickFittingVariant(recipe, hwProfile, hwId = null) {
   const preferred = hardwareKeyedValue(recipe.meta?.default_variant, hwProfile, hwId);
-  const preferredVariant = preferred && recipe.variants?.[preferred];
-  if (preferredVariant && variantRunsOnHardware(hwProfile, preferredVariant, hwId)) {
-    return preferred;
-  }
-  const fitting = Object.entries(recipe.variants || {}).filter(
-    ([, v]) => variantRunsOnHardware(hwProfile, v, hwId)
-  );
+  const fits = (key) => recipe.meta?.supported_variants?.[hwId]
+    ? !variantUnavailableReason(recipe, key, hwId, hwProfile)
+    : variantRunsOnHardware(hwProfile, recipe.variants[key], hwId);
+  if (preferred && recipe.variants?.[preferred] && fits(preferred)) return preferred;
+  const fitting = Object.entries(recipe.variants || {}).filter(([key]) => fits(key));
   if (!fitting.length) return null;
   // Prefer highest-fidelity among those that fit: original footprint, not the
   // GPU-resident override (an offloaded 558 GB NVFP4 still outranks a 24 GB
@@ -1335,13 +1407,26 @@ export function pickFittingVariant(recipe, hwProfile, hwId = null) {
 }
 
 // Hardware links honor author recommendations and retain a runnable default.
-// Explicit checkpoint URLs retain their requested identity.
-export function pickLinkedVariant(recipe, requestedVariant, hwId, profiles) {
-  const key = recipe.variants?.[requestedVariant] ? requestedVariant : "default";
-  const profile = profiles?.[hwId];
+// Explicit checkpoint URLs retain their requested identity. A link naming a
+// preset (`?preset=`) without `?variant=` opens on a variant that preset
+// covers: the builder leaves `variant=default` out of the URL, so without
+// this a hardware's `meta.default_variant` would replace the preset's own
+// checkpoint and drop the preset the link names.
+export function pickLinkedVariant(recipe, requestedVariant, hwId, profiles, presetKey = null) {
+  const linked = linkedVariant(recipe, requestedVariant, hwId, profiles);
+  const preset = presetKey ? recipe.presets?.[presetKey] : null;
+  if (requestedVariant || !preset?.variants?.length || preset.hardware !== hwId) return linked;
+  if (!recipe.meta?.supported_variants?.[hwId] && preset.variants.includes(linked)) return linked;
+  return presetVariantKey(recipe, preset, profiles?.[hwId], hwId) ?? linked;
+}
+
+function linkedVariant(recipe, requestedVariant, hwId, profiles) {
+  const key = Object.hasOwn(recipe.variants || {}, requestedVariant) ? requestedVariant : "default";
+  const profile = Object.hasOwn(profiles || {}, hwId) ? profiles[hwId] : null;
   if (requestedVariant || !profile
     || (profile.restricted && !(hwId in (recipe.meta?.hardware || {})))
     || !isHardwareSupported(recipe, hwId)) return key;
+  if (recipe.meta?.supported_variants?.[hwId]) return pickFittingVariant(recipe, profile, hwId);
 
   // Respect the recipe author's per-hardware recommendation when provided.
   const preferred = hardwareKeyedValue(recipe.meta?.default_variant, profile, hwId);
@@ -1366,12 +1451,19 @@ export function pickLinkedVariant(recipe, requestedVariant, hwId, profiles) {
  * numbers on this hardware, not on a checkpoint, so the builder resolves the
  * variant the same way opening that hardware without `?variant=` does.
  *
- * Returns a key, or null when the recipe has no variants at all — the caller
- * skips the preset rather than publishing a command for a checkpoint the
- * recipe may not even contain.
+ * Returns null if no checkpoint can be selected. On listed hardware, a
+ * preset's own list is intersected with the recipe's supported variants.
  */
 export function presetVariantKey(recipe, p, hwProfile, hwId) {
+  if (recipe.meta?.supported_variants?.[hwId]) {
+    if (!p?.variants?.length) return pickFittingVariant(recipe, hwProfile, hwId);
+    return p.variants.find((key) => !variantUnavailableReason(recipe, key, hwId, hwProfile)) ?? null;
+  }
   if (p?.variants?.length) return p.variants[0];
+  // The variant that hardware link opens on (`meta.default_variant` first),
+  // so the published preset file and `?hardware=&preset=` render alike.
+  const linked = linkedVariant(recipe, null, hwId, { [hwId]: hwProfile });
+  if (recipe?.variants?.[linked] && variantRunsOnHardware(hwProfile, recipe.variants[linked], hwId)) return linked;
   // The `defaultVariant &&` guard is load-bearing: `variantRunsOnHardware`
   // answers `true` for an absent variant on scalable hardware (nothing about
   // it can be violated), which would select "default", miss in
@@ -1415,15 +1507,14 @@ export function pdFitsSingleNode(hwProfile, variant, hwProfileId = null) {
  * API's `recommended_command`. The API has neither of those signals, so
  * `default_hardware` is the only way an author can steer it.
  */
-export function pickDefaultHardware(hwProfiles, variant, recipe) {
+export function pickDefaultHardware(hwProfiles, variant, recipe, variantKey, allowVariantFallback = false) {
   const constraint = precisionHardwareConstraint(variant);
   const declared = recipe?.meta?.hardware || {};
   const compatible = Object.entries(hwProfiles).filter(
-    ([id, p]) =>
-      matchesConstraint(p, constraint)
-      && isHardwareSupported(recipe, id)
-      && isVariantHardwareSupported(variant, id, p)
-      && (!p.restricted || id in declared)
+    ([id, p]) => (!p.restricted || id in declared)
+      && (allowVariantFallback && recipe?.meta?.supported_variants?.[id]
+        ? pickFittingVariant(recipe, p, id) != null
+        : compatibleHardware(recipe, variantKey, variant, id, p))
   );
 
   // Author's pick wins over the generic heuristic below: it knows which GPU the
@@ -1448,7 +1539,26 @@ export function pickDefaultHardware(hwProfiles, variant, recipe) {
     if (ba !== bb) return ba - bb;
     return a[0].localeCompare(b[0]);
   });
-  return compatible[0]?.[0] || "h200";
+  return compatible[0]?.[0] ?? (recipe?.meta?.supported_variants ? null : "h200");
+}
+
+// Shared URL initialization for the builder, dynamic API and static parent.
+// Keep an explicit pair intact on a listed profile so the caller can report
+// an invalid request before any of the legacy hardware fallbacks run.
+export function pickLinkedSelection(recipe, requestedVariant, requestedHardware, profiles, presetPick) {
+  const lists = recipe.meta?.supported_variants;
+  const preset = recipe.presets?.[presetPick];
+  const linkedHw = requestedHardware || (lists?.[preset?.hardware] ? preset.hardware : null);
+  let variantKey = pickLinkedVariant(recipe, requestedVariant, linkedHw, profiles, presetPick);
+  const variant = recipe.variants?.[variantKey] || {};
+  const profile = Object.hasOwn(profiles, linkedHw) ? profiles[linkedHw] : null;
+  const available = profile && (!profile.restricted || linkedHw in (recipe.meta?.hardware || {}));
+  if ((profile && lists?.[linkedHw]) || (available && compatibleHardware(recipe, variantKey, variant, linkedHw, profile))) {
+    return { hwId: linkedHw, variantKey };
+  }
+  const hwId = pickDefaultHardware(profiles, variant, recipe, variantKey, !requestedVariant);
+  if (!requestedVariant && lists?.[hwId]) variantKey = pickLinkedVariant(recipe, null, hwId, profiles);
+  return { hwId, variantKey };
 }
 
 // Resolve the Docker image / GPU flags / brand key for the active hardware.
@@ -1577,16 +1687,10 @@ function isDockerEnabled(recipe, variant, hwProfile) {
   return hwProfile?.brand !== "Apple" && resolveInstall(recipe, variant).docker !== false;
 }
 
-// When a CUDA map is in play, `cudaMap` is returned so the caller can pick by
-// the user's `dockerCudaVariant` toggle instead of appending `-cu129`.
-export function computeDockerMeta(recipe, variant, hwProfile, hwId = null, taxonomy = null, pinnedImage = null) {
-  // When `model.nightly_required: true` and no explicit `docker_image` pin,
-  // swap the brand defaults to nightly tags so the Install block matches the
-  // nightly pip wheel that's also being rendered. vLLM publishes `:nightly`
-  // for all three brand repos; NVIDIA's is CUDA 13 only (see
-  // `cu129DockerImage`).
-  const nightlyRequired = recipe.model?.nightly_required === true;
-  const DEFAULT_IMAGE = nightlyRequired
+// vLLM's published image per brand: the release tags, or `:nightly` (all three
+// brand repos publish one; NVIDIA's is CUDA 13 only, see `cu129DockerImage`).
+export function defaultDockerImages(nightlyRequired = false) {
+  return nightlyRequired
     ? {
         nvidia: "vllm/vllm-openai:nightly",
         amd: "vllm/vllm-openai-rocm:nightly",
@@ -1598,6 +1702,18 @@ export function computeDockerMeta(recipe, variant, hwProfile, hwId = null, taxon
         tpu: "vllm/vllm-tpu:latest",
         intel: "vllm/vllm-openai-cpu:latest-x86_64",
       };
+}
+
+// When a CUDA map is in play, `cudaMap` is returned so the caller can pick by
+// the user's `dockerCudaVariant` toggle instead of appending `-cu129`.
+export function computeDockerMeta(recipe, variant, hwProfile, hwId = null, taxonomy = null, pinnedImage = null) {
+  // When `model.nightly_required: true` and no explicit `docker_image` pin,
+  // swap the brand defaults to nightly tags so the Install block matches the
+  // nightly pip wheel that's also being rendered. vLLM publishes `:nightly`
+  // for all three brand repos; NVIDIA's is CUDA 13 only (see
+  // `cu129DockerImage`).
+  const nightlyRequired = recipe.model?.nightly_required === true;
+  const DEFAULT_IMAGE = defaultDockerImages(nightlyRequired);
   const isAmd = hwProfile?.brand === "AMD";
   const isTpu = hwProfile?.generation === "tpu";
   const isXpu = hwProfile?.generation === "xpu";
@@ -1606,7 +1722,6 @@ export function computeDockerMeta(recipe, variant, hwProfile, hwId = null, taxon
   const isPpu = hwProfile?.generation === "ppu";
   const isHcu = hwProfile?.brand === "Hygon";
   const isApple = hwProfile?.brand === "Apple";
-  const npuDeviceCount = isNpu ? hwProfile?.gpu_count ?? 1 : 0;
   // Ascend deliberately has no `brandKey` of its own: vLLM publishes no NPU
   // image, so every Ascend recipe pins one through `hardware_overrides`, which
   // the hardware image selection resolves before the brand defaults are consulted.
@@ -1614,7 +1729,10 @@ export function computeDockerMeta(recipe, variant, hwProfile, hwId = null, taxon
   // Exact variant+hardware image overrides win over variant-wide and
   // model-wide images (for example, an MI355X-only ROCm nightly).
   const { exact, general: generation } = hardwareOverrideEntries(variant?.hardware_overrides, hwProfile, hwId);
-  const ascendUb = isNpu && supportsAscendUb(hwId) && exact?.docker_ub === true;
+  const npu = {
+    npuDeviceCount: isNpu ? hwProfile?.gpu_count ?? 1 : 0,
+    ...(isNpu && ascendDockerOptions(hwId, exact)),
+  };
   const imageOwner = [exact, generation, hwProfile].find((entry) => entry?.docker_image);
 
   const isCudaMap = (v) =>
@@ -1679,7 +1797,7 @@ export function computeDockerMeta(recipe, variant, hwProfile, hwId = null, taxon
     : isXpu
       ? "--device /dev/dri \\\n  -v /dev/dri/by-path:/dev/dri/by-path --shm-size=16g"
     : isNpu
-      ? ascendDockerFlags(npuDeviceCount, ascendUb)
+      ? ascendDockerFlags(npu)
     : isIntel
       ? "--shm-size=16g"	
       : "--gpus all";
@@ -1697,8 +1815,7 @@ export function computeDockerMeta(recipe, variant, hwProfile, hwId = null, taxon
     isNpu,
     isPpu,
     isHcu,
-    npuDeviceCount,
-    ...(ascendUb && { ascendUb }),
+    ...npu,
     pinned,
     cudaMap,
     nightlyRequired,
@@ -1710,10 +1827,12 @@ export function computeDockerMeta(recipe, variant, hwProfile, hwId = null, taxon
   };
 }
 
-// Keep a PD role's Docker command and argv on its assigned physical NPUs.
+// Apply PD mounts and memlock to workers and pool hosts even without an
+// explicit device list. When assigned, keep each role on its physical NPUs.
 export function dockerMetaForDevices(meta, devices) {
-  if (!meta.isNpu || !devices) return meta;
-  return { ...meta, npuDeviceIds: devices, gpuFlags: ascendDockerFlags(meta.npuDeviceCount, meta.ascendUb, devices) };
+  if (!meta.isNpu) return meta;
+  const worker = { ...meta, ascendPd: true, ...(devices && { npuDeviceIds: devices }) };
+  return { ...worker, gpuFlags: ascendDockerFlags(worker) };
 }
 
 // Ascend PCP normally inherits the host's mask. A worker with assigned NPUs
@@ -1740,7 +1859,7 @@ function dockerGpuArgv(meta) {
     return ["--device", "/dev/dri", "-v", "/dev/dri/by-path:/dev/dri/by-path", "--shm-size", "16g"];
   }
   if (meta.isNpu) {
-    return ascendDockerArgv(meta.npuDeviceCount, meta.ascendUb, meta.npuDeviceIds);
+    return ascendDockerArgv(meta);
   }
   if (meta.isIntel) {
     return ["--shm-size", "16g"];
@@ -1809,11 +1928,10 @@ export function buildDockerRun(options) {
   const dockerRun = options.dockerRun || {};
   const modelId = command.match(/^vllm serve (\S+)/)?.[1] || "MODEL";
   const localMount = localModelMount(modelId);
-  const bindFlags = [...localMount, ...configPathMounts(env, options.quoteEnv)].map((m) => `-v ${m}`);
-  const mountFlags = [
-    ...bindFlags,
-    ...(options.kvFilesystemMounts || []).map((m) => `--mount ${shellQuote(m)}`),
-  ]
+  const files = [...localMount, ...configPathMounts(env, options.quoteEnv)];
+  const mountFlags = (isNpu ? ascendWorkerMounts(options, cacheMount, files) : files)
+    .map((m) => `-v ${m}`)
+    .concat((options.kvFilesystemMounts || []).map((m) => `--mount ${shellQuote(m)}`))
     .join(" \\\n  ");
   // A missing host path makes the bind mount silently yield an empty directory,
   // so state the prerequisite right above the command that depends on it. This
@@ -1833,7 +1951,7 @@ export function buildDockerRun(options) {
     : isPpu
     ? "--network host --ipc host --privileged --init --ulimit memlock=-1:-1 --security-opt seccomp=unconfined"
     : isNpu
-    ? `--privileged --net=host ${options.ipc === "host" ? "--ipc=host" : `--shm-size=${shmSize || "16g"}`}`
+    ? `--net=host ${options.ipc === "host" ? "--ipc=host" : `--shm-size=${shmSize || "16g"}`}`
     : `--privileged --ipc=host ${hostNetwork ? "--network host" : `-p ${pubPort}:${pubPort}`}`;
   const gpuPrefix = gpuFlags ? ` ${gpuFlags} \\\n  ` : " ";
   const containerFlags = dockerRun.detach ? " -d" : "";
@@ -1862,7 +1980,9 @@ export function buildDockerArgv({ argv, env, meta, port = null, hostNetwork = fa
   const cmdArgs = argv[0] === "vllm" && argv[1] === "serve" ? argv.slice(2) : argv;
   const dockerRun = meta.dockerRun || {};
   const mountFlags = [];
-  for (const m of [...localModelMount(cmdArgs[0]), ...configPathMounts(env)]) {
+  const cacheMount = meta.cacheMount || "~/.cache/huggingface:/root/.cache/huggingface";
+  const files = [...localModelMount(cmdArgs[0]), ...configPathMounts(env)];
+  for (const m of meta.isNpu ? ascendWorkerMounts(meta, cacheMount, files) : files) {
     mountFlags.push("-v", m);
   }
   for (const mount of meta.kvFilesystemMounts || []) mountFlags.push("--mount", mount);
@@ -1871,7 +1991,7 @@ export function buildDockerArgv({ argv, env, meta, port = null, hostNetwork = fa
     : meta.isPpu
     ? ["--network", "host", "--ipc", "host", "--privileged", "--init", "--ulimit", "memlock=-1:-1", "--security-opt", "seccomp=unconfined"]
     : meta.isNpu
-    ? ["--privileged", "--net=host", ...(meta.ipc === "host" ? ["--ipc=host"] : ["--shm-size", meta.shmSize || "16g"])]
+    ? ["--net=host", ...(meta.ipc === "host" ? ["--ipc=host"] : ["--shm-size", meta.shmSize || "16g"])]
     : ["--privileged", "--ipc=host", ...(hostNetwork ? ["--network", "host"] : ["-p", `${pubPort}:${pubPort}`])];
   const base = [
     "docker", "run",
@@ -1879,7 +1999,7 @@ export function buildDockerArgv({ argv, env, meta, port = null, hostNetwork = fa
     ...dockerGpuArgv(meta),
     ...runtimeFlags,
     ...dockerWorkerFlags(meta, extraFlags),
-    "-v", meta.cacheMount || "~/.cache/huggingface:/root/.cache/huggingface",
+    "-v", cacheMount,
     ...mountFlags,
     ...envFlags,
     ...(meta.entrypoint ? ["--entrypoint", meta.entrypoint] : []),
@@ -2010,17 +2130,19 @@ function dynamoParserArgs(args, config, warnings) {
  *   - `recipe.omni.port` overrides the rendered `--port` flag (default 8000).
  */
 export function resolveOmniCommand(recipe, variantKey, task, hwProfile, hwProfileId = null) {
+  checkVariant(recipe, variantKey, hwProfileId, hwProfile);
   const variant = recipe.variants?.[variantKey] || recipe.variants?.default || {};
   const modelId = task?.modelId || variant.model_id || recipe.model?.model_id || "unknown";
   const env = {};
   Object.assign(env, recipe.model?.base_env || {});
   if (variantKey !== "default" && variant.extra_env) Object.assign(env, variant.extra_env);
+  removeEnvKeys(env, variant.remove_env);
   const { general: ho, exact: recipeExactHo } = hardwareOverrideEntries(recipe.hardware_overrides, hwProfile, hwProfileId);
   if (ho?.extra_env) Object.assign(env, ho.extra_env);
   const { general: variantGenHo, exact: variantExactHo } = hardwareOverrideEntries(variant?.hardware_overrides, hwProfile, hwProfileId);
   if (variantGenHo?.extra_env) Object.assign(env, variantGenHo.extra_env);
-  if (recipeExactHo?.extra_env) Object.assign(env, recipeExactHo.extra_env);
-  if (variantExactHo?.extra_env) Object.assign(env, variantExactHo.extra_env);
+  applyEnvLayer(env, recipeExactHo, "extra_env");
+  applyEnvLayer(env, variantExactHo, "extra_env");
 
   const args = [];
   args.push(...(variant.base_args ?? recipe.model?.base_args ?? []));
@@ -2153,6 +2275,7 @@ function applyDcpSize(args, size, commBackend) {
 export function resolveCommand(...params) {
   const dcpOut = {};
   const [recipe, variantKey, strategyName, hwProfileId, , strategies, taxonomy] = params;
+  checkVariant(recipe, variantKey, hwProfileId, taxonomy?.hardware_profiles?.[hwProfileId]);
   const pick = resolvePresetKey(recipe, hwProfileId, strategyName, params[17], variantKey);
   const candidate = recipe?.presets?.[pick];
   const backend = candidate?.select?.kv_offload;
@@ -3151,24 +3274,21 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
     const pool = roleOverride && strategy.deploy_type === "pd_cluster" ? roleMeta(roleOverride, pick) : null;
     const spansNodes = pool ? pool.nodes > 1 : strategy.deploy_type === "multi_node" && nodeCount > 1;
     const env = spansNodes ? { ...hwProfile.multi_node_env } : {};
-
-    // Base env
-    Object.assign(env, recipe.model?.base_env || {});
-
-    // Variant env
-    if (variant.extra_env) Object.assign(env, variant.extra_env);
-    if (variantHardwareOverride?.extra_env) {
-      Object.assign(env, variantHardwareOverride.extra_env);
-    }
+    Object.assign(env, recipe.model?.base_env);
+    applyEnvLayer(env, variant, "extra_env");
+    // Keep the existing precedence for assignments. Exact hardware removals
+    // also cover generic strategy, PD role and generation defaults below.
+    Object.assign(env, variantHardwareOverride?.extra_env);
 
     // Strategy env
     if (strategy.deploy_type !== "pd_cluster") {
-      Object.assign(env, strategy.env || {});
+      applyEnvLayer(env, strategy);
     } else if (roleOverride) {
-      Object.assign(env, strategy[roleOverride]?.env || {});
+      removeEnvKeys(env, strategy.remove_env);
+      applyEnvLayer(env, strategy[roleOverride]);
       Object.assign(env, pdConnector?.[roleOverride]?.env || {});
     }
-    if (dynamo && roleOverride) Object.assign(env, dynamo.env || {});
+    if (dynamo && roleOverride) applyEnvLayer(env, dynamo);
     // Composing-option env, after the strategy's so the option wins (under
     // PD only on the roles it joins).
     if (kvOpt?.env && (strategy.deploy_type !== "pd_cluster" || kvOpt.pd?.roles?.includes(roleOverride))) {
@@ -3217,10 +3337,12 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
 
     // Strategy overrides env
     const so = recipe.strategy_overrides?.[strategyName];
-    if (so) {
-      if (so.env) Object.assign(env, so.env);
-      if (roleOverride && so[roleOverride]?.env) Object.assign(env, so[roleOverride].env);
-      if (!roleOverride && so.extra_env) Object.assign(env, so.extra_env);
+    if (roleOverride) {
+      applyEnvLayer(env, so);
+      applyEnvLayer(env, so?.[roleOverride]);
+    } else {
+      Object.assign(env, so?.env);
+      applyEnvLayer(env, so, "extra_env");
     }
 
     // Hardware overrides env — same three-layer precedence as the args block:
@@ -3237,17 +3359,21 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
         ...(hardwareOverrideEntries(variant?.hardware_overrides, hwProfile, hwProfileId).general?.extra_env || {}),
       };
     Object.assign(env, familyEnv);
-    // The variant's exact-GPU env (applied with the variant's env above) wins
-    // over a family entry that set the same variable.
-    for (const [k, v] of Object.entries(variantHardwareOverride?.extra_env || {})) {
-      if (k in familyEnv) env[k] = v;
+    applyEnvLayer(env, envRecipeHo.exact, "extra_env");
+    // Restore a variant's exact value if a broader removal cleared it, or
+    // if a family assignment shadowed it. Recipe-exact assignments still win.
+    for (const [key, value] of Object.entries(variantHardwareOverride?.extra_env || {})) {
+      const familySetKey = Object.hasOwn(familyEnv, key);
+      if (!Object.hasOwn(env, key) || (familySetKey && !Object.hasOwn(envRecipeHo.exact?.extra_env || {}, key))) {
+        env[key] = value;
+      }
     }
-    if (envRecipeHo.exact?.extra_env) Object.assign(env, envRecipeHo.exact.extra_env);
-    if (envStrategyHo.exact?.extra_env) Object.assign(env, envStrategyHo.exact.extra_env);
+    removeEnvKeys(env, variantHardwareOverride?.remove_env);
+    applyEnvLayer(env, envStrategyHo.exact, "extra_env");
     const envRoleExactHo = roleOverride
       ? so?.[roleOverride]?.hardware_overrides?.[hwProfileId]
       : null;
-    if (envRoleExactHo?.extra_env) Object.assign(env, envRoleExactHo.extra_env);
+    applyEnvLayer(env, envRoleExactHo, "extra_env");
 
     // Feature env — the mirror of the feature args block in buildArgs (step 7),
     // applied after every override layer so an enabled feature wins, and gated
@@ -3276,7 +3402,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
       if (featEnv) Object.assign(env, featEnv);
     }
 
-    if (pool?.instanceCount) Object.assign(env, preset.roles[roleOverride].instances[pool.currentInstance].env);
+    if (pool?.instanceCount) applyEnvLayer(env, preset.roles[roleOverride].instances[pool.currentInstance]);
 
     // NVL4-only env vars are meaningful only on GB200/GB300/VR200 trays. Drop them
     // for any other hardware regardless of where they came from (strategy YAML
@@ -3697,7 +3823,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
               `    --http-port $ROUTER_PORT \\`,
               `    --router-mode ${dynamo.frontend?.router_mode || "round-robin"}`,
             ].join("\n"),
-            env: { ...(dynamo.env || {}) },
+            env: applyEnvLayer({}, dynamo),
             install: dynamoInstallSteps(dynamo)[0]?.command,
           }
         : smg ? {

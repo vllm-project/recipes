@@ -54,9 +54,16 @@ test("container step adds the pool mounts to the hardware flags", () => {
   assert.deepEqual(host.volumes, ["/etc/hccn.conf:/etc/hccn.conf:ro", "/data/nvme/mooncake_offload:/nvme/mooncake_offload"]);
   assert.equal(host.host_prep, 'export MOONCAKE_SSD_DIR=/data/nvme/mooncake_offload\nmkdir -p "$MOONCAKE_SSD_DIR"');
   assert.ok(pdLaunch.inputs.some((input) => input.key === "hosts.pd0.MOONCAKE_SSD_DIR"));
-  const command = attachPoolContainers(pdLaunch, meta, dockerMetaForDevices).steps.container.hosts[0].command;
+  const a2 = { ...meta, npuHardwareId: "ascend_910b", ascendVolumes: ["/etc/hccn.conf"], ascendMemlock: true };
+  const command = attachPoolContainers(pdLaunch, a2, dockerMetaForDevices).steps.container.hosts[0].command;
   assert.match(command, /^# Pooling adds the HCCN config and the local SSD directory\.\n/);
-  assert.match(command, /--privileged --net=host \\\n  --shm-size=100g \\\n/);
+  assert.match(command, /# Check .*host devices.*mount source.*file or directory\.\n# Docker -v .*directory.*missing.*\ndocker run /);
+  assert.doesNotMatch(command, /--privileged/);
+  assert.equal(command.split("-v /etc/hccn.conf:/etc/hccn.conf:ro").length, 2);
+  assert.match(command, /--ulimit memlock=-1:-1/);
+  assert.match(command, /--device \/dev\/devmm_svm\b/);
+  assert.doesNotMatch(command, /--device \/dev\/davinci2\b/);
+  assert.match(command, /--net=host \\\n  --shm-size=100g \\\n/);
   assert.match(command, /--device \/dev\/davinci1 /);
   assert.match(command, /-v \/etc\/hccn\.conf:\/etc\/hccn\.conf:ro \\\n/);
   assert.match(command, /-e MEMCACHE_CONFIG_DIR \\\n/);
@@ -69,6 +76,63 @@ test("container step adds the pool mounts to the hardware flags", () => {
   const unbound = attachPoolContainers(render(mooncakePreset()).pdLaunch, meta, dockerMetaForDevices).steps.container.hosts[0].command;
   assert.match(unbound, /-v "\$\{MOONCAKE_SSD_DIR\}":\/nvme\/mooncake_offload \\\n/);
   assert.equal(attachPoolContainers(undefined, meta, dockerMetaForDevices), undefined);
+});
+
+test("950DT pools can discover their topology without a rootinfo file", () => {
+  const preset = memcachePdPreset();
+  preset.pd_launch.container = { volumes: ["/etc/hixlep:/etc/hixlep:ro"] };
+  const { pdLaunch } = render(preset);
+  const dt = { ...meta, npuHardwareId: "ascend_950dt_8x", ascendPdVolumes: ["/etc/hixlep"] };
+  const [host] = attachPoolContainers(pdLaunch, dt, dockerMetaForDevices).steps.container.hosts;
+  for (const resource of ["/dev/ummu", "/dev/uburma", "/usr/bin/urma_admin:/usr/bin/urma_admin:ro",
+    "/etc/hixlep:/etc/hixlep:ro", "--ulimit memlock=-1:-1"]) {
+    assert.equal(host.command.split(resource).length, 2, resource);
+  }
+  assert.doesNotMatch(host.command, /--privileged|hccl_rootinfo|route\.conf|devmm_svm|hccn\.conf/);
+});
+
+test("only A2 and A3 pools require hccn.conf by default", () => {
+  const file = "/etc/hccn.conf";
+  const binding = file + ":" + file + ":ro";
+  const command = (id, extra = {}, volumes = []) => {
+    const preset = memcachePdPreset();
+    preset.pd_launch.container = { volumes };
+    const hw = { ...meta, npuHardwareId: id, ...extra };
+    const launch = attachPoolContainers(render(preset).pdLaunch, hw, dockerMetaForDevices);
+    return launch.steps.container.hosts[0].command;
+  };
+  for (const id of ["ascend_910b", "ascend_910c"]) {
+    assert.ok(command(id).includes(binding), id);
+  }
+  for (const id of ["ascend_950dt", "ascend_950dt_8x", "ascend_950pr_8x"]) {
+    assert.ok(!command(id).includes(file), id);
+    for (const output of [command(id, { ascendVolumes: [file] }), command(id, { ascendPdVolumes: [file] }),
+      command(id, {}, [binding]), command(id, { ascendPdVolumes: [file] }, [binding])]) {
+      assert.equal(output.split(binding).length, 2, id);
+    }
+  }
+});
+
+test("pool mounts ignore trailing slashes on static host paths and preserve shell templates", () => {
+  const preset = memcachePdPreset();
+  const hardware = { ...meta, ascendDevices: ["/dev/accel/aux-1"], ascendVolumes: ["/var/log/npu"], ascendPdVolumes: ["/opt/vendor/pd"] };
+  function command(logs) {
+    preset.pd_launch.container = {
+      devices: ["/dev/accel/aux-1"],
+      volumes: [logs, "/opt/vendor/pd/:/opt/vendor/pd:ro", "/data/${CACHE_DIR:-}/:/cache"],
+    };
+    const { pdLaunch } = render(preset);
+    return attachPoolContainers(pdLaunch, hardware, dockerMetaForDevices).steps.container.hosts[0].command;
+  }
+  const docker = command("/var/log/npu///:/usr/slog/:rw");
+  assert.equal(docker.split("--device /dev/accel/aux-1").length, 2);
+  for (const source of ["/var/log/npu", "/opt/vendor/pd"]) {
+    assert.equal(docker.split("-v " + source).length, 2, source);
+  }
+  assert.ok(docker.includes('-v /data/"${CACHE_DIR:-}"/:/cache'));
+  for (const conflict of ["/other/:/usr/slog", "/var/log/npu/:/usr/slog:ro"]) {
+    assert.throws(() => command(conflict), /conflicting mounts for \/usr\/slog/);
+  }
 });
 
 test("pool container IPC and shared memory overrides take precedence over hardware defaults", () => {

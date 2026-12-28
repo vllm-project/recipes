@@ -3,20 +3,27 @@
 // checkpoint and existing cluster endpoint controls own the target.
 
 export const CLIENT_ENDPOINT_PATTERN = "^/(?!/)[A-Za-z0-9._~/-]*$";
-export const CLIENT_RESERVED_BENCHMARK_ARG_PATTERN = "^(?:--(?:model|host|port|endpoint|backend|base[-_]url|dataset(?:[-_]name)?)(?:[=\\s]|$)|-m)";
+export const CLIENT_RESERVED_BENCHMARK_ARG_PATTERN = "^(?:--(?:model|served[-_]model[-_]name|host|port|endpoint|backend|base[-_]url|dataset(?:[-_]name)?)(?:[=\\s]|$)|-m)";
 const RESERVED_BENCHMARK_ARG_RE = new RegExp(CLIENT_RESERVED_BENCHMARK_ARG_PATTERN);
 
 export function optionValue(argv = [], flag) {
   for (let i = argv.length - 1; i >= 0; i--) {
     if (typeof argv[i] !== "string") continue;
-    if (argv[i] === flag) return argv[i + 1];
-    if (argv[i].startsWith(`${flag}=`)) return argv[i].slice(flag.length + 1);
+    const eq = argv[i].indexOf("=");
+    const name = eq < 0 ? argv[i] : argv[i].slice(0, eq);
+    if (name.replaceAll("_", "-") === flag) {
+      return eq < 0 ? argv[i + 1] : argv[i].slice(eq + 1);
+    }
   }
   return undefined;
 }
 
 function singleEngineArgv(result) {
   return (result?.singleEnginePool ?? result?.single_engine_pool)?.serve_argv;
+}
+
+export function normalizeClientHost(host) {
+  return String(host || "localhost");
 }
 
 /** Preserve the builder's existing client routing, including routerless KV. */
@@ -31,7 +38,7 @@ export function resolveClientTarget(result, endpoints = {}) {
   return {
     hostKey,
     portKey,
-    host: String(endpoints[hostKey] || "localhost"),
+    host: normalizeClientHost(endpoints[hostKey]),
     port: String(endpoints[portKey] || defaultPort),
   };
 }
@@ -43,6 +50,12 @@ function shellQuote(value) {
   return /^[A-Za-z0-9_./=:@,+%-]+$/.test(str)
     ? str
     : `'${str.replace(/'/g, "'\\''")}'`;
+}
+
+export function clientUrl(rawHost, port, endpoint) {
+  const host = normalizeClientHost(rawHost);
+  const urlHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+  return `http://${urlHost}:${port}${endpoint}`;
 }
 
 // A proxy bound to one interface must be contacted on that interface, even locally.
@@ -81,7 +94,8 @@ export function resolveClientModelId(recipe, variantKey, result) {
 }
 
 /** Format a declared client using the selected checkpoint and deployment target. */
-export function renderJsonClient({ client, modelId, servedModelName, host, port, hostVariable }) {
+export function renderJsonClient({ client, modelId, servedModelName, host: rawHost, port, hostVariable }) {
+  const host = normalizeClientHost(rawHost);
   // Also enforce the selected-target invariants for programmatic callers.
   if (Object.prototype.hasOwnProperty.call(client.request_body, "model")) {
     throw new Error("client.request_body must not declare model; the selected variant supplies it");
@@ -94,8 +108,7 @@ export function renderJsonClient({ client, modelId, servedModelName, host, port,
   const body = JSON.stringify({ model: requestModel, ...client.request_body }, null, 2);
   // Only a declared proxy host variable may expand. Bound addresses and request data stay literal.
   const variable = /^HOST_[A-Z0-9_]+$/.test(hostVariable ?? "") ? '"${' + hostVariable + '}"' : null;
-  const urlHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
-  const url = variable ? "http://" + variable + shellQuote(`:${port}${client.endpoint}`) : shellQuote(`http://${urlHost}:${port}${client.endpoint}`);
+  const url = variable ? "http://" + variable + shellQuote(`:${port}${client.endpoint}`) : shellQuote(clientUrl(host, port, client.endpoint));
   // Keep the join at runtime: Next 15's minifier folds a literal array into
   // a template whose backslash-newlines become JavaScript line continuations.
   const verifyLines = [

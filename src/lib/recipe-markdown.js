@@ -9,6 +9,8 @@ import { pdNodeHost } from "./pd-instances.js";
 import { SELECTION_PARAMS, defaultFeaturesFor, synthesizeInstall } from "./recipe-render.js";
 import { envToExports } from "./env-format.js";
 import { formatInstanceTopology } from "./instance-topology.js";
+import { presetLinkQuery } from "./selection-params.js";
+import { brandsLabel, derivedVariantInfo, recipeCoverage } from "./recipe-coverage.js";
 import { poolConfigView, poolProcessDescription, poolLaunchGroups } from "./pool-stage-view.js";
 
 const fence = (code, lang = "bash") => {
@@ -256,19 +258,9 @@ function pageLinks(md, recipe, origin) {
   return md.replace(/\]\(#((preset|issue)-[^)\s]+)\)/g, (_, id, kind) => {
     const key = kind === "preset" ? id.slice(7) : null;
     return recipe.presets?.[key]
-      ? `](${origin}/${recipe.hf_id}.md?${presetQuery(key, recipe.presets[key])})`
+      ? `](${origin}/${recipe.hf_id}.md?${presetLinkQuery(key, recipe.presets[key])})`
       : `](${origin}/${recipe.hf_id}#${id})`;
   });
-}
-
-// The query that selects a preset, as the Presets tab's "Use this preset"
-// link builds it: a variant-scoped preset needs its variant too.
-function presetQuery(key, p) {
-  const q = [`hardware=${p.hardware}`];
-  if (p.variants?.[0] && p.variants[0] !== "default") q.push(`variant=${p.variants[0]}`);
-  if (p.strategy) q.push(`strategy=${p.strategy}`);
-  q.push(`preset=${key}`);
-  return q.join("&");
 }
 
 const selectText = (sel) => Object.entries(sel || {}).flatMap(([k, v]) =>
@@ -296,7 +288,7 @@ function presetOptions(recipe, strategies) {
   if (!presets.length) return [];
   return [
     "- `preset`: a tuned, evidence-backed configuration (`baseline` opts out of a default one). Each sets its own hardware and strategy:",
-    ...presets.map(([k, p]) => `  - \`${k}\` — ${p.label || k} (${[p.hardware, p.strategy && (strategies[p.strategy]?.short_label || p.strategy), p.workload, p.default ? "default" : "opt-in"].filter(Boolean).join(" · ")}): \`${presetQuery(k, p)}\``),
+    ...presets.map(([k, p]) => `  - \`${k}\` — ${p.label || k} (${[p.hardware, p.strategy && (strategies[p.strategy]?.short_label || p.strategy), p.workload, p.default ? "default" : "opt-in"].filter(Boolean).join(" · ")}): \`${presetLinkQuery(k, p)}\``),
   ];
 }
 
@@ -373,7 +365,38 @@ function presetSection(recipe, rendering, strategies, origin) {
 }
 
 // resolved: resolveSelection's result; urls: { page, md, json } (absolute).
+// A recipe covering only some brands: tell the reader the others are unknown
+// (not confirmed unsupported), and where to contribute them.
+function coverageLines(recipe, taxonomy) {
+  const c = recipeCoverage(recipe, taxonomy);
+  if (!c) return [];
+  return [
+    `> **Coverage:** this recipe covers only ${brandsLabel(c.brands)} hardware${c.owner ? ` (maintained in ${c.owner})` : ""}. It has no ${brandsLabel(c.missing_brands)} configuration, so it doesn't say whether vLLM runs the model there.`,
+    `> Contribute ${brandsLabel(c.missing_brands)} support: ${c.contribute_url}`,
+    "",
+  ];
+}
+
+// A generic variant the assembler derived for other hardware: unverified.
+function derivedLines(recipe, resolved) {
+  const d = derivedVariantInfo(recipe, resolved.selection?.variant);
+  if (!d) return [];
+  return [
+    `> **Derived:** this command serves the checkpoint of the \`${d.from_variant}\` variant with vLLM's defaults. It was derived from the ${d.owner || d.source} recipe, which covers other hardware, and hasn't been verified on this hardware.`,
+    "",
+  ];
+}
+
 export function selectionMarkdown(recipe, resolved, { strategies, taxonomy, urls }) {
+  if (resolved.error) {
+    const { code, message, hardware, supported_variants } = resolved.error;
+    return [
+      `# ${recipe.hf_id} — unsupported selection`, "",
+      `    ${code}: ${message.replace(/\s+/g, " ")}`, "",
+      ...(supported_variants.length ? [`Supported variants on \`${hardware}\`: ${supported_variants.map((v) => `\`${v}\``).join(", ")}.`, ""] : []),
+      `[Choose a different configuration](${urls.page})`, "",
+    ].join("\n");
+  }
   const { rendering, options, selection } = resolved;
   const pool = rendering?.pd_launch || rendering?.single_engine_pool;
   const poolSetupUrl = pool?.setup_url || taxonomy.kv_offload?.[rendering?.kv_offload]?.docs_url;
@@ -385,6 +408,8 @@ export function selectionMarkdown(recipe, resolved, { strategies, taxonomy, urls
     "",
     recipe.meta?.description ? `> ${recipe.meta.description.replace(/\s+/g, " ").trim()}` : null,
     recipe.meta?.description ? "" : null,
+    ...coverageLines(recipe, taxonomy),
+    ...derivedLines(recipe, resolved),
     `Configuration: ${configLine(recipe, resolved, strategies)}`,
     "",
     ...(selection.adjusted?.length ? [
@@ -401,7 +426,9 @@ export function selectionMarkdown(recipe, resolved, { strategies, taxonomy, urls
     "",
     "## Other configurations",
     "",
-    `Change the query string (the same parameters as the page URL) and fetch this URL again. Unknown or incompatible values fall back to the recipe default, so check the Configuration line.`,
+    recipe.meta?.supported_variants?.[selection.hardware]
+      ? "Use a listed variant for this hardware. An unsupported variant or a preset that excludes the requested hardware or variant returns HTTP 422."
+      : `Change the query string (the same parameters as the page URL) and fetch this URL again. Unknown or incompatible values fall back to the recipe default, so check the Configuration line.`,
     "",
     `- \`hardware\`: ${options.hardware.map((h) => `\`${h}\``).join(", ")}`,
     `- \`variant\`: ${options.variants.map((v) => `\`${v}\``).join(", ")}`,

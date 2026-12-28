@@ -1,7 +1,7 @@
 import { Suspense } from "react";
 import Link from "next/link";
 import { notFound, redirect } from "next/navigation";
-import { getAllRecipes, getAllRoutablePairs, findVariantRedirect, getRecipeByHfId } from "@/lib/recipes";
+import { checkpointVariantKey, getAllRecipes, getAllRoutablePairs, findVariantRedirect, getRecipeByHfId } from "@/lib/recipes";
 import { omniOutputs, recipeHref, toBuilderRecipe } from "@/lib/recipe-utils";
 import { siteUrl } from "@/lib/site-url";
 import { changeUrl, recipeChanges } from "@/lib/changelog";
@@ -13,10 +13,11 @@ import { CommandBuilder } from "@/components/recipes/CommandBuilder";
 import { CommandFallback } from "@/components/recipes/CommandFallback";
 import { CopyPage } from "@/components/recipes/CopyPage";
 import { resolveSelection } from "@/lib/recipe-render";
-import { vllmVersionLink } from "@/lib/command-synthesis";
+import { presetVariantKey, vllmVersionLink } from "@/lib/command-synthesis";
 import { GuideLinks } from "@/components/recipes/GuideLinks";
 import { ReferenceTabs } from "@/components/recipes/ConfigSections";
 import { whenLabels } from "@/lib/recipe-context";
+import { presetLinkQuery } from "@/lib/selection-params";
 import { DeployDialog } from "@/components/recipes/DeployDialog";
 import { HuggingFaceIcon } from "@/components/icons/PlatformLogos";
 import { OmniMark } from "@/components/icons/OmniMark";
@@ -26,7 +27,8 @@ import { SHELL_LANGS } from "@/lib/shell-highlight";
 import Markdown from "react-markdown";
 import { guideRehypePluginsFor, guideRemarkPlugins } from "@/lib/guide-markdown";
 import { Badge } from "@/components/ui/badge";
-import { Cpu, Layers, Pencil, Bug, ExternalLink, Link2 } from "lucide-react";
+import { Cpu, Layers, Pencil, Bug, ExternalLink, Link2, Info } from "lucide-react";
+import { brandsLabel, recipeCoverage, recipeDerivation } from "@/lib/recipe-coverage";
 import {
   buildBreadcrumbLd,
   buildSoftwareApplicationLd,
@@ -129,6 +131,21 @@ export default async function RecipePage({ params, searchParams }) {
   const recipe = getRecipeByHfId(org, repo);
   if (!recipe) {
     const v = findVariantRedirect(org, repo);
+    if (v?.parent.meta.supported_variants) {
+      // Keep both the checkpoint identity (even "default") and the hardware
+      // the reader requested. Dropping either can select a sibling variant.
+      const query = new URLSearchParams(await searchParams);
+      const modelId = v.parent.variants[v.variantKey].model_id;
+      const key = checkpointVariantKey(v.parent, modelId, query, loadTaxonomy().hardware_profiles);
+      if (!key) return (
+        <main className="py-6 space-y-3">
+          <p role="alert">Variant “{query.get("variant")}” does not identify checkpoint {modelId}.</p>
+          <Link className="underline" href={`/${modelId}`}>Open {modelId}</Link>
+        </main>
+      );
+      query.set("variant", key);
+      redirect(`/${v.parent.hf_id}?${query}`);
+    }
     // `?variant=default` is redundant — the builder already opens on the
     // default variant, so a default-variant checkpoint lands on a clean URL.
     if (v) {
@@ -158,7 +175,10 @@ export default async function RecipePage({ params, searchParams }) {
     key, label: p.label, hardware: p.hardware, strategy: p.strategy || null, workload: p.workload || null,
     description: p.description || null, default: !!p.default, source: p.source || null,
     variants: (p.variants || []).map((v) => recipe.variants?.[v]?.label || recipe.variants?.[v]?.precision?.toUpperCase() || v),
-    variantKeys: p.variants || [],
+    // The no-JS / new-tab "Use this preset" link, from the full preset.
+    linkQuery: recipe.meta.supported_variants?.[p.hardware]
+      && !presetVariantKey(recipe, p, taxonomy.hardware_profiles[p.hardware], p.hardware)
+      ? null : presetLinkQuery(key, p),
     points: Object.entries(p.points || {}).map(([k, pt]) => ({ key: k, label: pt.label, concurrency: pt.concurrency ?? null })),
     image: typeof p.image === "string" ? { vllm: p.image } : (p.image || null),
     runbook: p.runbook ? <GuideMarkdown prefix={`preset-${key}-`}>{p.runbook}</GuideMarkdown> : null,
@@ -206,6 +226,8 @@ export default async function RecipePage({ params, searchParams }) {
     .map((s) => allRecipes.find((r) => r.hf_id === s || r.meta.slug === s))
     .filter(Boolean);
   const changes = recipeChanges(recipe.hf_id);
+  const coverage = recipeCoverage(recipe, taxonomy);
+  const derivation = recipeDerivation(recipe);
 
   // JSON-LD @graph: TechArticle is the spec'd primary type (PROD-8), but
   // SoftwareApplication carries useful schema (softwareRequirements, sameAs
@@ -260,7 +282,7 @@ export default async function RecipePage({ params, searchParams }) {
               </a>
             </div>
           </div>
-          <CopyPage hfId={recipe.hf_id} labels={copyPageLabels} />
+          <CopyPage hfId={recipe.hf_id} labels={copyPageLabels} requireSelection={!!recipe.meta.supported_variants} />
         </div>
 
         {/* Tags — single row, no duplication */}
@@ -311,11 +333,65 @@ export default async function RecipePage({ params, searchParams }) {
             </Badge>
           ))}
         </div>
+
+        {derivation && (
+          <div className="mt-3 rounded-lg border border-border bg-muted/40 px-3 py-2 text-xs leading-relaxed text-muted-foreground flex items-start gap-2">
+            <Info size={13} className="mt-0.5 shrink-0" />
+            <div className="space-y-1">
+              <p>
+                {brandsLabel(derivation.brands)} commands use the <span className="font-medium text-foreground">generic</span> variant:
+                the same checkpoint with vLLM&apos;s defaults, derived from this recipe
+                {derivation.owner && <>, which{" "}
+                  <a href={`https://github.com/${derivation.owner}`} target="_blank" rel="noopener noreferrer" className="text-vllm-blue hover:underline">{derivation.owner}</a>{" "}
+                  maintains for its own hardware</>}. They haven&apos;t been verified on {brandsLabel(derivation.brands)} hardware.
+              </p>
+              <p>
+                <a href={derivation.contribute_url} target="_blank" rel="noopener noreferrer" className="text-vllm-blue hover:underline">
+                  Contribute a verified {brandsLabel(derivation.brands)} recipe
+                </a>
+              </p>
+            </div>
+          </div>
+        )}
+
+        {/* A recipe whose variants list only some brands' hardware: say so,
+            or its greyed pills read as "this model doesn't run there". */}
+        {coverage && (
+          <div className="mt-3 rounded-lg border border-border bg-muted/40 px-3 py-2 text-xs leading-relaxed text-muted-foreground flex items-start gap-2">
+            <Info size={13} className="mt-0.5 shrink-0" />
+            <div className="space-y-1">
+              <p>
+                This recipe covers only {brandsLabel(coverage.brands)} hardware
+                {coverage.owner && <> and is maintained in{" "}
+                  <a href={`https://github.com/${coverage.owner}`} target="_blank" rel="noopener noreferrer" className="text-vllm-blue hover:underline">{coverage.owner}</a></>}.
+                {" "}It has no {brandsLabel(coverage.missing_brands)} configuration, so it doesn&apos;t say whether vLLM runs the model there.
+              </p>
+              <p className="flex flex-wrap gap-x-3 gap-y-1">
+                {related.length > 0 && (
+                  <span>
+                    Related:{" "}
+                    {related.map((r, i) => (
+                      <span key={r.hf_id}>
+                        {i > 0 && " · "}
+                        <Link href={recipeHref(r)} className="text-vllm-blue hover:underline">{r.meta.title}</Link>
+                      </span>
+                    ))}
+                  </span>
+                )}
+                <a href={coverage.contribute_url} target="_blank" rel="noopener noreferrer" className="text-vllm-blue hover:underline">
+                  Contribute {brandsLabel(coverage.missing_brands)} support
+                </a>
+              </p>
+            </div>
+          </div>
+        )}
       </header>
 
       {/* ── Command Builder ── */}
       <section id="recipe-builder" className="mb-10 scroll-mt-20">
-        <Suspense fallback={<CommandFallback hfId={recipe.hf_id} summary={fallbackSummary} rendering={fallback.rendering} />}>
+        <Suspense fallback={recipe.meta.supported_variants
+          ? <CommandFallback hfId={recipe.hf_id} />
+          : <CommandFallback hfId={recipe.hf_id} summary={fallbackSummary} rendering={fallback.rendering} />}>
           <CommandBuilder recipe={toBuilderRecipe(recipe)} strategies={strategies} taxonomy={taxonomy} contextNotes={notes} />
         </Suspense>
       </section>

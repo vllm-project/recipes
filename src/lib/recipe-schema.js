@@ -9,13 +9,15 @@
 // the build script's validators. SCHEMA.md documents every field.
 
 import { CLIENT_ENDPOINT_PATTERN, CLIENT_RESERVED_BENCHMARK_ARG_PATTERN } from "./recipe-clients.js";
-import { supportsAscendUb } from "./command-synthesis.js";
+import { ASCEND_DOCKER_PATH, supportsAscendUb } from "./ascend-docker.js";
 
 const strings = { type: "array", items: { type: "string" } };
 const envValue = { type: ["string", "number", "boolean"] };
+const envName = { type: "string", pattern: "^[A-Za-z_][A-Za-z0-9_]*$" };
+const removeEnv = { type: "array", items: envName };
 const envMap = {
   type: "object",
-  propertyNames: { pattern: "^[A-Za-z_][A-Za-z0-9_]*$" },
+  propertyNames: envName,
   additionalProperties: envValue,
 };
 const date = { type: "string", pattern: "^\\d{4}-\\d{2}-\\d{2}$" };
@@ -68,7 +70,12 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
   const dcpSizes = { type: "array", items: { type: "integer", minimum: 2 }, uniqueItems: true };
   const intOrHwMap = { anyOf: [{ type: "integer", minimum: 1 }, keyed(hwKey, { type: "integer", minimum: 1 })] };
   const argsEnv = obj({ args: strings, env: envMap });
-  const extraArgsEnv = (more = {}) => obj({ extra_args: strings, extra_env: envMap, ...more });
+  const extraArgsEnv = (more = {}) => obj({ extra_args: strings, extra_env: envMap, remove_env: removeEnv, ...more });
+  // Hardware-scoped removals target one of the taxonomy's Huawei profiles.
+  const removeEnvOverrides = {
+    properties: Object.fromEntries(profileIds.filter((id) => profiles[id].brand === "Huawei").map((id) => [id, true])),
+    additionalProperties: { properties: { remove_env: false } },
+  };
 
   const mode = obj({
     label: { type: "string" },
@@ -101,10 +108,20 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
   const installTab = { anyOf: [{ type: "boolean" }, { type: "null" }, obj({ command: { type: "string" }, note: { type: "string" } })] };
   const install = obj({ pip: installTab, docker: installTab });
 
-  // Docker IPC opt-in is read from an exact NPU profile of the selected variant.
-  const npuIpcOverrides = {
+  const dockerPaths = {
+    type: "array", minItems: 1, uniqueItems: true,
+    items: { type: "string", pattern: ASCEND_DOCKER_PATH.source },
+  };
+  const npuDocker = {
+    docker_ipc: { const: "host" },
+    docker_devices: dockerPaths,
+    docker_volumes: dockerPaths,
+    docker_pd_volumes: dockerPaths,
+    docker_memlock: { const: "unlimited" },
+  };
+  const npuDockerOverrides = {
     properties: Object.fromEntries(profileIds.filter((id) => profiles[id].generation === "npu").map((id) => [id, true])),
-    additionalProperties: { properties: { docker_ipc: false } },
+    additionalProperties: { properties: Object.fromEntries(Object.keys(npuDocker).map((key) => [key, false])) },
   };
   const ubOverrides = {
     properties: Object.fromEntries(profileIds.filter(supportsAscendUb).map((id) => [id, true])),
@@ -132,6 +149,7 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
     supported_frontends: { type: "array", items: { enum: frontends } },
     extra_args: strings,
     extra_env: envMap,
+    remove_env: removeEnv,
     docker_image: { type: "string" },
     min_vllm_version: { type: "string" },
     nightly_required: { type: "boolean" },
@@ -146,7 +164,7 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
         ...extraArgsEnv({
           vram_minimum_gb: { type: "number", minimum: 0 },
           docker_image: { type: "string" },
-          docker_ipc: { const: "host" },
+          ...npuDocker,
           docker_ub: { const: true },
           docker_shm_size: { type: "string", pattern: "^[0-9]+(?:\\.[0-9]+)?[bkmgBKMG]?$" },
           docker_serve_command: { type: "string" },
@@ -170,7 +188,7 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
         },
         then: { required: ["docker_image"], properties: { docker_image: { minLength: 1 } } },
       }),
-      allOf: [npuIpcOverrides, exactOnlyOverrides, ubOverrides],
+      allOf: [npuDockerOverrides, exactOnlyOverrides, ubOverrides, removeEnvOverrides],
     },
   }, { required: ["precision", "vram_minimum_gb"] });
 
@@ -187,9 +205,10 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
     pcp: intOrHwMap,
     vllm_args: strings,
     env: envMap,
+    remove_env: removeEnv,
     parallel_flag: { type: "string" },
     // Read only for the selected GPU's own id (presets mount here too).
-    hardware_overrides: keyed(gpuId, extraArgsEnv()),
+    hardware_overrides: { ...keyed(gpuId, extraArgsEnv()), allOf: [removeEnvOverrides] },
   });
 
   const strategyOverride = obj({
@@ -197,8 +216,9 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
     extra_args: strings,
     extra_env: envMap,
     env: envMap,
+    remove_env: removeEnv,
     vllm_args: strings,
-    hardware_overrides: keyed(hwKey, extraArgsEnv()),
+    hardware_overrides: { ...keyed(hwKey, extraArgsEnv()), allOf: [removeEnvOverrides] },
     prefill: pdRole,
     decode: pdRole,
     router: obj({ intra_node_data_parallel_size: { type: "integer", minimum: 1 } }),
@@ -250,7 +270,15 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
         performance_headline: { type: "string" },
         related_recipes: strings,
         default_hardware: gpuId,
+        // Overlay-owned recipes only: false = no generic NVIDIA/AMD variants (derive-hardware.js).
+        generic_variants: { type: "boolean" },
         default_variant: keyed(hwKey, { type: "string" }),
+        supported_variants: {
+          ...keyed(gpuId, {
+            type: "array", minItems: 1, uniqueItems: true, items: { type: "string", minLength: 1 },
+          }, "Limit each listed hardware profile to these variant keys. Omitted profiles keep their usual eligibility rules."),
+          minProperties: 1,
+        },
         hardware: keyed(gpuId, status, "verified = tested end-to-end; supported = declared (lists a restricted profile) without a verified claim; unsupported = confirmed blocker today"),
         platforms: { type: "array", items: { anyOf: [{ type: "string" }, obj({ id: { type: "string" }, install: { type: "string" }, url: { type: "string" }, blurb: { type: "string" }, script: { type: "string" } }, { required: ["id"] })] } },
       }, { required: ["title", "provider", "description", "date_updated", "tasks"] }),
@@ -324,7 +352,7 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
       kv_cache_strategy_hardware: keyed({ enum: kvStores }, keyed(gpuId, { const: "unsupported" })),
       kv_offload_support: keyed({ enum: kvOffload }, status),
       strategy_hardware: keyed(strategyId, keyed(hwKey, { enum: ["supported", "unsupported"] })),
-      hardware_overrides: keyed(hwKey, extraArgsEnv({ install_note: { type: "string" } })),
+      hardware_overrides: { ...keyed(hwKey, extraArgsEnv({ install_note: { type: "string" } })), allOf: [removeEnvOverrides] },
       // looked up by exact profile id
       hardware_notes: keyed(gpuId, obj({ title: { type: "string" }, body: { type: "string" }, link: obj({ href: { type: "string" }, label: { type: "string" } }) }, { required: ["body"] })),
       strategy_overrides: {
@@ -337,7 +365,7 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
       // optionally one strategy. Keys are lowercase ids; `baseline` is reserved.
       presets: (() => {
         const jsonArgs = keyed({ pattern: "^--" }, { type: "object" }, "edits to JSON-valued flags: keys to set, null deletes");
-        const delta = { args: strings, env: envMap, remove_args: { type: "array", items: { type: "string", pattern: "^--" } }, json_args: jsonArgs };
+        const delta = { args: strings, env: envMap, remove_env: removeEnv, remove_args: { type: "array", items: { type: "string", pattern: "^--" } }, json_args: jsonArgs };
         const id = { type: "string", pattern: "^[a-z][a-z0-9_]*$" };
         const ids = { type: "array", minItems: 1, uniqueItems: true, items: id };
         const port = { type: "integer", minimum: 1, maximum: 65535 };

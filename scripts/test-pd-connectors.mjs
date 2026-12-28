@@ -927,7 +927,7 @@ test("dedicated instances repeat the role's ordered devices and UB mounts on eac
         assert.equal(node.env.ASCEND_RT_VISIBLE_DEVICES, ids.join(","));
         assert.deepEqual(node.docker_argv.filter(arg => /^\/dev\/davinci\d+$/.test(arg)), ids.map(id => `/dev/davinci${id}`));
         assert.deepEqual([...node.docker_command.matchAll(/--device \/dev\/davinci(\d+)\b/g)].map(match => Number(match[1])), ids);
-        for (const resource of ["/dev/uburma", "/etc/hixlep:/etc/hixlep:ro"]) {
+        for (const resource of ["/dev/uburma", "/etc/hixlep:/etc/hixlep:ro", "memlock=-1:-1"]) {
           assert.ok(node.docker_argv.includes(resource));
           assert.ok(node.docker_command.includes(resource));
         }
@@ -1080,6 +1080,27 @@ test("PD query selection selects one launch and publishes all instance launches 
     }
   }
   assert.deepEqual(first.router.argv, resolved.rendering.router.argv);
+});
+
+test("remove_env affects every node of just the selected PD instance and respects role topology", () => {
+  const fixture = instanceRecipe(2, 2);
+  const preset = fixture.presets.ascend_pd;
+  preset.env = { ...preset.env, HCCL_CONNECT_TIMEOUT: "600" };
+  const instance = preset.roles.prefill.instances[1];
+  instance.remove_env = ["HCCL_CONNECT_TIMEOUT"];
+  const result = renderAscendPreset(fixture);
+  for (const node of result.prefill.instances[1].node_commands) {
+    assert.ok(!Object.hasOwn(node.env, "HCCL_CONNECT_TIMEOUT"));
+    assert.ok(!node.docker_argv.includes("HCCL_CONNECT_TIMEOUT=600"));
+    assert.equal(node.env.HCCL_BUFFSIZE, "256");
+  }
+  for (const sibling of [result.prefill.instances[0], ...result.decode.instances]) {
+    for (const node of sibling.node_commands) assert.equal(node.env.HCCL_CONNECT_TIMEOUT, "600");
+  }
+  for (const key of ["HCCL_IF_IP", "ASCEND_RT_VISIBLE_DEVICES", "VLLM_DP_RANK"]) {
+    instance.remove_env = [key];
+    assert.throws(() => renderAscendPreset(fixture), /prefill\.instances\[1\].*remove_env.*role topology/);
+  }
 });
 
 test("strict rendering validates an unselected instance against its role topology", () => {
