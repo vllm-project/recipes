@@ -36,6 +36,25 @@ const strategies = Object.fromEntries(
 );
 const IMAGE = "vllm/vllm-openai:cu134-nightly";
 
+test("D-series and MTT S5000 nodes require explicit recipe support", () => {
+  for (const [id, vram] of [["intel_d_series_8x", 1280], ["mtt_s5000_8x", 640]]) {
+    const hw = profiles[id];
+    assert.equal(hw.gpu_count, 8);
+    assert.equal(hw.vram_gb, vram);
+    const r = {
+      meta: { tasks: ["omni"], hardware: {} },
+      model: { model_id: "org/video", base_args: [] },
+      omni: { tasks: ["t2v"] },
+      variants: { default: { precision: "bf16", vram_minimum_gb: 1 } },
+    };
+    const query = new URLSearchParams({ hardware: id });
+    const select = () => resolveSelection(r, query, strategies, taxonomy);
+    assert.ok(!select().options.hardware.includes(id));
+    r.meta.hardware[id] = "supported";
+    assert.equal(select().selection.hardware, id);
+  }
+});
+
 test("single RTX 4090 is opt-in and selects an offloaded variant that fits", () => {
   const hw = profiles.rtx_4090;
   assert.equal(hw.gpu_count, 1);
@@ -656,6 +675,7 @@ test("every hardware profile has the expected accelerator unit", () => {
     hcu: "HCU",
     hopper: "GPU",
     metal: "GPU",
+    musa: "GPU",
     npu: "NPU",
     ppu: "PPU",
     rubin: "GPU",

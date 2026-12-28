@@ -414,7 +414,7 @@ hardware_profiles:
     multi_node: false
     restricted: true
 
-  # ── Intel Arc Pro XPU ──
+  # ── Intel XPU ──
   # `restricted: true` keeps it out of the picker unless a recipe explicitly
   # lists it in `meta.hardware` — XPU support ships in the separate
   # `vllm/vllm-openai-xpu` image and is only declared on validated recipes.
@@ -435,6 +435,27 @@ hardware_profiles:
     description: "Intel Arc Pro B70 32 GB · 4-card node · vLLM XPU backend"
     gpu_count: 4
     vram_gb: 128
+    multi_node: false
+    restricted: true
+
+  intel_d_series_8x:
+    brand: Intel
+    generation: xpu
+    display_name: "Intel GPU D-series 8x"
+    description: "Intel GPU D-series · 8× 160 GB · vLLM XPU backend"
+    gpu_count: 8
+    vram_gb: 1280
+    multi_node: false
+    restricted: true
+
+  # ── Moore Threads MUSA ──
+  mtt_s5000_8x:
+    brand: Moore Threads
+    generation: musa
+    display_name: "MTT S5000 8x"
+    description: "Moore Threads MTT S5000 · 8× 80 GB · MUSA backend"
+    gpu_count: 8
+    vram_gb: 640
     multi_node: false
     restricted: true
 
