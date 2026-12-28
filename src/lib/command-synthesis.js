@@ -495,6 +495,37 @@ export function nodeCountForStrategyPick(recipe, strategies, strategy, nodeCount
 }
 
 /**
+ * Reconcile the builder's node count when switching hardware or variant.
+ * Bumps 1 -> multiNodeFloor when the new (hardware, variant) pair cannot run
+ * single-node; unbumps >1 -> 1 when the target hardware cannot scale, is XPU,
+ * offers no multi-node strategy, or fits single-node on a recipe whose default
+ * is single-node. Returns `null` when the current `nodeCount` can stand.
+ */
+export function nodeCountForSelectionChange(
+  recipe,
+  strategies,
+  hwProfile,
+  variant,
+  hwId,
+  nodeCount,
+  { supportsMultiNode = true, strategyOverride = "" } = {},
+) {
+  const scalable = isHardwareScalable(hwProfile);
+  const fitsSingle = !needsMultiNode(recipe, strategies, hwProfile, variant, hwId);
+  const recipeDefaultsSingleNode =
+    typeof recipe.default_strategy === "string" && recipe.default_strategy.startsWith("single_node_");
+  if (nodeCount === 1 && supportsMultiNode && scalable && !fitsSingle && hwProfile?.generation !== "xpu") {
+    return multiNodeFloor(recipe, strategies, hwProfile, hwId, strategyOverride);
+  }
+  if (nodeCount > 1 && (!scalable || hwProfile?.generation === "xpu"
+    || (fitsSingle && recipeDefaultsSingleNode)
+    || multiNodeUnavailable(recipe, strategies, hwProfile, variant, hwId))) {
+    return 1;
+  }
+  return null;
+}
+
+/**
  * The node count a multi-node selection opens on: the `strategy_min_gpus` floor
  * of the strategy it will actually run — `requested` (from the URL, saved state
  * or the Strategy row) when it can run multi-node here, else the recommendation
