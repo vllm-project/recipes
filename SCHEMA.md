@@ -1429,7 +1429,9 @@ The object has exactly three required fields:
   `vllm bench serve`. The renderer supplies `--model`, `--host`, `--port`,
   `--endpoint`, `--backend` and `--dataset-name`. Do not repeat them in `args`
   (including `--flag=value` spellings); `--base-url` and dataset-name aliases
-  are reserved too. No arbitrary benchmark executable is accepted.
+  are reserved too. Set `--served-model-name` on the server, never in benchmark
+  `args`, so the verification request and benchmark use the same model name.
+  No arbitrary benchmark executable is accepted.
 
 The builder, static JSON renderings and query-based JSON/Markdown share one
 client renderer. Opt-in JSON renderings add
