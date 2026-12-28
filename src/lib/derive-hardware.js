@@ -13,6 +13,7 @@
 // build by rendering the in-scope hardware before and after; the assembler
 // keeps the original recipe when anything differs.
 
+import { AscendMountConflictError } from "./ascend-docker.js";
 import { computeDockerMeta, defaultDockerImages } from "./command-synthesis.js";
 import { buildVariantRendering, resolveSelection, synthesizeInstall } from "./recipe-render.js";
 import { brandsLabel } from "./recipe-coverage.js";
@@ -136,10 +137,16 @@ export function derivationChanges(before, after, hfId, { brands, taxonomy, strat
   const b = { ...after, hf_id: hfId };
   const changes = [];
   const same = (label, f) => {
-    let x; let y;
-    try { x = JSON.stringify(f(a)); } catch (e) { x = `error: ${e.message}`; }
-    try { y = JSON.stringify(f(b)); } catch (e) { y = `error: ${e.message}`; }
-    if (x !== y) changes.push(label);
+    const serialize = (recipe) => {
+      try {
+        return JSON.stringify(f(recipe));
+      } catch (e) {
+        if (e instanceof AscendMountConflictError)
+          throw new AscendMountConflictError(`${hfId} (${label}): ${e.message}`, { cause: e });
+        return `error: ${e.message}`;
+      }
+    };
+    if (serialize(a) !== serialize(b)) changes.push(label);
   };
   for (const [id, p] of Object.entries(profiles)) {
     if (!scope.has(p.brand) || (p.restricted && !(id in declared))) continue;

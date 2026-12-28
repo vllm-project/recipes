@@ -927,7 +927,7 @@ test("dedicated instances repeat the role's ordered devices and UB mounts on eac
         assert.equal(node.env.ASCEND_RT_VISIBLE_DEVICES, ids.join(","));
         assert.deepEqual(node.docker_argv.filter(arg => /^\/dev\/davinci\d+$/.test(arg)), ids.map(id => `/dev/davinci${id}`));
         assert.deepEqual([...node.docker_command.matchAll(/--device \/dev\/davinci(\d+)\b/g)].map(match => Number(match[1])), ids);
-        for (const resource of ["/dev/uburma", "/etc/hixlep:/etc/hixlep:ro"]) {
+        for (const resource of ["/dev/uburma", "/etc/hixlep:/etc/hixlep:ro", "memlock=-1:-1"]) {
           assert.ok(node.docker_argv.includes(resource));
           assert.ok(node.docker_command.includes(resource));
         }

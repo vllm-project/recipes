@@ -23,25 +23,59 @@ function fixture() {
   return { recipe, query };
 }
 
-test("normal static API build publishes the same PD and single-engine launches as the page", (t) => {
+function buildApi(t, recipe) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "recipes-pool-api-"));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const root = path.resolve(import.meta.dirname, "..");
   const content = path.join(tmp, "content");
   const output = path.join(tmp, "public");
-  const { recipe, query } = fixture();
-  const file = path.join(content, "models", recipe.hf_id + ".yaml");
+  const { hf_id, ...source } = recipe;
+  const file = path.join(content, "models", hf_id + ".yaml");
   fs.mkdirSync(path.dirname(file), { recursive: true });
   for (const name of ["taxonomy.yaml", "platforms.yaml", "strategies", "kv_store"]) {
     fs.cpSync(path.join(root, name), path.join(content, name), { recursive: true });
   }
-  const { hf_id, ...source } = recipe;
   fs.writeFileSync(file, yaml.dump(source, { noRefs: true }));
   const run = spawnSync(process.execPath, ["scripts/build-recipes-api.mjs"], { cwd: root, encoding: "utf8",
     env: { ...process.env, RECIPES_CONTENT_DIR: content, RECIPES_PUBLIC_DIR: output } });
   assert.ifError(run.error);
+  return { run, output };
+}
+
+test("the static API build rejects Ascend mount conflicts in recommended and alternative PD commands without presets", (t) => {
+  for (const [compatible, overrides, conflict] of [
+    [["pd_cluster"], { docker_volumes: ["/root/.cache/huggingface"] }, /conflicting mounts.*model cache/],
+    [["single_node_tp", "pd_cluster"], { docker_volumes: ["/var/log/npu"], docker_pd_volumes: ["/usr/slog"] }, /conflicting .*mounts for \/usr\/slog/i],
+  ]) {
+    const recipe = poolRecipe();
+    delete recipe.presets;
+    recipe.compatible_strategies = compatible;
+    recipe.variants.default.hardware_overrides = { ascend_950dt: overrides };
+    const { run } = buildApi(t, recipe);
+    assert.equal(run.status, 1, run.stderr + run.stdout);
+    assert.match(run.stderr, /test\/Ascend-PD.*default.*ascend_950dt.*pd_cluster/);
+    assert.match(run.stderr, conflict);
+    assert.doesNotMatch(run.stderr, /command synthesis failed/);
+  }
+});
+
+test("unavailable PD layouts still warn outside strict preset builds", (t) => {
+  const recipe = poolRecipe();
+  const preset = recipe.presets.pd;
+  preset.roles.decode.processes[0].devices = preset.roles.prefill.processes[0].devices;
+  const render = (strict) => renderCommand(recipe, "default", "pd_cluster", preset.hardware, 1, [], strategies, taxonomy,
+    null, backend, "pd", null, strict);
+  const warn = t.mock.method(console, "warn", () => {});
+  assert.equal(render(false), null);
+  assert.match(warn.mock.calls[0].arguments[0], /command synthesis failed.*decode.*conflicts with prefill/);
+  assert.throws(() => render(true), /Invalid preset pd.*decode.*conflicts with prefill/);
+});
+
+test("normal static API build publishes the same PD and single-engine launches as the page", (t) => {
+  const { recipe, query } = fixture();
+  const { run, output } = buildApi(t, recipe);
   assert.equal(run.status, 0, run.stderr + run.stdout);
-  const published = (preset) => JSON.parse(fs.readFileSync(path.join(output, hf_id, "presets", preset + ".json"), "utf8"));
+  const published = (preset) => JSON.parse(fs.readFileSync(path.join(output, recipe.hf_id, "presets", preset + ".json"), "utf8"));
 
   const resolved = resolveSelection(recipe, query, strategies, taxonomy);
   const { selection, rendering } = resolved;
@@ -52,7 +86,7 @@ test("normal static API build publishes the same PD and single-engine launches a
   for (const role of ["prefill", "decode"]) assert.deepEqual(point[role].node_commands, rendering[role].node_commands);
   assert.deepEqual(point.router.argv, rendering.router.argv);
   assert.deepEqual(point.pd_launch, rendering.pd_launch);
-  const page = "https://recipes.vllm.ai/" + hf_id;
+  const page = "https://recipes.vllm.ai/" + recipe.hf_id;
   const md = selectionMarkdown(recipe, resolved, { taxonomy, strategies, urls: { page, json: page + ".json" } });
   assert.ok(md.includes(`[Pool setup guide](<${rendering.pd_launch.setup_url}>)`));
   const serve = md.split("## Serve\n")[1].split("\n## ")[0];

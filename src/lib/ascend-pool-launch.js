@@ -1,5 +1,5 @@
 import { layerwisePush, poolConnector, reservePoolConnector } from "./ascend-pool-connectors.js";
-import { ascendDeviceNodes, ascendDockerFlags, ascendHostMounts } from "./ascend-docker.js";
+import { ascendDeviceNodes, ascendDockerFlags, ascendHostMounts, ascendMountTable } from "./ascend-docker.js";
 import { isEnvPassthrough } from "./env-format.js";
 import { applyEnvLayer } from "./recipe-env.js";
 import { createMemcacheConfig, memoryConfigCheck, newDramCheck, checkMemcacheEndpoints } from "./ascend-memcache-config.js";
@@ -330,24 +330,12 @@ function poolConfigCommand(entry, body, vars, path, pathVariable, storage, defau
   ].join("\n");
 }
 
-// Docker requires a unique container destination across all bind mounts.
-function poolContainerVolumes(host, { cacheMount, ascendUb }) {
-  const mounts = new Map();
-  function add(volume, origin) {
-    // Keep shell variable references together, including ${VAR:-} defaults.
-    const parts = volume.match(/(?:\$\{[^}]*\}|[^:])+/g);
-    const [source, destination = source, mode = "rw"] = parts;
-    const key = destination.replace(/\/+$/, "") || "/";
-    const options = mode.split(",").sort().join(",");
-    const prior = mounts.get(key);
-    if (prior && (prior.source !== source || prior.options !== options))
-      fail(`container on ${host.host}: conflicting mounts for ${destination}: ${prior.origin} (${prior.volume}) and ${origin} (${volume})`);
-    if (!prior) mounts.set(key, { source, options, origin, volume });
-  }
-  for (const volume of ascendHostMounts(ascendUb)) add(volume, "hardware");
+function poolContainerVolumes(host, meta) {
+  const { add, volumes } = ascendMountTable(`pd_launch: container on ${host.host}`);
+  for (const volume of ascendHostMounts(meta)) add(volume, "hardware");
   for (const volume of host.volumes || []) add(volume, "pool preset");
-  add(cacheMount || "~/.cache/huggingface:/root/.cache/huggingface", "model cache");
-  return Array.from(mounts.values(), ({ volume }) => "-v " + volume);
+  add(meta.cacheMount || "~/.cache/huggingface:/root/.cache/huggingface", "model cache");
+  return volumes().map((volume) => "-v " + volume);
 }
 
 // `docker run` for one pool host. The image and NPU flags come from the page's
@@ -355,11 +343,10 @@ function poolContainerVolumes(host, { cacheMount, ascendUb }) {
 export function poolContainerCommand(host, meta) {
   if (!meta?.image || !meta.isNpu) return null;
   const hostIpc = host.ipc === "host" || (!host.shm_size && meta.ipc === "host");
-  const { npuDeviceCount, ascendUb, npuDeviceIds } = meta;
-  const hardwareDevices = new Set(ascendDeviceNodes(npuDeviceCount, ascendUb, npuDeviceIds));
+  const hardwareDevices = new Set(ascendDeviceNodes(meta));
   const flags = [
-    ascendDockerFlags(npuDeviceCount, ascendUb, npuDeviceIds, []),
-    "--privileged --net=host",
+    ascendDockerFlags(meta, []),
+    "--net=host",
     hostIpc ? "--ipc=host" : "--shm-size=" + (host.shm_size || meta.shmSize || "16g"),
     ...(host.devices || []).filter((device) => !hardwareDevices.has(device)).map((device) => "--device " + device),
     ...poolContainerVolumes(host, meta),
@@ -373,6 +360,8 @@ export function poolContainerCommand(host, meta) {
     "export IMAGE=" + quote(meta.image),
     'export NAME="' + (host.name || "vllm-ascend-pool") + '"',
     ...(host.host_prep ? [host.host_prep, ""] : []),
+    "# Check that all host devices exist and each mount source is the expected file or directory.",
+    "# Docker -v can create a directory for a missing host path.",
     'docker run -it --name "$NAME" \\',
     ...flags.map((flag) => "  " + flag + " \\"),
     '  "$IMAGE" bash',

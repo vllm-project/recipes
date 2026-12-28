@@ -1,4 +1,4 @@
-import { ascendDockerArgv, ascendDockerFlags, supportsAscendUb } from "./ascend-docker.js";
+import { ascendDockerArgv, ascendDockerFlags, ascendDockerOptions, ascendWorkerMounts } from "./ascend-docker.js";
 import { reserveTransferPorts } from "./transfer-ports.js";
 import { resolveInstanceTopology, supportsDcpSize, validateInstanceDeviceIds, validateInstanceDeviceMask } from "./instance-topology.js";
 import { poolProcessFlags, poolRoleMeta, renderAscendPoolLaunch, renderSingleEnginePool, singleEnginePoolConnector, validateSingleEnginePool, verifyPoolProcessFlags } from "./ascend-pool-launch.js";
@@ -1672,7 +1672,6 @@ export function computeDockerMeta(recipe, variant, hwProfile, hwId = null, taxon
   const isPpu = hwProfile?.generation === "ppu";
   const isHcu = hwProfile?.brand === "Hygon";
   const isApple = hwProfile?.brand === "Apple";
-  const npuDeviceCount = isNpu ? hwProfile?.gpu_count ?? 1 : 0;
   // Ascend deliberately has no `brandKey` of its own: vLLM publishes no NPU
   // image, so every Ascend recipe pins one through `hardware_overrides`, which
   // the hardware image selection resolves before the brand defaults are consulted.
@@ -1680,7 +1679,10 @@ export function computeDockerMeta(recipe, variant, hwProfile, hwId = null, taxon
   // Exact variant+hardware image overrides win over variant-wide and
   // model-wide images (for example, an MI355X-only ROCm nightly).
   const { exact, general: generation } = hardwareOverrideEntries(variant?.hardware_overrides, hwProfile, hwId);
-  const ascendUb = isNpu && supportsAscendUb(hwId) && exact?.docker_ub === true;
+  const npu = {
+    npuDeviceCount: isNpu ? hwProfile?.gpu_count ?? 1 : 0,
+    ...(isNpu && ascendDockerOptions(hwId, exact)),
+  };
   const imageOwner = [exact, generation, hwProfile].find((entry) => entry?.docker_image);
 
   const isCudaMap = (v) =>
@@ -1745,7 +1747,7 @@ export function computeDockerMeta(recipe, variant, hwProfile, hwId = null, taxon
     : isXpu
       ? "--device /dev/dri \\\n  -v /dev/dri/by-path:/dev/dri/by-path --shm-size=16g"
     : isNpu
-      ? ascendDockerFlags(npuDeviceCount, ascendUb)
+      ? ascendDockerFlags(npu)
     : isIntel
       ? "--shm-size=16g"	
       : "--gpus all";
@@ -1763,8 +1765,7 @@ export function computeDockerMeta(recipe, variant, hwProfile, hwId = null, taxon
     isNpu,
     isPpu,
     isHcu,
-    npuDeviceCount,
-    ...(ascendUb && { ascendUb }),
+    ...npu,
     pinned,
     cudaMap,
     nightlyRequired,
@@ -1776,10 +1777,12 @@ export function computeDockerMeta(recipe, variant, hwProfile, hwId = null, taxon
   };
 }
 
-// Keep a PD role's Docker command and argv on its assigned physical NPUs.
+// Apply PD mounts and memlock to workers and pool hosts even without an
+// explicit device list. When assigned, keep each role on its physical NPUs.
 export function dockerMetaForDevices(meta, devices) {
-  if (!meta.isNpu || !devices) return meta;
-  return { ...meta, npuDeviceIds: devices, gpuFlags: ascendDockerFlags(meta.npuDeviceCount, meta.ascendUb, devices) };
+  if (!meta.isNpu) return meta;
+  const worker = { ...meta, ascendPd: true, ...(devices && { npuDeviceIds: devices }) };
+  return { ...worker, gpuFlags: ascendDockerFlags(worker) };
 }
 
 // Ascend PCP normally inherits the host's mask. A worker with assigned NPUs
@@ -1806,7 +1809,7 @@ function dockerGpuArgv(meta) {
     return ["--device", "/dev/dri", "-v", "/dev/dri/by-path:/dev/dri/by-path", "--shm-size", "16g"];
   }
   if (meta.isNpu) {
-    return ascendDockerArgv(meta.npuDeviceCount, meta.ascendUb, meta.npuDeviceIds);
+    return ascendDockerArgv(meta);
   }
   if (meta.isIntel) {
     return ["--shm-size", "16g"];
@@ -1875,7 +1878,8 @@ export function buildDockerRun(options) {
   const dockerRun = options.dockerRun || {};
   const modelId = command.match(/^vllm serve (\S+)/)?.[1] || "MODEL";
   const localMount = localModelMount(modelId);
-  const mountFlags = [...localMount, ...configPathMounts(env, options.quoteEnv)]
+  const files = [...localMount, ...configPathMounts(env, options.quoteEnv)];
+  const mountFlags = (isNpu ? ascendWorkerMounts(options, cacheMount, files) : files)
     .map((m) => `-v ${m}`)
     .join(" \\\n  ");
   // A missing host path makes the bind mount silently yield an empty directory,
@@ -1896,7 +1900,7 @@ export function buildDockerRun(options) {
     : isPpu
     ? "--network host --ipc host --privileged --init --ulimit memlock=-1:-1 --security-opt seccomp=unconfined"
     : isNpu
-    ? `--privileged --net=host ${options.ipc === "host" ? "--ipc=host" : `--shm-size=${shmSize || "16g"}`}`
+    ? `--net=host ${options.ipc === "host" ? "--ipc=host" : `--shm-size=${shmSize || "16g"}`}`
     : `--privileged --ipc=host ${hostNetwork ? "--network host" : `-p ${pubPort}:${pubPort}`}`;
   const gpuPrefix = gpuFlags ? ` ${gpuFlags} \\\n  ` : " ";
   const containerFlags = dockerRun.detach ? " -d" : "";
@@ -1925,7 +1929,9 @@ export function buildDockerArgv({ argv, env, meta, port = null, hostNetwork = fa
   const cmdArgs = argv[0] === "vllm" && argv[1] === "serve" ? argv.slice(2) : argv;
   const dockerRun = meta.dockerRun || {};
   const mountFlags = [];
-  for (const m of [...localModelMount(cmdArgs[0]), ...configPathMounts(env)]) {
+  const cacheMount = meta.cacheMount || "~/.cache/huggingface:/root/.cache/huggingface";
+  const files = [...localModelMount(cmdArgs[0]), ...configPathMounts(env)];
+  for (const m of meta.isNpu ? ascendWorkerMounts(meta, cacheMount, files) : files) {
     mountFlags.push("-v", m);
   }
   const runtimeFlags = meta.isHcu
@@ -1933,7 +1939,7 @@ export function buildDockerArgv({ argv, env, meta, port = null, hostNetwork = fa
     : meta.isPpu
     ? ["--network", "host", "--ipc", "host", "--privileged", "--init", "--ulimit", "memlock=-1:-1", "--security-opt", "seccomp=unconfined"]
     : meta.isNpu
-    ? ["--privileged", "--net=host", ...(meta.ipc === "host" ? ["--ipc=host"] : ["--shm-size", meta.shmSize || "16g"])]
+    ? ["--net=host", ...(meta.ipc === "host" ? ["--ipc=host"] : ["--shm-size", meta.shmSize || "16g"])]
     : ["--privileged", "--ipc=host", ...(hostNetwork ? ["--network", "host"] : ["-p", `${pubPort}:${pubPort}`])];
   const base = [
     "docker", "run",
@@ -1941,7 +1947,7 @@ export function buildDockerArgv({ argv, env, meta, port = null, hostNetwork = fa
     ...dockerGpuArgv(meta),
     ...runtimeFlags,
     ...dockerWorkerFlags(meta, extraFlags),
-    "-v", meta.cacheMount || "~/.cache/huggingface:/root/.cache/huggingface",
+    "-v", cacheMount,
     ...mountFlags,
     ...envFlags,
     ...(meta.entrypoint ? ["--entrypoint", meta.entrypoint] : []),
