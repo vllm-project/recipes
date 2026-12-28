@@ -12,6 +12,8 @@
  * Source: docs.vllm.ai/projects/vllm-omni/en/latest/user_guide/examples/online_serving/
  */
 
+import { curlUrl } from "./client-commands.js";
+
 const SAMPLE_PROMPTS = {
   t2i: "a dragon flying over the Green Mountains at sunset",
   i2i: "Convert this image to a watercolor painting with soft pastel tones",
@@ -28,13 +30,13 @@ function jsonCurl({ host, port, endpoint, body }) {
     .split("\n")
     .map((line, i) => (i === 0 ? line : `    ${line}`))
     .join("\n");
-  return `curl -X POST http://${host}:${port}${endpoint} \\
+  return `curl -X POST ${curlUrl(host, port, endpoint)} \\
   -H "Content-Type: application/json" \\
   -d '${indented.replaceAll("'", "'\\''")}'`;
 }
 
 function formCurl({ host, port, endpoint, fields, outFile }) {
-  const lines = [`curl -X POST http://${host}:${port}${endpoint}`];
+  const lines = [`curl -X POST ${curlUrl(host, port, endpoint)}`];
   for (const [k, v] of Object.entries(fields)) {
     lines.push(`  -F "${k}=${v}"`);
   }
