@@ -28,13 +28,16 @@ function yamlFiles(dir) {
   });
 }
 
-const render = (recipe, strategy, hw, preset) => {
-  const r = resolveCommand(recipe, "default", strategy, hw, [], strategies, taxonomy,
+const render = (recipe, strategy, hw, preset, variant = "default") => {
+  const r = resolveCommand(recipe, variant, strategy, hw, [], strategies, taxonomy,
     [], 1, null, {}, null, null, undefined, null, "http", null, preset);
   if (!r) return r;
   const { preset: _p, ...rest } = r;
   return JSON.parse(JSON.stringify(rest));
 };
+
+// The variant a link to this hardware opens on: `default` may not run there.
+const variantOn = (recipe, hw) => presetVariantKey(recipe, null, taxonomy.hardware_profiles[hw], hw) ?? "default";
 
 // Move every exact-GPU strategy block (and its role blocks) into a
 // `default: true` preset: the shape a recipe migrates to.
@@ -54,7 +57,7 @@ function migrate(recipe) {
       // (one default per GPU + strategy + variants): the migrated block would
       // lose to the existing preset, so the shape this test checks can't exist.
       const hasDefault = Object.values(recipe.presets || {}).some((p) => p.default && p.hardware === hw
-        && (!p.strategy || p.strategy === s) && (!p.variants?.length || p.variants.includes("default")));
+        && (!p.strategy || p.strategy === s) && (!p.variants?.length || p.variants.includes(variantOn(recipe, hw))));
       if (hasDefault) continue;
       const p = { label: `${hw} ${s}`, hardware: hw, strategy: s, default: true };
       const ho = so.hardware_overrides?.[hw];
@@ -88,9 +91,10 @@ test("moving exact-GPU strategy blocks into default presets renders identically"
     const recipe = yaml.load(fs.readFileSync(file, "utf8"));
     const { recipe: migrated, moved } = migrate(recipe);
     for (const [s, hw] of moved) {
-      assert.deepEqual(render(migrated, s, hw), render(recipe, s, hw), `${file} ${s} ${hw}`);
+      const variant = variantOn(recipe, hw);
+      assert.deepEqual(render(migrated, s, hw, undefined, variant), render(recipe, s, hw, undefined, variant), `${file} ${s} ${hw} ${variant}`);
       if (s === "pd_cluster") {
-        const mounted = withPreset(migrated, resolvePresetKey(migrated, hw, s), hw, s);
+        const mounted = withPreset(migrated, resolvePresetKey(migrated, hw, s, undefined, variant), hw, s);
         const prof = taxonomy.hardware_profiles[hw];
         for (const role of ["prefill", "decode"]) {
           assert.equal(pdRoleNodes(mounted, role, prof, hw), pdRoleNodes(recipe, role, prof, hw), `${file} ${hw} ${role} nodes`);
