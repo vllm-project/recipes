@@ -8,11 +8,11 @@ const { hardware_profiles: profiles } = yaml.load(readFileSync("taxonomy.yaml", 
 const entries = Object.entries(profiles).filter(([, p]) => p.gpu_model);
 
 test("count groups retain concrete IDs and per-device memory", () => {
-  for (const count of [4, 8]) {
+  for (const count of [1, 2, 4, 8]) {
     const groups = groupGpuCounts(entries, "none", count, () => true);
     assert.equal(groups.length, 5);
     for (const { target, choices } of groups) {
-      assert.deepEqual(choices.map(([, p]) => p.gpu_count), [4, 8]);
+      assert.deepEqual(choices.map(([, p]) => p.gpu_count), [1, 2, 4, 8]);
       assert.equal(target[1].gpu_count, count);
       for (const [, p] of choices) {
         assert.equal(p.vram_gb / p.gpu_count, choices[0][1].vram_gb / choices[0][1].gpu_count);
