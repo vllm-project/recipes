@@ -1,5 +1,5 @@
 import { ascendDockerArgv, ascendDockerFlags, ascendDockerOptions, ascendWorkerMounts } from "./ascend-docker.js";
-import { buildMotorRouter, fixedAscendTransfer, motorLayerwise } from "./motor-router.js";
+import { buildMotorRouter, fixedAscendTransfer, motorBind, motorLayerwise } from "./motor-router.js";
 import { reserveTransferPorts } from "./transfer-ports.js";
 import { resolveInstanceTopology, supportsDcpSize, validateInstanceDeviceIds, validateInstanceDeviceMask } from "./instance-topology.js";
 import { poolProcessFlags, poolRoleMeta, renderAscendPoolLaunch, renderSingleEnginePool, singleEnginePoolConnector, validateSingleEnginePool, verifyPoolProcessFlags } from "./ascend-pool-launch.js";
@@ -3727,7 +3727,13 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
       const image = isDockerEnabled(recipe, variant, hwProfile)
         && computeDockerMeta(recipe, variant, hwProfile, hwProfileId, taxonomy, motor ? presetImage(preset.image)?.vllm : undefined).image;
       if (motor) {
-        ascendRouter = buildMotorRouter({ motor, prefill, decode, layerwise, image, coordinator: preset.coordinator });
+        // A Coordinator can also run on a headless worker without an HTTP endpoint.
+        const nodes = (role, meta) => Array.from({ length: meta.nodes * (meta.instanceCount ?? 1) },
+          (_, i) => pdNodeHost(role, null, i));
+        const workers = sharedNode ? ["$PD_WORKER_HOST"] : [...nodes("prefill", pMeta), ...nodes("decode", dMeta)];
+        const bind = preset.coordinator?.bind ?? (layerwise ? "$ROUTER_HOST" : "0.0.0.0");
+        const host = motorBind(bind, ["$ROUTER_HOST", ...workers]);
+        ascendRouter = buildMotorRouter({ motor, prefill, decode, layerwise, image, host, coordinator: preset.coordinator });
       } else {
         const pEndpoints = prefill.flat();
         const dEndpoints = decode.flat();

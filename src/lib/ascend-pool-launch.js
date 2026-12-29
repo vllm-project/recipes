@@ -1,4 +1,4 @@
-import { buildMotorRouter } from "./motor-router.js";
+import { buildMotorRouter, isIPv4, motorBind } from "./motor-router.js";
 import { layerwisePush, poolConnector, reservePoolConnector } from "./ascend-pool-connectors.js";
 import { ascendDeviceNodes, ascendDockerFlags, ascendHostMounts, ascendMountTable } from "./ascend-docker.js";
 import { isEnvPassthrough } from "./env-format.js";
@@ -48,16 +48,15 @@ function roleDcp(preset, role) {
   return preset.roles[role].dcp ?? (role === "decode" ? preset.select.dcp : null) ?? 1;
 }
 
-function validBind(bind, hosts, ipv4Only = false) {
+function validBind(bind, hosts) {
   if (typeof bind !== "string" || !bind) return false;
   if (hosts.some((host) => bind === "$" + poolHostVariable(host) || bind === "${" + poolHostVariable(host) + "}")) return true;
-  if (ipv4Only && !/^[.\d]+$/.test(bind)) return false;
   // URL's hostname parser validates IPv4/IPv6 (including compressed IPv6).
   if (bind.includes(":")) {
     if (!/^[a-fA-F0-9:.]+$/.test(bind)) return false;
     try { return Boolean(new URL("http://[" + bind + "]").hostname); } catch { return false; }
   }
-  if (/^[.\d]+$/.test(bind)) return bind.split(".").length === 4 && bind.split(".").every((v) => /^(?:0|[1-9]\d{0,2})$/.test(v) && Number(v) <= 255);
+  if (/^[.\d]+$/.test(bind)) return isIPv4(bind);
   return bind.length <= 253 && bind.split(".").every((v) => /^[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?$/i.test(v));
 }
 
@@ -861,7 +860,7 @@ export function renderAscendPoolLaunch({ preset, pdNodes, poolInputs = {}, build
     const key = "hosts." + host + ".address";
     const value = poolInputs[key] || poolInputs[variable];
     if (value) bindings[variable] = value;
-    if (motor && value && !validBind(value, [], true)) fail("Motor requires an IPv4 address for " + host);
+    if (motor && value && !isIPv4(value)) fail("Motor requires an IPv4 address for " + host);
     addresses[host] = motor && value ? value : "$" + variable;
     inputs.push({ key, host, variable, label: host + " address" });
   }
@@ -1126,10 +1125,10 @@ export function renderAscendPoolLaunch({ preset, pdNodes, poolInputs = {}, build
   const port = preset.router_port;
   if (motor) {
     const layerwise = protocols.has(layerwisePush);
-    const ref = preset.coordinator?.bind ?? layout.proxy.bind ?? (layerwise ? "$" + poolHostVariable(host) : undefined);
+    const proxyHost = "$" + poolHostVariable(host);
+    const ref = preset.coordinator?.bind ?? layout.proxy.bind ?? (layerwise ? proxyHost : undefined);
     if (ref) pdLaunch.proxy = { ...layout.proxy, bind: ref };
-    const bind = template(ref ?? "0.0.0.0", bindings);
-    if (!validBind(bind, layout.hosts, true)) fail("Motor requires an IPv4 address or declared host reference");
+    const bind = template(motorBind(ref ?? "0.0.0.0", [proxyHost]), bindings);
     // Stages may start ranks out of order. Each role is one service.
     const group = (role) => [endpoints([...preset.roles[role].processes].sort((a, b) => a.dp_start - b.dp_start))];
     const router = buildMotorRouter({ motor, host: bind, port, layerwise, coordinator: preset.coordinator,

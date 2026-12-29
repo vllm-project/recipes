@@ -33,18 +33,18 @@ export function resolveClientTarget(result, endpoints = {}) {
   const isPd = deployType === "pd_cluster";
   const hasKvRouter = deployType === "kv_store_lb" && !!result.router;
   const routed = isPd || hasKvRouter;
-  // A Coordinator bound to a worker address shares that worker's endpoint
-  // input. A saved ROUTER_HOST from another deployment must not replace it.
+  // Only a wildcard bind or $ROUTER_HOST follows the saved router address.
   const bind = isPd && (result.pdRouter ?? result.pd_router) === "motor"
     ? optionValue(result.router?.argv, "--host") : undefined;
   const variable = bind?.startsWith("$") && CLIENT_HOST_VARIABLE.test(bind.slice(1)) ? bind.slice(1) : null;
+  const fixedHost = bind && bind !== "0.0.0.0" && !variable ? bind : null;
   const hostKey = variable || (routed ? "ROUTER_HOST" : deployType === "multi_node" ? "HEAD_IP" : "VLLM_HOST");
   const portKey = routed ? "ROUTER_PORT" : "VLLM_PORT";
   const defaultPort = result?.router?.port ?? optionValue(singleEngineArgv(result), "--port") ?? (isPd ? 30000 : hasKvRouter ? 30080 : 8000);
   return {
-    hostKey,
+    hostKey: fixedHost ? null : hostKey,
     portKey,
-    host: normalizeClientHost(endpoints[hostKey] || (bind === "0.0.0.0" ? undefined : bind)),
+    host: fixedHost || normalizeClientHost(endpoints[hostKey] || (variable && bind)),
     ...(variable && !endpoints[hostKey] && { hostVariable: variable }),
     port: String(endpoints[portKey] || defaultPort),
   };

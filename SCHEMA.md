@@ -1112,10 +1112,12 @@ For Coordinator alone, set `select.pd_router: motor` and omit the list.
 Existing Ascend presets keep their router choices. A point can change the
 default within the list and override individual `coordinator` fields.
 
-The optional `coordinator` block applies only to Motor. `bind` accepts an IPv4
-address or a host variable from the layout, such as `$PREFILL_NODE_1` for direct PD.
+The optional `coordinator` block applies only to Motor. For direct PD, `bind`
+accepts an IPv4 address, `$ROUTER_HOST`, or a worker variable from the layout.
 Fixed pools reuse the `proxy` stage and inherit `pd_launch.proxy.bind` unless
-overridden. Only Ascend Router uses `proxy.args`.
+overridden. A host variable must refer to `proxy.host`. Only Ascend Router uses
+`proxy.args`. A fixed IPv4 address takes precedence over a saved `ROUTER_HOST`
+in cURL and Bench. Use `0.0.0.0` for a wildcard bind with CPCD.
 With `config`, the command writes `./coord-ports.json` before running
 `python3 -m coord`. Docker mounts the file read-only. Coordinator uses CDP for
 Mooncake layerwise push and CPCD otherwise.

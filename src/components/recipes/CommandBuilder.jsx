@@ -263,12 +263,12 @@ function EndpointsPopoverButton({ clientHostKey, clientPortKey, clientHostHint =
               Curl / bench target
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-              <EndpointInput
+              {clientHostKey ? <EndpointInput
                 label={`$${clientHostKey}`}
                 hint={clientHostHint}
                 value={endpoints[clientHostKey] || ""}
                 onChange={(v) => onChange(clientHostKey, v)}
-              />
+              /> : <span className="text-xs self-center">Coordinator <code>{clientHostHint}</code></span>}
               <EndpointInput
                 label={`$${clientPortKey}`}
                 hint={clientPortHint}
@@ -2340,7 +2340,7 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
   // multi-node TP). Defaults to localhost so the single-node demo case still
   // works copy-paste; user can fill the Cluster endpoints panel to point at a
   // real cluster.
-  const clientHost = endpoints[clientHostKey] || defaultHost;
+  const clientHost = (clientHostKey && endpoints[clientHostKey]) || defaultHost;
   const clientPortStr = endpoints[clientPortKey] || clientPort;
 
   // Apply cluster-endpoint substitution to all rendered command/env strings.
@@ -2394,7 +2394,7 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
   // not generally localhost and a wrong default would mislead the reader.
   const effectiveEndpoints = useMemo(() => {
     const defaults = { [clientPortKey]: clientPort };
-    if (!isMultiNode && !hostVariable) defaults[clientHostKey] = defaultHost;
+    if (!isMultiNode && clientHostKey && !hostVariable) defaults[clientHostKey] = defaultHost;
     return { ...defaults, ...endpoints };
   }, [clientPortKey, clientPort, isMultiNode, hostVariable, clientHostKey, defaultHost, endpoints]);
 

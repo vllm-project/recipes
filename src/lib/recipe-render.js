@@ -277,10 +277,10 @@ export function renderCommand(recipe, variantKey, strategy, hwId, nodeCount, fea
     }
   }
   if (opts.out) Object.assign(opts.out, applied);
-  const synthesize = (pools = pdNodes) => resolveCommand(
+  const synthesize = (pools = pdNodes, router = applied.pdRouter) => resolveCommand(
     recipe, variantKey, strategy, hwId, feats, strategies, taxonomy, opts.advancedArgs || [], nodeCount, pools,
     modes, applied.kvOffload, opts.kvInstances ?? null, applied.frontend,
-    applied.pdRouter, opts.pdTransport ?? "http", applied.dcp, presetKey, pointPick, applied.pdConnector, opts.poolInputs
+    router, opts.pdTransport ?? "http", applied.dcp, presetKey, pointPick, applied.pdConnector, opts.poolInputs
   );
   const failed = (e) => {
     if (e instanceof AscendMountConflictError) {
@@ -299,6 +299,13 @@ export function renderCommand(recipe, variantKey, strategy, hwId, nodeCount, fea
       (role) => !strict && linked.has(`${role}_nodes`));
     result = selected.result;
     pdNodes = selected.pools;
+    // Validate every advertised router at build time, but publish only the default.
+    if (strict && routers) {
+      for (const router of routers) {
+        const candidate = router === applied.pdRouter ? result : synthesize(pdNodes, router);
+        if (candidate.pdRouter !== router) throw new Error(candidate.routerUnavailableReason || `Cannot render PD router ${router}`);
+      }
+    }
     if (selected.reason || Object.keys(selected.restored).length) {
       Object.assign(applied, { pdNodes, decodeModeReason: selected.reason, restoredNodes: selected.restored });
     }

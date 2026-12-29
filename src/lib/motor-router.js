@@ -33,19 +33,29 @@ function endpointGroup(endpoints) {
   return [...byHost].map(([host, ports]) => `${host}:${ports.join(",")}`).join(";");
 }
 
+export function isIPv4(value) {
+  const parts = value.split(".");
+  return parts.length === 4 && parts.every((v) => /^(?:0|[1-9]\d{0,2})$/.test(v) && Number(v) <= 255);
+}
+
+export function motorBind(bind, hosts) {
+  const address = bind.replace(/^\$\{(\w+)\}$/, (_, name) => "$" + name);
+  if (!hosts.includes(address) && !isIPv4(address))
+    throw new RangeError(`PD Motor: coordinator.bind "${bind}" must be an IPv4 address or a host variable for this deployment`);
+  return address;
+}
+
 export function buildMotorRouter({ motor, prefill, decode, layerwise, host, port = "$ROUTER_PORT", image, coordinator = {} }) {
   const { startup_timeout, config } = coordinator;
-  const bind = host ?? coordinator.bind ?? (layerwise ? "$ROUTER_HOST" : "0.0.0.0");
-  const address = bind.replace(/^\$\{(\w+)\}$/, (_, name) => "$" + name);
-  if (layerwise && address === "0.0.0.0") throw new RangeError("CDP requires a Coordinator address reachable from Decode");
+  if (layerwise && host === "0.0.0.0") throw new RangeError("PD Motor: CDP requires a Coordinator address reachable from Decode");
   if (layerwise && config?.inference_workers_config?.worker_metaserver_base_port === 0)
-    throw new RangeError("coordinator.config requires a nonzero worker_metaserver_base_port for CDP");
+    throw new RangeError("PD Motor: coordinator.config requires a nonzero worker_metaserver_base_port for CDP");
   const path = "./coord-ports.json";
   const dockerPath = "/etc/coord-ports.json";
   const argv = ["python3", "-m", "coord",
     ...(config ? ["--config", path] : []),
     ...(startup_timeout ? ["--startup-timeout", String(startup_timeout)] : []),
-    "--host", address, "--port", String(port),
+    "--host", host, "--port", String(port),
     "--dispatch-mode", layerwise ? "cdp" : "cpcd",
     ...prefill.flatMap((group) => ["--prefill", endpointGroup(group)]),
     ...decode.flatMap((group) => ["--decode", endpointGroup(group)])];

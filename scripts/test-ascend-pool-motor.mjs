@@ -2,9 +2,10 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import Ajv from "ajv";
 import { poolStageTabs } from "../src/lib/pool-stage-view.js";
+import { renderRecipeClients } from "../src/lib/recipe-clients.js";
 import { selectionMarkdown } from "../src/lib/recipe-markdown.js";
 import { validatePresets } from "../src/lib/recipe-presets.js";
-import { resolveSelection } from "../src/lib/recipe-render.js";
+import { pickPdNodes, renderCommand, resolveSelection } from "../src/lib/recipe-render.js";
 import { buildRecipeSchema } from "../src/lib/recipe-schema.js";
 import { presetLinkQuery } from "../src/lib/selection-params.js";
 import { loadStrategies } from "../src/lib/strategies.js";
@@ -15,6 +16,17 @@ import { poolRecipe } from "./fixtures/ascend-pool.mjs";
 const strategies = loadStrategies();
 const taxonomy = loadTaxonomy();
 const values = (argv, flag) => argv.filter((_, i) => argv[i - 1] === flag);
+const chatClient = {
+  endpoint: "/v1/chat/completions",
+  request_body: { messages: [{ role: "user", content: "Hello" }] },
+  benchmark: { backend: "openai-chat", dataset_name: "random" },
+};
+
+function strictRender(recipe, key = "ascend_pd", poolInputs) {
+  const hw = recipe.presets[key].hardware;
+  const nodes = pickPdNodes(taxonomy.hardware_profiles[hw], recipe.variants.default, recipe, strategies, hw, key, null, "default");
+  return renderCommand(recipe, "default", "pd_cluster", hw, 1, [], strategies, taxonomy, nodes, null, key, null, true, { poolInputs });
+}
 
 function resolve(recipe, router, { key = "ascend_pd", point, poolInputs } = {}) {
   const query = new URLSearchParams(presetLinkQuery(key, recipe.presets[key], point));
@@ -59,18 +71,18 @@ test("declaring Motor on non-Huawei hardware cannot enable it", () => {
   assert.equal(rendering.supported_pd_routers, undefined);
 });
 
-test("layerwise CDP uses a reachable host and one HTTP listener per internal DP group", () => {
+function layerwiseRecipe() {
   const recipe = sharedAscendPdRecipe("ascend_950dt");
-  recipe.client = {
-    endpoint: "/v1/chat/completions",
-    request_body: { messages: [{ role: "user", content: "Hello" }] },
-    benchmark: { backend: "openai-chat", dataset_name: "random" },
-  };
-  const preset = recipe.presets.ascend_pd;
-  preset.select.pd_router = "motor";
-  for (const role of Object.values(preset.roles)) {
+  for (const role of Object.values(recipe.presets.ascend_pd.roles)) {
     role.json_args["--kv-transfer-config"] = { kv_connector_extra_config: { use_layerwise: true } };
   }
+  return recipe;
+}
+
+test("layerwise CDP uses a reachable host and one HTTP listener per internal DP group", () => {
+  const recipe = layerwiseRecipe();
+  recipe.client = chatClient;
+  recipe.presets.ascend_pd.select.pd_router = "motor";
   const result = resolve(recipe, "ascend");
   const { pd_router, router, clients } = result.rendering;
   assert.equal(pd_router, "motor");
@@ -83,6 +95,45 @@ test("layerwise CDP uses a reachable host and one HTTP listener per internal DP 
   const page = "https://recipes.vllm.ai/test/Ascend-PD";
   const md = selectionMarkdown(recipe, result, { strategies, taxonomy, urls: { page, json: page + ".json" } });
   assert.ok(md.includes(router.command));
+});
+
+test("strict rendering checks CDP even when Motor is the alternate router", () => {
+  const recipe = layerwiseRecipe();
+  const preset = recipe.presets.ascend_pd;
+  preset.supported_pd_routers = ["ascend", "motor"];
+  assert.equal(strictRender(recipe).pd_router, "ascend");
+  preset.coordinator = { bind: "0.0.0.0" };
+  assert.throws(() => strictRender(recipe), /PD Motor/);
+  preset.coordinator = { config: { inference_workers_config: { worker_metaserver_base_port: 0 } } };
+  assert.throws(() => strictRender(recipe), /PD Motor/);
+});
+
+test("direct Motor requires an IPv4 address or a host in the current layout", () => {
+  const recipe = ascendPdRecipe();
+  const preset = recipe.presets.ascend_pd;
+  preset.select.pd_router = "motor";
+  preset.coordinator = { bind: "${PREFILL_NODE_4}" };
+  assert.deepEqual(values(strictRender(recipe).router.argv, "--host"), ["$PREFILL_NODE_4"]);
+  for (const bind of ["coord.example.org", "192.0.2.999", "$PREFILL_NODE_999"]) {
+    preset.coordinator = { bind };
+    assert.throws(() => strictRender(recipe), /PD Motor/);
+  }
+});
+
+test("a fixed Motor address takes precedence over a saved router endpoint", () => {
+  const recipe = ascendPdRecipe();
+  recipe.client = chatClient;
+  const preset = recipe.presets.ascend_pd;
+  preset.select.pd_router = "motor";
+  const endpoints = { ROUTER_HOST: "198.51.100.45", PREFILL_NODE_1: "192.0.2.1" };
+  const clients = () => renderRecipeClients(recipe, "default", strictRender(recipe), endpoints);
+  assert.equal(clients().host, endpoints.ROUTER_HOST);
+  preset.coordinator = { bind: "$PREFILL_NODE_1" };
+  assert.equal(clients().host, endpoints.PREFILL_NODE_1);
+  preset.coordinator = { bind: "192.0.2.2" };
+  const fixed = clients();
+  assert.ok(fixed.verify_command.includes("http://192.0.2.2:"));
+  assert.ok(fixed.benchmark_command.includes("--host 192.0.2.2"));
 });
 
 test("a point selects Motor and merges Coordinator options for native and Docker commands", () => {
@@ -147,4 +198,14 @@ test("fixed pd_launch inherits proxy.bind and applies overrides only to the Coor
   assert.ok(clients.verify_command.includes("http://192.0.2.10:9000/"));
   assert.ok(clients.benchmark_command.includes("--host 192.0.2.10"));
   assert.deepEqual(render("ascend").router, original.router);
+});
+
+test("a pool Coordinator cannot bind to another host even after address substitution", () => {
+  const recipe = poolRecipe();
+  const preset = recipe.presets.pd;
+  preset.pd_launch.hosts.push("pd1");
+  preset.roles.decode.processes[0].host = "pd1";
+  preset.select.pd_router = "motor";
+  preset.coordinator = { bind: "$HOST_PD1" };
+  assert.throws(() => strictRender(recipe, "pd", { "hosts.pd1.address": "192.0.2.2" }), /bind/);
 });
