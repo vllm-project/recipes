@@ -1180,16 +1180,13 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
   const pcpDeployment = activeServingStrategy === "pd_cluster" && !activePoolPreset ? pdPcpDeployment(pdRecipe, hwProfile, hwId, pdSelect) : null;
   const instanceTransfer = useMemo(() => activeServingStrategy === "pd_cluster" && !activePoolPreset ? pdInstanceTransfer(pdPreset?.roles) : null,
     [activeServingStrategy, activePoolPreset, pdPreset]);
-  const requiredTransfer = activePoolPreset?.pd_launch
+  const fixedTransfer = fixedAscendTransfer(servingPreset, hwProfile, pdRouter);
+  const requiredTransfer = fixedTransfer ?? (activePoolPreset?.pd_launch
     ? { router: pdSelect.pd_router, connector: pdSelect.pd_connector }
-    : pcpDeployment ?? instanceTransfer;
-  const layoutRouters = activeServingStrategy === "pd_cluster"
-    ? pdLayoutRouters(pdRecipe, hwProfile, hwId, pdSelect, requiredTransfer, servingPreset) : null;
-  // Resolve both selections together, including stale Motor links to proxy-only presets.
-  const { router: presetRouter, connector: presetConnector } = fixedAscendTransfer(servingPreset, hwProfile, pdRouter) || {};
-  const requestedRouter = presetRouter ?? (pdRouter === "motor" ? "vllm" : pdRouter);
-  const workerRouter = layoutRouters && !layoutRouters.includes(requestedRouter) ? layoutRouters[0] : requestedRouter;
-  const workerConnector = presetConnector ?? requiredTransfer?.connector ?? pdConnector;
+    : pcpDeployment ?? instanceTransfer);
+  const layoutRouters = activeServingStrategy === "pd_cluster" ? pdLayoutRouters(pdRecipe, hwProfile, hwId, pdSelect, requiredTransfer) : null;
+  const workerRouter = layoutRouters && !layoutRouters.includes(pdRouter) ? layoutRouters[0] : pdRouter;
+  const workerConnector = requiredTransfer?.connector ?? pdConnector;
   const kvOffloadAllowedByStrategy = !pcpDeployment && strategyAllowsKvOffload(strategies[activeServingStrategy]);
   // Intel XPU: no KV-offload layer is validated on this backend, so gate every
   // option off (and force the effective selection to Off further down).
@@ -2004,13 +2001,13 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
   // the row shows vLLM Router active and synthesis ignores the pick.
   const dynamoOk = !hub?.unsupported_routers?.dynamo && isDynamoSupportedOnHardware(strategies.pd_cluster?.dynamo, hwProfile);
   const ascendVisible = hwProfile.brand === "Huawei";
-  const motorVisible = ascendVisible && strategies.pd_cluster?.motor && layoutRouters?.includes("motor");
+  const motorVisible = fixedTransfer?.routers?.includes("motor");
   const lockedLayout = activePoolPreset?.pd_launch ? "pool" : instanceTransfer ? "instance"
-    : pcpDeployment ? "PCP" : presetConnector ? "preset" : null;
+    : pcpDeployment ? "PCP" : fixedTransfer ? "preset" : null;
   const layoutRouterReason = (router) => layoutRouters && !layoutRouters.includes(router)
     ? `The selected ${lockedLayout || "DP"} layout supports ${layoutRouters.map((r) => strategies.pd_cluster?.[r]?.display_name || "vLLM Router").join(" or ")}.` : null;
   const ascendReason = hub?.unsupported_routers?.ascend || ascendPdUnavailableReason(strategies[activeServingStrategy], hwProfile, pdSelect, "pd_router");
-  const motorReason = hub?.unsupported_routers?.motor || ascendReason;
+  const motorReason = hub?.unsupported_routers?.motor;
   const ascendConnectorReason = ascendPdUnavailableReason(strategies[activeServingStrategy], hwProfile, pdSelect, "pd_connector");
   const smgReason = hub?.unsupported_routers?.smg || smgUnsupportedReason(recipe, strategies.pd_cluster, {
     prefill: { parallelism: effPdPrefillPar }, decode: { parallelism: effPdDecodePar },
@@ -2036,24 +2033,20 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
 
   // Leaving the declared preset also leaves its Ascend-only choices. Synthesis
   // enforces this synchronously; clear stale state and URLs after the render.
+  const nextRouter = fixedTransfer?.router ?? (pdRouter === "motor" || (ascendReason && pdRouter === "ascend") ? "vllm" : pdRouter);
+  const nextConnector = fixedTransfer?.connector ?? (ascendConnectorReason && pdConnector === "mooncake_ascend" ? null : pdConnector);
   useEffect(() => {
     const updates = {};
-    if (presetRouter && presetRouter !== pdRouter) {
-      setPdRouter(presetRouter);
-      updates.pd_router = presetRouter;
-    } else if (!presetRouter && ((ascendReason && pdRouter === "ascend") || pdRouter === "motor")) {
-      setPdRouter("vllm");
-      updates.pd_router = "";
+    if (nextRouter !== pdRouter) {
+      setPdRouter(nextRouter);
+      updates.pd_router = nextRouter === "vllm" ? "" : nextRouter;
     }
-    if (presetConnector && presetConnector !== pdConnector) {
-      setPdConnector(presetConnector);
-      updates.pd_connector = presetConnector;
-    } else if (ascendConnectorReason && pdConnector === "mooncake_ascend") {
-      setPdConnector(null);
-      updates.pd_connector = "";
+    if (nextConnector !== pdConnector) {
+      setPdConnector(nextConnector);
+      updates.pd_connector = nextConnector || "";
     }
     if (Object.keys(updates).length) syncUrl(updates);
-  }, [ascendReason, ascendConnectorReason, pdRouter, pdConnector, presetRouter, presetConnector, syncUrl]);
+  }, [nextRouter, nextConnector, pdRouter, pdConnector, syncUrl]);
 
   const setPdPar = (role, mode) => {
     if (!pdModes.includes(mode)) return;
@@ -3468,7 +3461,7 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
           {/* PD Router — which orchestrator fronts the prefill/decode pools.
               Nested under Strategy: it only exists for pd_cluster and never
               changes the pools, just the launcher + front door. */}
-          {activeServingStrategy === "pd_cluster" && (strategies.pd_cluster?.dynamo || strategies.pd_cluster?.smg || strategies.pd_cluster?.ascend || motorVisible) && (
+          {activeServingStrategy === "pd_cluster" && (strategies.pd_cluster?.dynamo || strategies.pd_cluster?.smg || strategies.pd_cluster?.ascend) && (
             <ConfigRow label="PD Router" nested>
               <PillGroup>
                 <Pill
@@ -3512,9 +3505,9 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
                 {motorVisible && <Pill
                   active={effPdRouter === "motor"}
                   pressed={effPdRouter === "motor"}
-                  disabled={!!motorReason || !!layoutRouterReason("motor")}
+                  disabled={!!motorReason}
                   onClick={() => selectPdRouter("motor")}
-                  title={layoutRouterReason("motor") || motorReason || `${strategies.pd_cluster.motor.display_name} — ${strategies.pd_cluster.motor.description}`}
+                  title={motorReason || `${strategies.pd_cluster.motor.display_name} — ${strategies.pd_cluster.motor.description}`}
                 >
                   <span className="font-semibold">{strategies.pd_cluster.motor.display_name}</span>
                 </Pill>}
@@ -3540,7 +3533,7 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
                 )}
               </p>
               {result.routerUnavailableReason && (
-                <p className="text-[11px] text-amber-600 mt-2">{result.routerUnavailableReason} Showing {result.router?.label || "vLLM Router"} commands.</p>
+                <p className="text-[11px] text-amber-600 mt-2">{result.routerUnavailableReason} Showing vLLM Router commands.</p>
               )}
               {result.parserWarnings?.map((warning) => (
                 <p key={warning} className="text-[11px] text-amber-600 mt-2">{warning}</p>

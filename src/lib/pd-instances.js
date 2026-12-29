@@ -146,8 +146,8 @@ export function recordPdInstanceTransfer(config, role, meta, peers, engineIds) {
   return transfer.kv_connector;
 }
 
-// Independent instances use Ascend workers and Mooncake. A preset may also
-// expose those HTTP endpoints through MindIE Motor Coordinator.
+// Independent instance lists currently target the Ascend proxy's explicit
+// backend lists and Mooncake transfer. URL and UI selections use the same pair.
 export function pdInstanceTransfer(roles) {
   return roles?.prefill?.instances || roles?.decode?.instances
     ? { router: "ascend", connector: "mooncake_ascend" }

@@ -449,19 +449,14 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
         const routerPort = { type: "integer", minimum: 1, maximum: 65535 };
         // The Coordinator JSON takes precedence over CLI flags. Keep the HTTP
         // listener and the generated PD topology under the renderer's control.
-        const coordinator = { ...obj({
+        const coordinator = obj({
           bind: { type: "string", minLength: 1 },
           startup_timeout: { type: "integer", minimum: 1 },
-          config: { ...obj({
-            api_config: { ...obj({
-              coordinator_api_mgmt_port: routerPort,
-              coordinator_obs_port: routerPort,
-            }), minProperties: 1 },
-            inference_workers_config: obj({
-              worker_metaserver_base_port: { type: "integer", minimum: 0, maximum: 65532 },
-            }, { required: ["worker_metaserver_base_port"] }),
-          }), minProperties: 1 },
-        }), minProperties: 1 };
+          config: obj({
+            api_config: obj({ coordinator_api_mgmt_port: routerPort, coordinator_obs_port: routerPort }),
+            inference_workers_config: obj({ worker_metaserver_base_port: { ...routerPort, minimum: 0 } }),
+          }),
+        });
         // Reconfigure a companion process, keyed by its id: a feature key,
         // `kv_offload:<option>` or `strategy:<strategy>` (`companions[].feature`).
         const companionOverrides = keyed({ pattern: "^((kv_offload|strategy):)?[a-z0-9][a-z0-9_]*$" }, {

@@ -13,7 +13,6 @@ import { buildVariantRendering, renderCommand, resolveSelection } from "../src/l
 import { selectionMarkdown } from "../src/lib/recipe-markdown.js";
 import { resolveCommand } from "../src/lib/command-synthesis.js";
 import { resolveOmniTasks } from "../src/lib/omni-tasks.js";
-import { ascendPdRecipe, ascendPdPools } from "./fixtures/ascend-pd.mjs";
 
 const load = (url) => yaml.load(fs.readFileSync(url, "utf8"));
 const taxonomy = load(new URL("../taxonomy.yaml", import.meta.url));
@@ -129,85 +128,11 @@ test("targets preserve single, multi, PD and routed/routerless KV behavior", () 
   }
 });
 
-test("Motor clients use the Coordinator's advertised IPv4 address for layerwise transfer", () => {
-  const recipe = ascendPdRecipe();
-  recipe.client = fixture.client;
-  const preset = recipe.presets.ascend_pd;
-  preset.select.pd_router = "motor";
-  const render = () => resolveCommand(recipe, "default", "pd_cluster", preset.hardware, [], strategies, taxonomy,
-    [], 2, ascendPdPools(), {}, null, null, "python", "motor", "http", null, "ascend_pd", null, "mooncake_ascend");
-  assert.equal(resolveClientTarget(render()).host, "localhost");
-  for (const role of Object.values(preset.roles)) {
-    role.json_args["--kv-transfer-config"] = { kv_connector_extra_config: { use_layerwise: true } };
-  }
-  const result = render();
-  const target = resolveClientTarget(result);
-  assert.equal(target.host, "$ROUTER_HOST");
-  assert.deepEqual(resolveClientTarget({ deploy_type: "pd_cluster", pd_router: "motor", router: result.router }), target);
-  const generated = resolveClientCommands({ modelId: recipe.model.model_id, ...target });
-  assert.ok(generated.verifyCmd.includes("$ROUTER_HOST"));
-  assert.ok(generated.benchCmd.includes("--host $ROUTER_HOST"));
-  const clients = renderRecipeClients(recipe, "default", result);
-  const ui = resolveClientCommands({ client: recipe.client, modelId: clients.model_id, ...target });
-  assert.equal(ui.verifyCmd, clients.verify_command);
-  assert.equal(ui.benchCmd, clients.benchmark_command);
-  assert.ok(ui.verifyCmd.includes('http://"${ROUTER_HOST}":'));
-  assert.ok(ui.benchCmd.includes('--host "${ROUTER_HOST}"'));
-  const bound = renderRecipeClients(recipe, "default", result, { ROUTER_HOST: "192.0.2.1" });
-  assert.ok(bound.verify_command.includes("http://192.0.2.1:"));
-  assert.ok(bound.benchmark_command.includes("--host 192.0.2.1"));
-});
-
 const posixShell = [
   process.env.RECIPES_TEST_SHELL,
   process.platform === "win32" && path.join(process.env.ProgramFiles || "C:/Program Files", "Git/bin/bash.exe"),
   "/bin/sh",
 ].find((candidate) => candidate && fs.existsSync(candidate));
-
-test("Motor clients follow fixed and worker binds in both exports and the builder", () => {
-  const result = (bind) => ({
-    deployType: "pd_cluster", pdRouter: "motor",
-    router: { argv: ["python3", "-m", "coord", "--host", bind, "--port", "$ROUTER_PORT"], port: 18349 },
-  });
-  for (const bind of ["127.0.0.1", "192.0.2.9", "0.0.0.0"]) {
-    const target = resolveClientTarget(result(bind));
-    const host = bind === "0.0.0.0" ? "localhost" : bind;
-    assert.deepEqual(target, { hostKey: "ROUTER_HOST", host, portKey: "ROUTER_PORT", port: "18349" });
-    const clients = renderRecipeClients(fixture, "default", result(bind));
-    assert.ok(clients.verify_command.includes(`http://${host}:18349/`));
-    assert.ok(clients.benchmark_command.includes("--host " + host));
-  }
-  for (const name of ["PREFILL_NODE_1", "DECODE_NODE_12", "PD_WORKER_HOST"]) {
-    const deployment = result("$" + name);
-    const target = resolveClientTarget(deployment, { ROUTER_HOST: "stale.example" });
-    assert.equal(target.hostKey, name);
-    assert.equal(target.hostVariable, name);
-    assert.equal(target.host, "$" + name);
-    const clients = renderRecipeClients(fixture, "default", deployment);
-    const ui = resolveClientCommands({ client: fixture.client, modelId: clients.model_id, ...target });
-    assert.equal(ui.verifyCmd, clients.verify_command);
-    assert.equal(ui.benchCmd, clients.benchmark_command);
-    assert.ok(ui.verifyCmd.includes('http://"${' + name + '}":18349/'));
-    assert.ok(ui.benchCmd.includes('--host "${' + name + '}"'));
-    const endpoints = { [name]: "192.0.2.11", ROUTER_HOST: "stale.example", ROUTER_PORT: "31234" };
-    const bound = resolveClientTarget(deployment, endpoints);
-    assert.deepEqual(bound, { hostKey: name, host: "192.0.2.11", portKey: "ROUTER_PORT", port: "31234" });
-    const custom = renderRecipeClients(fixture, "default", deployment, endpoints);
-    assert.ok(custom.verify_command.includes("http://192.0.2.11:31234/"));
-    assert.ok(custom.benchmark_command.includes("--host 192.0.2.11"));
-    assert.ok(custom.benchmark_command.includes("--port 31234"));
-    if (posixShell) {
-      for (const client of [fixture.client, undefined]) {
-        const { verifyCmd, benchCmd } = resolveClientCommands({ client, modelId: clients.model_id, ...target });
-        const assign = name + "=192.0.2.11\n";
-        assert.ok(shellArgs("curl", assign + verifyCmd).some((arg) => arg.startsWith("http://192.0.2.11:18349/")));
-        const args = shellArgs("vllm", assign + benchCmd);
-        assert.equal(args[args.indexOf("--host") + 1], "192.0.2.11");
-      }
-    }
-  }
-});
-
 function shellArgs(name, command) {
   // Shadow executables and inspect real shell argv without contacting a server.
   const script = name + '() { printf "%s\\0" "$@"; }\n' + command;

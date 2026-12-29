@@ -8,7 +8,6 @@ on:
       - "platforms.yaml"
       - "kv_store/**"
       - "scripts/*ascend-pool*.mjs"
-      - "scripts/test-motor-*.mjs"
       - "scripts/fixtures/ascend-pd.mjs"
       - "scripts/fixtures/ascend-pool.*"
       - "scripts/build-recipes-api.mjs"
@@ -34,4 +33,3 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - run: pnpm test:ascend-pools
-      - run: pnpm test:motor

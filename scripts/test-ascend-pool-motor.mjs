@@ -1,164 +1,150 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { validateAscendPoolLaunch } from "../src/lib/ascend-pool-launch.js";
-import { resolveCommand } from "../src/lib/command-synthesis.js";
+import Ajv from "ajv";
 import { poolStageTabs } from "../src/lib/pool-stage-view.js";
 import { selectionMarkdown } from "../src/lib/recipe-markdown.js";
 import { validatePresets } from "../src/lib/recipe-presets.js";
 import { resolveSelection } from "../src/lib/recipe-render.js";
+import { buildRecipeSchema } from "../src/lib/recipe-schema.js";
+import { presetLinkQuery } from "../src/lib/selection-params.js";
 import { loadStrategies } from "../src/lib/strategies.js";
 import { loadTaxonomy } from "../src/lib/taxonomy.js";
+import { ascendPdRecipe, sharedAscendPdRecipe } from "./fixtures/ascend-pd.mjs";
 import { poolRecipe } from "./fixtures/ascend-pool.mjs";
 
-const taxonomy = loadTaxonomy();
 const strategies = loadStrategies();
+const taxonomy = loadTaxonomy();
 const values = (argv, flag) => argv.filter((_, i) => argv[i - 1] === flag);
 
-function resolve(recipe, router, poolInputs) {
-  const query = new URLSearchParams({ hardware: recipe.presets.pd.hardware, preset: "pd" });
+function resolve(recipe, router, { key = "ascend_pd", point, poolInputs } = {}) {
+  const query = new URLSearchParams(presetLinkQuery(key, recipe.presets[key], point));
   if (router) query.set("pd_router", router);
   return resolveSelection(recipe, query, strategies, taxonomy, { poolInputs });
 }
 
-test("fixed PD keeps the proxy stage and all worker commands when switching to Motor", () => {
-  const recipe = poolRecipe(), preset = recipe.presets.pd;
-  preset.pd_launch.proxy.args = ["--workers", "4", "--max-retries", "1"];
+test("CPCD is opt-in and preserves proxy workers, instance groups and HTTP ports", () => {
+  const recipe = ascendPdRecipe();
+  const preset = recipe.presets.ascend_pd;
+  preset.router_port = 19080;
+  Object.assign(preset.roles.prefill, {
+    nodes: 2, pp: 2,
+    instances: [{ engine_id: "p0" }, { engine_id: "p1", args: ["--port", "8100"] }],
+  });
+  preset.roles.decode.nodes = 2;
   const original = resolve(recipe).rendering;
-  assert.equal(original.pd_router, "ascend");
-  assert.deepEqual(resolve(recipe, "motor").rendering, original);
+  assert.equal(resolve(recipe, "motor").rendering.pd_router, "ascend");
+
   preset.supported_pd_routers = ["ascend", "motor"];
-  const resolved = resolve(recipe, "motor");
-  const { rendering: result, selection } = resolved;
-  assert.equal(selection.pd_router, "motor");
-  assert.equal(result.pd_router, "motor");
-  assert.equal(result.pd_connector, "mooncake_ascend");
-  for (const key of ["pd_launch", "prefill", "decode", "clients"]) assert.deepEqual(result[key], original[key]);
-  assert.deepEqual(result.router.argv.slice(0, 3), ["python3", "-m", "coord"]);
-  assert.deepEqual(values(result.router.argv, "--port"), ["9000"]);
-  assert.deepEqual(values(result.router.argv, "--prefill"), ["$HOST_PD0:8000"]);
-  assert.deepEqual(values(result.router.argv, "--decode"), ["$HOST_PD0:8001"]);
-  assert.doesNotMatch(result.router.command, /--workers|--max-retries|proxy_server/);
-  const tab = poolStageTabs(result.pd_launch, result).at(-1);
-  assert.equal(tab.role, "proxy");
-  assert.equal(tab.label, strategies.pd_cluster.motor.display_name);
-  assert.equal(tab.command, result.router.command);
-  const page = "https://recipes.vllm.ai/test/Ascend-PD";
-  const md = selectionMarkdown(recipe, resolved, { taxonomy, strategies, urls: { page, json: page + ".json" } });
-  assert.ok(md.includes(tab.command));
-  assert.deepEqual(resolve(recipe, "ascend").rendering.router, original.router);
+  assert.deepEqual(resolve(recipe).rendering.router, original.router);
+  const { prefill, decode, router, supported_pd_routers } = resolve(recipe, "motor").rendering;
+  assert.deepEqual(supported_pd_routers, ["ascend", "motor"]);
+  assert.deepEqual(prefill, original.prefill);
+  assert.deepEqual(decode, original.decode);
+  assert.equal(router.port, 19080);
+  assert.deepEqual(values(router.argv, "--dispatch-mode"), ["cpcd"]);
+  assert.deepEqual(values(router.argv, "--prefill"), ["$PREFILL_NODE_1:8001", "$PREFILL_NODE_3:8100"]);
+  assert.deepEqual(values(router.argv, "--decode"), ["$DECODE_NODE_1:8002,8003;$DECODE_NODE_2:8002,8003"]);
+  assert.doesNotMatch(router.command, /--config|--startup-timeout/);
+  assert.doesNotMatch(router.dockerCommand, /--volume/);
 });
 
-test("fixed PD prepares the Coordinator config on the router host and keeps the proxy unchanged", () => {
-  const recipe = poolRecipe(), preset = recipe.presets.pd;
-  preset.supported_pd_routers = ["ascend", "motor"];
-  preset.pd_launch.proxy.bind = "127.0.0.1";
-  const inputs = { "hosts.pd0.address": "192.0.2.10" };
-  const original = resolve(recipe, "ascend", inputs).rendering;
-  const config = {
-    api_config: { coordinator_api_mgmt_port: 18081, coordinator_obs_port: 18082 },
-    inference_workers_config: { worker_metaserver_base_port: 18090 },
+test("declaring Motor on non-Huawei hardware cannot enable it", () => {
+  const recipe = ascendPdRecipe();
+  recipe.meta.hardware = { h200: "supported" };
+  recipe.variants.default.supported_hardware = ["h200"];
+  recipe.presets.ascend_pd.hardware = "h200";
+  recipe.presets.ascend_pd.supported_pd_routers = ["ascend", "motor"];
+  const { rendering } = resolve(recipe, "motor");
+  assert.equal(rendering.pd_router, "vllm");
+  assert.equal(rendering.supported_pd_routers, undefined);
+});
+
+test("layerwise CDP uses a reachable host and one HTTP listener per internal DP group", () => {
+  const recipe = sharedAscendPdRecipe("ascend_950dt");
+  recipe.client = {
+    endpoint: "/v1/chat/completions",
+    request_body: { messages: [{ role: "user", content: "Hello" }] },
+    benchmark: { backend: "openai-chat", dataset_name: "random" },
   };
-  preset.coordinator = { bind: "$HOST_PD0", startup_timeout: 1500, config };
-  const resolved = resolve(recipe, "motor", inputs);
-  const { router, clients, pd_launch, prefill, decode } = resolved.rendering;
-  assert.deepEqual([prefill, decode, pd_launch.stages], [original.prefill, original.decode, original.pd_launch.stages]);
-  assert.equal(pd_launch.proxy.bind, "$HOST_PD0");
-  assert.equal(router.bind, "192.0.2.10");
-  assert.deepEqual(values(router.argv, "--host"), [router.bind]);
-  assert.deepEqual(values(router.argv, "--config"), ["./coord-ports.json"]);
+  const preset = recipe.presets.ascend_pd;
+  preset.select.pd_router = "motor";
+  for (const role of Object.values(preset.roles)) {
+    role.json_args["--kv-transfer-config"] = { kv_connector_extra_config: { use_layerwise: true } };
+  }
+  const result = resolve(recipe, "ascend");
+  const { pd_router, router, clients } = result.rendering;
+  assert.equal(pd_router, "motor");
+  assert.deepEqual(values(router.argv, "--dispatch-mode"), ["cdp"]);
+  assert.deepEqual(values(router.argv, "--host"), ["$ROUTER_HOST"]);
+  assert.deepEqual(values(router.argv, "--prefill"), ["$PD_WORKER_HOST:8088"]);
+  assert.deepEqual(values(router.argv, "--decode"), ["$PD_WORKER_HOST:8092"]);
+  assert.ok(clients.verify_command.includes("ROUTER_HOST"));
+  assert.ok(clients.benchmark_command.includes("ROUTER_HOST"));
+  const page = "https://recipes.vllm.ai/test/Ascend-PD";
+  const md = selectionMarkdown(recipe, result, { strategies, taxonomy, urls: { page, json: page + ".json" } });
+  assert.ok(md.includes(router.command));
+});
+
+test("a point selects Motor and merges Coordinator options for native and Docker commands", () => {
+  const recipe = ascendPdRecipe();
+  const preset = recipe.presets.ascend_pd;
+  preset.supported_pd_routers = ["ascend", "motor"];
+  preset.coordinator = {
+    bind: "$PREFILL_NODE_1", startup_timeout: 1500,
+    config: { api_config: { coordinator_obs_port: 18082, coordinator_api_mgmt_port: 18081 } },
+  };
+  preset.points = {
+    tuned: {
+      label: "Tuned", select: { pd_router: "motor" },
+      coordinator: { config: { api_config: { coordinator_obs_port: 18083 } } },
+    },
+  };
+  const validate = new Ajv({ strict: false }).compile(buildRecipeSchema({ taxonomy, strategies }));
+  const { hf_id, ...source } = recipe;
+  assert.ok(validate(source), JSON.stringify(validate.errors));
+  assert.deepEqual(validatePresets(recipe, taxonomy, recipe.compatible_strategies, [], strategies.pd_cluster.connectors), []);
+
+  const { router } = resolve(recipe, undefined, { point: "tuned" }).rendering;
+  assert.deepEqual(values(router.argv, "--host"), ["$PREFILL_NODE_1"]);
   assert.deepEqual(values(router.argv, "--startup-timeout"), ["1500"]);
+  assert.deepEqual(router.config.api_config, { coordinator_obs_port: 18083, coordinator_api_mgmt_port: 18081 });
+  const json = JSON.stringify(router.config, null, 2);
+  assert.ok(router.command.includes(json));
+  assert.ok(router.dockerCommand.includes(json));
+  assert.deepEqual(values(router.argv, "--config"), ["./coord-ports.json"]);
+  assert.ok(router.dockerCommand.includes("/coord-ports.json:/etc/coord-ports.json:ro"));
+  assert.ok(router.dockerCommand.includes("--entrypoint python3 example/ascend:fixture -m coord"));
+  assert.ok(router.dockerCommand.includes("--config /etc/coord-ports.json"));
+  assert.equal(resolve(recipe, "ascend", { point: "tuned" }).rendering.pd_router, "ascend");
+});
+
+test("fixed pd_launch inherits proxy.bind and applies overrides only to the Coordinator and its clients", () => {
+  const recipe = poolRecipe();
+  const preset = recipe.presets.pd;
+  preset.pd_launch.proxy.bind = "127.0.0.1";
+  preset.pd_launch.proxy.args = ["--workers", "4"];
+  const poolInputs = { "hosts.pd0.address": "192.0.2.10" };
+  const render = (router) => resolve(recipe, router, { key: "pd", poolInputs }).rendering;
+  const original = render();
+  assert.deepEqual(render("motor"), original);
+
+  preset.supported_pd_routers = ["ascend", "motor"];
+  assert.equal(render("motor").router.bind, "127.0.0.1");
+  const config = { inference_workers_config: { worker_metaserver_base_port: 18090 } };
+  preset.coordinator = { bind: "$HOST_PD0", startup_timeout: 1800, config };
+  const result = render("motor");
+  const { pd_launch, router, clients } = result;
+  assert.deepEqual(result.prefill, original.prefill);
+  assert.deepEqual(result.decode, original.decode);
+  assert.deepEqual(pd_launch.stages, original.pd_launch.stages);
+  assert.equal(poolStageTabs(pd_launch, result).at(-1).command, router.command);
+  assert.deepEqual(values(router.argv, "--host"), ["192.0.2.10"]);
+  assert.deepEqual(values(router.argv, "--prefill"), ["192.0.2.10:8000"]);
+  assert.deepEqual(values(router.argv, "--decode"), ["192.0.2.10:8001"]);
+  assert.deepEqual(values(router.argv, "--startup-timeout"), ["1800"]);
   assert.deepEqual(router.config, config);
-  assert.match(router.command, /coord-ports\.json[\s\S]*"worker_metaserver_base_port":\s*18090[\s\S]*python3 -m coord/);
-  assert.equal(clients.host, router.bind);
+  assert.doesNotMatch(router.command, /--workers|proxy_server/);
   assert.ok(clients.verify_command.includes("http://192.0.2.10:9000/"));
   assert.ok(clients.benchmark_command.includes("--host 192.0.2.10"));
-  assert.equal(poolStageTabs(pd_launch, resolved.rendering).at(-1).command, router.command);
-  const page = "https://recipes.vllm.ai/test/Ascend-PD";
-  const md = selectionMarkdown(recipe, resolved, { taxonomy, strategies, urls: { page, json: page + ".json" } });
-  assert.ok(md.includes(router.command));
-  assert.deepEqual(resolve(recipe, "ascend", inputs).rendering.router, original.router);
-  preset.pd_launch.proxy.bind = "router.example.org";
-  assert.equal(resolve(recipe, "motor", inputs).rendering.router.bind, "192.0.2.10");
-  assert.equal(resolve(recipe, "ascend", inputs).rendering.router.bind, "router.example.org");
-  preset.pd_launch.proxy.bind = "127.0.0.1";
-  delete preset.coordinator.bind;
-  assert.equal(resolve(recipe, "motor", inputs).rendering.router.bind, "127.0.0.1");
-});
-
-test("fixed PD rejects undeclared Coordinator hosts and ports used by a local worker", () => {
-  const preset = poolRecipe().presets.pd;
-  preset.supported_pd_routers = ["ascend", "motor"];
-  const validate = () => validateAscendPoolLaunch(preset, taxonomy.hardware_profiles[preset.hardware]);
-  preset.coordinator = { bind: "$HOST_MISSING" };
-  assert.throws(validate, /bind|host reference/i);
-  preset.coordinator = { config: { api_config: { coordinator_obs_port: 8001 } } };
-  assert.throws(validate, /conflict|8001/i);
-});
-
-test("a Motor-only PD launch exposes one group per role across hosts and skips headless workers", () => {
-  const recipe = poolRecipe(), preset = recipe.presets.pd;
-  preset.select.pd_router = "motor";
-  preset.select.kv_offload = "ascend_store_mooncake";
-  preset.env = { MOONCAKE_CONFIG_PATH: "/etc/mooncake.json" };
-  preset.pd_launch = { hosts: ["p0", "p1", "d0", "d1"], proxy: { host: "p0", bind: "$HOST_P0" } };
-  const { prefill, decode } = preset.roles;
-  prefill.pp = 2;
-  prefill.processes = ["p0", "p1"].map((host, rank) => ({
-    id: host, host, devices: [0], group: "pp", node_rank: rank, dp_start: 0, local_dp: 1,
-    ...(rank ? { headless: true } : { http_port: 8100 }),
-  }));
-  decode.parallelism = "dep";
-  decode.rank_arg = "start_rank";
-  decode.processes = ["d1", "d0"].map((host, i) => ({
-    id: host, host, devices: [0, 1], dp_start: 2 * (1 - i), local_dp: 2, http_port: 8200, http_ports: [8200, 8201],
-  }));
-  assert.deepEqual(validatePresets(recipe, taxonomy, recipe.compatible_strategies, [], strategies.pd_cluster.connectors), []);
-  const inputs = { "hosts.p0.address": "192.0.2.1", "hosts.d0.address": "192.0.2.2", "hosts.d1.address": "192.0.2.3" };
-  const result = resolve(recipe, undefined, inputs).rendering;
-  assert.equal(result.pd_router, "motor");
-  assert.deepEqual(values(result.router.argv, "--host"), ["192.0.2.1"]);
-  assert.deepEqual(values(result.router.argv, "--prefill"), ["192.0.2.1:8100"]);
-  assert.deepEqual(values(result.router.argv, "--decode"), ["192.0.2.2:8200,8201;192.0.2.3:8200,8201"]);
-  assert.equal(result.decode.node_commands[0].host, "d1");
-  assert.equal(resolve(recipe, "ascend").rendering.pd_router, "motor");
-});
-
-test("pooled Motor dispatch follows the live transfer protocol, independent of the Store", () => {
-  const recipe = poolRecipe(), preset = recipe.presets.pd;
-  preset.supported_pd_routers = ["ascend", "motor"];
-  const setTransfer = (push) => {
-    for (const role of Object.values(preset.roles)) {
-      const { kv_role } = JSON.parse(role.args[1]);
-      role.args = ["--kv-transfer-config", JSON.stringify({
-        kv_connector: "MultiConnector", kv_role, kv_connector_extra_config: { connectors: [
-          { kv_connector: "AscendStoreConnector", kv_role, kv_connector_extra_config: { backend: "memcache", use_layerwise: true } },
-          { kv_connector: "MooncakeConnectorV2", kv_role, kv_connector_extra_config: { use_layerwise: push } },
-        ] },
-      })];
-    }
-  };
-  setTransfer(false);
-  const pull = resolve(recipe, "motor").rendering;
-  assert.deepEqual(values(pull.router.argv, "--dispatch-mode"), ["cpcd"]);
-  setTransfer(true);
-  const push = resolve(recipe, "motor").rendering;
-  assert.deepEqual(values(push.router.argv, "--dispatch-mode"), ["cdp"]);
-  assert.deepEqual(values(push.router.argv, "--host"), ["$HOST_PD0"]);
-  assert.equal(push.clients.host, "$HOST_PD0");
-  assert.equal(preset.pd_launch.proxy.bind, undefined);
-  Object.assign(preset.pd_launch.proxy, { mode: "layerwise", bind: "${HOST_PD0}" });
-  const direct = (ip) => resolveCommand(recipe, "default", preset.strategy, preset.hardware, [], strategies, taxonomy,
-    [], 1, null, {}, preset.select.kv_offload, null, "python", "motor", "http", null, "pd", null,
-    preset.select.pd_connector, { "hosts.pd0.address": ip });
-  assert.deepEqual(values(direct("192.0.2.1").router.argv, "--host"), ["192.0.2.1"]);
-  assert.throws(() => direct("0.0.0.0"), /reachable/);
-  assert.throws(() => direct("host.example.org"), /IPv4/);
-  preset.pd_launch.proxy.bind = "192.0.2.1";
-  assert.throws(() => direct("host.example.org"), /IPv4.*HOST_PD0/);
-  preset.pd_launch.proxy.bind = "host.example.org";
-  assert.throws(() => validateAscendPoolLaunch(preset, taxonomy.hardware_profiles[preset.hardware]), /IPv4/);
-  preset.coordinator = { bind: "$HOST_PD0" };
-  assert.equal(direct("192.0.2.12").router.bind, "192.0.2.12");
-  preset.coordinator.bind = "0.0.0.0";
-  assert.throws(() => direct("192.0.2.12"), /reachable/);
+  assert.deepEqual(render("ascend").router, original.router);
 });

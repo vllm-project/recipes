@@ -1093,73 +1093,32 @@ Specify device IDs only on dedicated presets or points.
 
 ### MindIE Motor Coordinator
 
-An Ascend PD preset can offer a choice of HTTP routers for the same workers.
-Declare the supported set on the preset and the default under `select`:
+A Huawei `pd_cluster` preset can offer the [standalone Coordinator](https://mindie-motor.readthedocs.io/zh-cn/latest/user_guide/deployment/standalone/)
+alongside Ascend Router. This example uses host `d` in a fixed pool.
 
 ```yaml
-hardware: ascend_950dt
-strategy: pd_cluster
 supported_pd_routers: [ascend, motor]
-select: { pd_router: ascend, pd_connector: mooncake_ascend, frontend: python }
-router_port: 8000
-```
-
-This fragment enables the **MindIE Motor Coordinator** choice in PD Router
-and `?pd_router=motor` on links to the preset. A point can change the default
-within this set. Use `select.pd_router: motor` alone with the same connector
-for Coordinator only. Existing Ascend presets without this list retain their
-previous behavior. Baseline and other presets do not inherit the choice.
-
-Start the Prefill and Decode workers first. Coordinator uses the standalone
-`python3 -m coord` entry point bundled in recent vLLM Ascend images. For
-other environments check `python3 -m coord --help` on the router host and
-follow the [standalone guide](https://mindie-motor.readthedocs.io/zh-cn/latest/user_guide/deployment/standalone/)
-if needed. Full MindIE Motor cluster deployment is a separate workflow.
-
-Each independent instance contributes one `--prefill` or `--decode` group.
-Use reachable IPv4 addresses, HTTP ports and a common served model ID. The
-renderer skips headless nodes, joins ports on one host with commas and hosts
-of one instance with semicolons. It selects `cpcd` for ordinary transfer and
-`cdp` for Mooncake layerwise push. Layerwise storage alone does not select CDP.
-
-On a preset offering Motor, the optional `coordinator` block controls its
-listener, startup timeout and auxiliary ports. A point can override individual
-fields, including nested ports. The Ascend Router ignores this block.
-For example, a fixed pool with `d` as its `pd_launch.proxy.host` can use
-the following settings:
-
-```yaml
+select: { pd_router: ascend, pd_connector: mooncake_ascend }
 router_port: 18085
 coordinator:
   bind: $HOST_D
-  startup_timeout: 1500
+  startup_timeout: 1500  # seconds
   config:
-    api_config:
-      coordinator_api_mgmt_port: 18081
-      coordinator_obs_port: 18082
-    inference_workers_config:
-      worker_metaserver_base_port: 18090
+    api_config: { coordinator_api_mgmt_port: 18081, coordinator_obs_port: 18082 }
+    inference_workers_config: { worker_metaserver_base_port: 18090 }
 ```
 
-- `bind` accepts IPv4 (including `127.0.0.1` for local CPCD). Direct PD can
-  also use `$ROUTER_HOST`, a worker address such as `$PREFILL_NODE_1` or
-  `$DECODE_NODE_1`, or `$PD_WORKER_HOST` on a shared node. Fixed pools use
-  the declared `$HOST_<ID>` variables and inherit `pd_launch.proxy.bind` if
-  omitted. Without either setting, CPCD binds `0.0.0.0` and CDP uses
-  `$ROUTER_HOST` (the proxy host's address for fixed pools).
-- `startup_timeout` sets `--startup-timeout` in positive whole seconds.
-  Omit it to keep the installed Coordinator's default.
-- `config` accepts any subset of the three port fields above. Keep the
-  inference port in `router_port`. The router command writes
-  `./coord-ports.json` in the current directory before running Coordinator
-  with `--config`. The Docker command mounts that file read-only. A fixed
-  pool writes it inside the existing container during the proxy stage.
-  Without `config`, no file is written or mounted.
-- CDP requires an address reachable from Decode. Allow Decode to reach the
-  worker callback ports on `POD_IP` if set, otherwise on the bind address.
-  The default four workers use consecutive ports starting at the configured
-  base (18090–18093 above, 12000–12003 by default). Only CPCD can disable
-  these listeners with a base of zero.
+For Coordinator alone, set `select.pd_router: motor` and omit the list.
+Existing Ascend presets keep their router choices. A point can change the
+default within the list and override individual `coordinator` fields.
+
+The optional `coordinator` block applies only to Motor. `bind` accepts an IPv4
+address or a host variable from the layout, such as `$PREFILL_NODE_1` for direct PD.
+Fixed pools reuse the `proxy` stage and inherit `pd_launch.proxy.bind` unless
+overridden. Only Ascend Router uses `proxy.args`.
+With `config`, the command writes `./coord-ports.json` before running
+`python3 -m coord`. Docker mounts the file read-only. Coordinator uses CDP for
+Mooncake layerwise push and CPCD otherwise.
 
 ### Independent Prefill and Decode instances
 
@@ -1309,11 +1268,7 @@ existing defaults.
     Pool Config exposes a separate `warning` in JSON and displays it above
     the file. Copying an INI keeps the original file contents.
 - `pd_launch.hosts` lists the physical host IDs. A host may serve both roles.
-  Both routers keep the `proxy` stage ID, `proxy.host` placement and `router_port`.
-  Coordinator ignores the script flags in `proxy.args` and prefers
-  `coordinator.bind` over `proxy.bind`. For CDP with no explicit bind it
-  uses the address of `proxy.host`. Motor requires IPv4 or a declared host variable.
-  `proxy.bind` selects the router's
+  `proxy.host` selects the router host. For Ascend Router, `proxy.bind` sets the
   listening interface, e.g. `$HOST_P0` for host ID `p0`, and defaults to
   `0.0.0.0`. `router_port` sets its HTTP port and `proxy.args` accepts
   `--workers` and `--max-retries` for the standard proxy. With

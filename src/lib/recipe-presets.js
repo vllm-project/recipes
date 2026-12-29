@@ -58,7 +58,6 @@
 
 import { envToExports } from "./env-format.js";
 import { validatePdInstanceDelta } from "./pd-instances.js";
-import { validateCoordinator } from "./motor-router.js";
 import { isAscendPoolOption, validateAscendPoolLaunch, validateSingleEnginePool } from "./ascend-pool-launch.js";
 import { applyEnvLayer } from "./recipe-env.js";
 export { isAscendPoolOption } from "./ascend-pool-launch.js";
@@ -533,10 +532,6 @@ export function validatePresets(recipe, taxonomy, strategyIds, kvStoreIds = [], 
     }
     const isPd = p.strategy === "pd_cluster";
     const brand = taxonomy?.hardware_profiles?.[p.hardware]?.brand;
-    if (p.coordinator && !p.pd_launch) {
-      try { validateCoordinator(p, taxonomy?.hardware_profiles?.[p.hardware]); }
-      catch (error) { errors.push(`${where}: ${error.message}`); }
-    }
     if (p.single_engine_pool) {
       try { validateSingleEnginePool(p, taxonomy?.hardware_profiles?.[p.hardware]); }
       catch (error) { errors.push(`${where}: ${error.message}`); }
@@ -581,17 +576,12 @@ export function validatePresets(recipe, taxonomy, strategyIds, kvStoreIds = [], 
     const checkSelect = (s, at) => {
       if (!s) return;
       if (s.pd_router !== undefined && !isPd) errors.push(`${at}.pd_router: only a pd_cluster preset picks a PD router`);
-      // Points may change the default router, but inherit the preset's supported set.
       const router = s.pd_router ?? p.select?.pd_router;
-      if (p.supported_pd_routers || router === "motor") {
-        if (!isPd || brand !== "Huawei") errors.push(`${at}.pd_router: Motor and supported_pd_routers require a Huawei pd_cluster preset`);
-        if (p.supported_pd_routers && (!Array.isArray(p.supported_pd_routers) || !p.supported_pd_routers.includes(router))) {
-          errors.push(`${at}.pd_router: select a router listed in ${where}.supported_pd_routers`);
-        }
-        if ((s.pd_connector ?? p.select?.pd_connector) !== "mooncake_ascend") {
-          errors.push(`${at}.pd_connector: Motor and supported_pd_routers require mooncake_ascend`);
-        }
-      }
+      if (p.supported_pd_routers && !p.supported_pd_routers.includes(router))
+        errors.push(at + ".pd_router must be listed in supported_pd_routers");
+      if ((p.supported_pd_routers || router === "motor") &&
+          (!isPd || brand !== "Huawei" || (s.pd_connector ?? p.select?.pd_connector) !== "mooncake_ascend"))
+        errors.push(at + ": Motor requires a Huawei pd_cluster preset with mooncake_ascend");
       if (s.pd_connector !== undefined) {
         const c = pdConnectors[s.pd_connector];
         if (!isPd) errors.push(`${at}.pd_connector: only a pd_cluster preset picks a KV transfer connector`);
@@ -717,14 +707,12 @@ export function validatePresets(recipe, taxonomy, strategyIds, kvStoreIds = [], 
       const at = `${where}.points.${pt.key}`;
       if (isAscendPoolOption(pt.select?.kv_offload) && !p.pd_launch && !p.single_engine_pool) errors.push(`${at}: select the Ascend pool on the preset`);
       if (pt.pd_launch && !p.pd_launch) errors.push(`${at}.pd_launch requires a pd_launch preset`);
-      if (p.pd_launch || p.single_engine_pool || p.coordinator || pt.coordinator) {
+      if (p.pd_launch || p.single_engine_pool) {
         const active = effectivePreset(p, pt.key, undefined, gpus);
-        if ((p.pd_launch || p.single_engine_pool) && active.select?.kv_offload !== p.select?.kv_offload)
-          errors.push(`${at}: a pool point must keep its preset backend`);
+        if (active.select?.kv_offload !== p.select?.kv_offload) errors.push(`${at}: a pool point must keep its preset backend`);
         try {
-          if (!p.pd_launch) validateCoordinator(active, taxonomy?.hardware_profiles?.[p.hardware]);
           if (p.single_engine_pool) validateSingleEnginePool(active, taxonomy?.hardware_profiles?.[p.hardware]);
-          else if (p.pd_launch) validatePoolPreset(active, taxonomy?.hardware_profiles?.[p.hardware], recipe.model?.architecture);
+          else validatePoolPreset(active, taxonomy?.hardware_profiles?.[p.hardware], recipe.model?.architecture);
         } catch (error) { errors.push(`${at}: ${error.message}`); }
       }
       if (pt.roles && !isPd) errors.push(`${at}.roles: only a pd_cluster preset has roles`);

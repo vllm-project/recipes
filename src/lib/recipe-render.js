@@ -10,7 +10,7 @@ import { ADVANCED_OPTIONS } from "./advanced-options.js";
 import { pdInstanceIndex, SELECTION_PARAMS } from "./selection-params.js";
 import { selectPdDecode } from "./pd-decode-selection.js";
 import { pdInstanceTransfer } from "./pd-instances.js";
-import { ascendPdRouters, fixedAscendTransfer } from "./motor-router.js";
+import { fixedAscendTransfer } from "./motor-router.js";
 import { poolClients, renderRecipeClients } from "./recipe-clients.js";
 import { AscendMountConflictError } from "./ascend-docker.js";
 import { attachPoolContainers } from "./ascend-pool-launch.js";
@@ -260,10 +260,10 @@ export function renderCommand(recipe, variantKey, strategy, hwId, nodeCount, fea
     dcp: pick("dcp", sel.dcp, opts.dcp) ?? null,
     pdConnector: pick("pd_connector", sel.pd_connector, opts.pdConnector) ?? null,
   };
-  const routers = ascendPdRouters(activePreset, taxonomy.hardware_profiles?.[hwId]);
+  const routers = fixedAscendTransfer(activePreset, taxonomy.hardware_profiles[hwId])?.routers;
   const poolPreset = activePreset?.pd_launch && activePreset;
   if (poolPreset) {
-    if (!routers.includes(applied.pdRouter)) applied.pdRouter = sel.pd_router;
+    if (!routers) applied.pdRouter = sel.pd_router;
     applied.pdConnector = sel.pd_connector;
     applied.dcp = poolPreset.roles.decode.dcp ?? sel.dcp ?? 1;
   }
@@ -323,9 +323,7 @@ export function renderCommand(recipe, variantKey, strategy, hwId, nodeCount, fea
   }
   if (result.frontendRequired) applied.frontend = result.frontendRequired;
   if (result.pdRouter) applied.pdRouter = result.pdRouter;
-  if (applied.pdConnector === "mooncake_ascend" || result.kvConnector?.selected === "mooncake_ascend") {
-    applied.pdConnector = result.kvConnector?.selected ?? null;
-  }
+  if (applied.pdConnector === "mooncake_ascend") applied.pdConnector = result.kvConnector?.selected ?? null;
   if (opts.out) Object.assign(opts.out, applied);
   if (strict && ["ascend", "motor"].includes(sel.pd_router) && result.routerUnavailableReason) {
     throw new Error(`Invalid preset ${presetPick}${pointPick ? ` at point ${pointPick}` : ""} in ${recipe.hf_id} (${hwId} / ${strategy}): ${result.routerUnavailableReason}`);
@@ -358,8 +356,7 @@ export function renderCommand(recipe, variantKey, strategy, hwId, nodeCount, fea
   const hubInstall = hubPipInstall(recipe, variant, hwProfile, hwId, taxonomy);
   const base = {
     hardware: hwId,
-    ...(routers.length && (activePreset.supported_pd_routers || sel.pd_router === "motor")
-      ? { supported_pd_routers: routers } : {}),
+    ...(routers && { supported_pd_routers: routers }),
     ...(dockerMeta.vllmVersion && !result.dockerUnavailable ? { docker_vllm_version: dockerMeta.vllmVersion } : {}),
     strategy,
     variant: variantKey,
@@ -977,7 +974,7 @@ export function resolveSelection(recipe, query, strategies, taxonomy, { poolInpu
     if (!eff?.pd_launch) {
       pcpDeployment = pdPcpDeployment(pdRecipe, hwProfile, hwId, eff?.select);
       instanceTransfer = pdInstanceTransfer(eff?.roles);
-      layoutRouters = pdLayoutRouters(pdRecipe, hwProfile, hwId, eff?.select, pcpDeployment ?? instanceTransfer, eff);
+      layoutRouters = pdLayoutRouters(pdRecipe, hwProfile, hwId, eff?.select, fixedTransfer ?? pcpDeployment ?? instanceTransfer);
       fixedRoleModes = Object.fromEntries(["prefill", "decode"].map((r) => [r, fixedPdRoleMode(pdRecipe, r, hwProfile, hwId)]));
     }
     const poolModes = pdPoolModes(recipe);
@@ -1038,7 +1035,7 @@ export function resolveSelection(recipe, query, strategies, taxonomy, { poolInpu
       advancedArgs: advanced.flatMap((id) => advancedById[id].args || []),
       kvInstances: { count: kvInstances >= 1 && kvInstances <= 16 ? kvInstances : undefined, current: Math.max(0, parseIntParam(get("kv_instance")) ?? 0) },
       frontend,
-      pdRouter: fixedTransfer?.router ?? (layoutRouters && !layoutRouters.includes(pdRouter) ? layoutRouters[0] : pdRouter),
+      pdRouter: layoutRouters && !layoutRouters.includes(pdRouter) ? layoutRouters[0] : pdRouter,
       pdTransport: recipe.model?.smg_grpc && get("pd_transport") === "grpc" ? "grpc" : "http",
       dcp: dcp >= 1 ? dcp : null,
       pdConnector: fixedTransfer?.connector ?? pcpDeployment?.connector ?? instanceTransfer?.connector ?? pdConnector,

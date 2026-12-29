@@ -1,5 +1,5 @@
 import { ascendDockerArgv, ascendDockerFlags, ascendDockerOptions, ascendWorkerMounts } from "./ascend-docker.js";
-import { ascendPdRouters, buildMotorRouter, coordinatorPorts, directCoordinatorBind, fixedAscendTransfer, motorLayerwise } from "./motor-router.js";
+import { buildMotorRouter, fixedAscendTransfer, motorLayerwise } from "./motor-router.js";
 import { reserveTransferPorts } from "./transfer-ports.js";
 import { resolveInstanceTopology, supportsDcpSize, validateInstanceDeviceIds, validateInstanceDeviceMask } from "./instance-topology.js";
 import { poolProcessFlags, poolRoleMeta, renderAscendPoolLaunch, renderSingleEnginePool, singleEnginePoolConnector, validateSingleEnginePool, verifyPoolProcessFlags } from "./ascend-pool-launch.js";
@@ -644,10 +644,8 @@ export function fixedPdRoleMode(recipe, role, hwProfile, hwProfileId) {
 // The first choice is the fallback for a stale shared link or builder pick.
 // PCP and independent instances pin the router and connector. Plain DP supports the
 // native router when the preset selects the Ascend router.
-export function pdLayoutRouters(recipe, hwProfile, hwProfileId, select, requiredTransfer, preset) {
-  const routers = ascendPdRouters(preset, hwProfile);
-  if (routers.length && (preset.supported_pd_routers || select?.pd_router === "motor")) return routers;
-  if (requiredTransfer) return [requiredTransfer.router];
+export function pdLayoutRouters(recipe, hwProfile, hwProfileId, select, requiredTransfer) {
+  if (requiredTransfer) return requiredTransfer.routers ?? [requiredTransfer.router];
   if (!["prefill", "decode"].some((role) => pdRoleValue(recipe, role, "dp", hwProfile, hwProfileId) != null)) return null;
   return hwProfile?.brand === "Huawei" && select?.pd_router === "ascend" ? ["ascend", "vllm"] : ["vllm"];
 }
@@ -2437,14 +2435,11 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
 
   let smgGrpc = !!smg && pdTransport === "grpc";
   const ascendReason = hub?.unsupported_routers?.ascend || ascendPdUnavailableReason(strategy, hwProfile, presetSelect, "pd_router");
-  const motorReason = hubRouterReason || ascendReason || (fixedTransfer?.router !== "motor"
-    || !isDynamoSupportedOnHardware(strategy.motor, hwProfile)
-    ? "MindIE Motor Coordinator requires a Huawei PD preset that enables Motor with Mooncake (Ascend)." : null);
-  const motor = pdRouter === "motor" && !motorReason ? strategy.motor : null;
-  // The worker launch contract (including PCP, explicit DP and instance
-  // layouts) stays Ascend under both HTTP routers.
+  // Both routers launch the same Ascend workers, including PCP and explicit DP.
+  const motor = fixedTransfer?.router === "motor" && !hubRouterReason ? strategy.motor : null;
   const ascend = motor || (pdRouter === "ascend" && !ascendReason) ? strategy.ascend : null;
   const routerKey = dynamo ? "dynamo" : smg ? "smg" : ascend ? "ascend" : "vllm";
+  const effectiveRouter = motor ? "motor" : routerKey;
   const externalDp = strategy[routerKey]?.data_parallel_lb === "external";
   const prefillPcp = pdRoleValue(recipe, "prefill", "pcp", hwProfile, hwProfileId)
     ?? parallelSizeForHardware(strategy.prefill?.pcp, hwProfile, hwProfileId) ?? 1;
@@ -2459,7 +2454,6 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
     return meta.dpLocal === 1 ? "--data-parallel-rank" : "--data-parallel-start-rank";
   };
   if (pdRouter === "ascend" && !ascend) routerUnavailableReason = ascendReason;
-  if (pdRouter === "motor" && !motor) routerUnavailableReason = motorReason;
 
   // One pool topology drives the node command, router endpoints and connector
   // metadata. Presets mount their role TP/PP here, before any of those consume it.
@@ -2590,7 +2584,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
   if (pdConnectorSel && pdConnectorPick && pdConnectorSel === pdConnectorPick) {
     pdConnectorUnavailable = (pdConnectorSel === "mooncake_ascend"
       && ascendPdUnavailableReason(strategy, hwProfile, presetSelect, "pd_connector"))
-      || pdConnectorUnavailableReason(strategy.connectors[pdConnectorSel], hwProfile, motor ? "motor" : routerKey);
+      || pdConnectorUnavailableReason(strategy.connectors[pdConnectorSel], hwProfile, effectiveRouter);
     if (pdConnectorUnavailable) pdConnectorSel = pdConnectorKey(strategy);
   }
   const pdConnector = pdConnectorSel ? strategy.connectors[pdConnectorSel] : null;
@@ -2610,7 +2604,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
   }
   if (pdHasPcp) {
     if (!deployment || routerKey !== deployment.router || pdConnectorSel !== deployment.connector
-        || (pdRouter && !motor && pdRouter !== routerKey) || (pdConnectorPick && pdConnectorPick !== pdConnectorSel)) {
+        || (pdRouter && pdRouter !== effectiveRouter) || (pdConnectorPick && pdConnectorPick !== pdConnectorSel)) {
       throw new RangeError(ascendPdPcp ? "PD prefill: Ascend PCP requires an Ascend Router and Mooncake preset."
         : "PD prefill: native PCP requires vLLM Router with the NIXL connector.");
     }
@@ -3707,11 +3701,12 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
       let layerwise = false;
       const instanceEndpoints = (role, meta, args) => {
         const final = dedupeArgs(args);
-        if (motor) layerwise ||= motorLayerwise(rawTransferConfigOf(final));
+        const config = (motor || hasPdInstances) && rawTransferConfigOf(final);
+        if (motor) layerwise ||= motorLayerwise(config);
         const fallback = (ascendPdPcp || hasPdInstances) && final.includes("--port") ? NaN : 8000;
         const port = structuredPd ? workerPort(role, final, 8000) : Number(lastFlagValue(final, "--port") ?? fallback);
         if (hasPdInstances) {
-          const name = recordPdInstanceTransfer(rawTransferConfigOf(final), role, meta, { prefill: pMeta, decode: dMeta }, engineIds);
+          const name = recordPdInstanceTransfer(config, role, meta, { prefill: pMeta, decode: dMeta }, engineIds);
           if (transferConnector && name !== transferConnector) {
             throw new RangeError(`PD ${role}: instances must use matching transfer connectors (${transferConnector} and ${name}).`);
           }
@@ -3732,14 +3727,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
       const image = isDockerEnabled(recipe, variant, hwProfile)
         && computeDockerMeta(recipe, variant, hwProfile, hwProfileId, taxonomy, motor ? presetImage(preset.image)?.vllm : undefined).image;
       if (motor) {
-        const ports = coordinatorPorts(preset);
-        const host = directCoordinatorBind(preset, layerwise, { prefill: pMeta, decode: dMeta });
-        for (const group of [...prefill, ...decode]) {
-          if (group.some((ep) => ep.host === host && (ports.includes(ep.port) || ep.port === (preset.router_port ?? 30000))))
-            throw new RangeError("coordinator.bind conflicts with a worker port on " + host);
-        }
-        ascendRouter = buildMotorRouter({ motor, prefill, decode, layerwise, image, host,
-          port: "$ROUTER_PORT", coordinator: preset.coordinator });
+        ascendRouter = buildMotorRouter({ motor, prefill, decode, layerwise, image, coordinator: preset.coordinator });
       } else {
         const pEndpoints = prefill.flat();
         const dEndpoints = decode.flat();
