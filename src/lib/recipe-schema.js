@@ -435,7 +435,7 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
         const roles = obj({ prefill: role, decode: role });
         const select = obj({
           nodes: { type: "integer", minimum: 1 },
-          pd_router: { enum: ["vllm", "dynamo", "smg", "ascend"] },
+          pd_router: { enum: ["vllm", "dynamo", "smg", "ascend", "motor"] },
           pd_connector: { enum: Object.keys(strategies?.pd_cluster?.connectors || {}) },
           frontend: { enum: frontends },
           features: keyed({ type: "string" }, { anyOf: [{ type: "boolean" }, { type: "string" }] }, "true/false toggles a feature; a string picks that mode (and turns it on)"),
@@ -486,6 +486,10 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
           strategy: strategyId,
           data_parallel_lb: { const: "internal" },
           shared_node: { type: "boolean" },
+          supported_pd_routers: {
+            type: "array", minItems: 1, uniqueItems: true, items: { enum: ["ascend", "motor"] },
+            description: "Routers qualified for this Huawei Mooncake PD preset, including its default select.pd_router",
+          },
           router_port: routerPort,
           variants: { type: "array", minItems: 1, items: { type: "string" } },
           workload: { type: "string" },

@@ -55,13 +55,13 @@ function poolingExample(argv, modelId, conversion) {
   return null;
 }
 
-export function resolveClientCommands({ argv = [], prefillArgv = [], tasks = [], modelId, host: rawHost, port, endpoints, omniTask, client }) {
+export function resolveClientCommands({ argv = [], prefillArgv = [], tasks = [], modelId, host: rawHost, hostVariable, port, endpoints, omniTask, client }) {
   const host = normalizeClientHost(rawHost);
   const alias = optionValue(argv, "--served-model-name") ?? optionValue(prefillArgv, "--served-model-name");
   const requestModel = substitute(alias || modelId, endpoints);
   if (client) {
     const declared = renderJsonClient({
-      client, modelId: substitute(modelId, endpoints), servedModelName: alias && requestModel, host, port,
+      client, modelId: substitute(modelId, endpoints), servedModelName: alias && requestModel, host, hostVariable, port,
     });
     return { verifyCmd: declared.verify_command, benchCmd: declared.benchmark_command };
   }

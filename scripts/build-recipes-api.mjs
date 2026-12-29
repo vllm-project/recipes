@@ -763,6 +763,14 @@ function writePresetRenderings(recipe, hfId, strategies, taxonomy) {
       }
       const rendered = renderCommand(recipe, variantKey, strategy, hwId, nc, feats, strategies, taxonomy, pdNodes, null, key, pt?.key, true);
       if (!rendered) continue;
+      // Check every advertised router on the same workers, including fixed
+      // pd_launch stages. The static point still publishes just its default.
+      for (const router of rendered.supported_pd_routers || []) {
+        if (router === rendered.pd_router) continue;
+        const alternate = renderCommand(recipe, variantKey, strategy, hwId, nc, feats, strategies, taxonomy,
+          pdNodes, null, key, pt?.key, true, { linked: new Set(["pd_router"]), pdRouter: router });
+        if (alternate?.pd_router !== router) throw new Error(`${hfId} / ${key}: cannot render declared PD router ${router}`);
+      }
       out[pt?.key || "default"] = { ...(pt ? { label: pt.label, ...(pt.concurrency ? { concurrency: pt.concurrency } : {}) } : {}), ...rendered };
     }
     if (!Object.keys(out).length) continue;

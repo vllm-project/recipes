@@ -22,6 +22,7 @@ import { copySelectionMarkdown, selectionUrls } from "@/lib/recipe-markdown";
 import { poolClients, resolveClientModelId, resolveClientTarget } from "@/lib/recipe-clients";
 import { poolConfigView, poolProcessDescription, poolStageTabs } from "@/lib/pool-stage-view";
 import { attachPoolContainers } from "@/lib/ascend-pool-launch";
+import { fixedAscendTransfer } from "@/lib/motor-router";
 import { selectPdDecode, stepPdNodes } from "@/lib/pd-decode-selection";
 import ShellCode from "@/components/recipes/ShellCode";
 import { publishSelection, onPresetRequest } from "@/lib/selection-store";
@@ -177,7 +178,7 @@ function PopoverButton({ label, code, icon: Icon, disabled, disabledNote }) {
 // is a form for editing $VAR / NODE_N substitutions. Lives on each command
 // block header next to cURL/Bench so the user finds it where they realize
 // "this curl is hitting localhost — I need to point it elsewhere."
-function EndpointsPopoverButton({ clientHostKey, clientPortKey, clientPortHint, placeholders, endpoints, onChange, onReset, poolLayout, onApplyBindings }) {
+function EndpointsPopoverButton({ clientHostKey, clientPortKey, clientPortHint, placeholders, endpoints, onChange, onReset, poolLayout, onApplyBindings, needsRouterIp }) {
   const [open, setOpen] = useState(false);
   const [bindingError, setBindingError] = useState("");
   const [rect, setRect] = useState(null);
@@ -202,7 +203,7 @@ function EndpointsPopoverButton({ clientHostKey, clientPortKey, clientPortHint, 
     };
   }, [open]);
 
-  const clientHostHint = "localhost";
+  const clientHostHint = needsRouterIp ? "IPv4 reachable from Decode" : "localhost";
 
   const extras = placeholders.filter(
     (p) => !(p.kind === "var" && (p.name === clientHostKey || p.name === clientPortKey)),
@@ -769,7 +770,7 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
   });
   // PD router selection is only used under pd_cluster.
   const [pdRouter, setPdRouter] = useState(() =>
-    ["dynamo", "smg", "ascend"].includes(searchParams.get("pd_router")) ? searchParams.get("pd_router") : "vllm"
+    ["dynamo", "smg", "ascend", "motor"].includes(searchParams.get("pd_router")) ? searchParams.get("pd_router") : "vllm"
   );
   // PD KV transfer connector (pd_cluster.yaml `connectors`); null = the default.
   const [pdConnector, setPdConnector] = useState(() => {
@@ -1182,11 +1183,15 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
   const instanceTransfer = useMemo(() => activeServingStrategy === "pd_cluster" && !activePoolPreset ? pdInstanceTransfer(pdPreset?.roles) : null,
     [activeServingStrategy, activePoolPreset, pdPreset]);
   const requiredTransfer = activePoolPreset?.pd_launch
-    ? { router: activePoolPreset.select.pd_router, connector: activePoolPreset.select.pd_connector }
+    ? { router: pdSelect.pd_router, connector: pdSelect.pd_connector }
     : pcpDeployment ?? instanceTransfer;
-  const layoutRouters = activeServingStrategy === "pd_cluster" ? pdLayoutRouters(pdRecipe, hwProfile, hwId, pdSelect, requiredTransfer) : null;
-  const workerRouter = layoutRouters && !layoutRouters.includes(pdRouter) ? layoutRouters[0] : pdRouter;
-  const workerConnector = requiredTransfer?.connector ?? pdConnector;
+  const layoutRouters = activeServingStrategy === "pd_cluster"
+    ? pdLayoutRouters(pdRecipe, hwProfile, hwId, pdSelect, requiredTransfer, servingPreset) : null;
+  // Resolve both selections together, including stale Motor links to proxy-only presets.
+  const { router: presetRouter, connector: presetConnector } = fixedAscendTransfer(servingPreset, hwProfile, pdRouter) || {};
+  const requestedRouter = presetRouter ?? (pdRouter === "motor" ? "vllm" : pdRouter);
+  const workerRouter = layoutRouters && !layoutRouters.includes(requestedRouter) ? layoutRouters[0] : requestedRouter;
+  const workerConnector = presetConnector ?? requiredTransfer?.connector ?? pdConnector;
   const kvOffloadAllowedByStrategy = !pcpDeployment && strategyAllowsKvOffload(strategies[activeServingStrategy]);
   // Intel XPU: no KV-offload layer is validated on this backend, so gate every
   // option off (and force the effective selection to Off further down).
@@ -1526,7 +1531,7 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
       }
       if (sharePrefillRank > 0) q.set("prefill_rank", String(sharePrefillRank));
       if (shareDecodeRank > 0) q.set("decode_rank", String(shareDecodeRank));
-      q.set("pd_router", workerRouter === "ascend" ? result.pdRouter || "vllm" : workerRouter);
+      q.set("pd_router", ["ascend", "motor"].includes(workerRouter) ? result.pdRouter || "vllm" : workerRouter);
       if (workerConnector) {
         const useRenderedConnector = workerConnector === "mooncake_ascend" && !((hasDeviceSelection || instanceTransfer) && result.deploymentError);
         q.set("pd_connector", useRenderedConnector ? result.kvConnector?.selected || "" : workerConnector);
@@ -2001,10 +2006,13 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
   // the row shows vLLM Router active and synthesis ignores the pick.
   const dynamoOk = !hub?.unsupported_routers?.dynamo && isDynamoSupportedOnHardware(strategies.pd_cluster?.dynamo, hwProfile);
   const ascendVisible = hwProfile.brand === "Huawei";
-  const lockedLayout = activePoolPreset?.pd_launch ? "pool" : instanceTransfer ? "instance" : pcpDeployment ? "PCP" : null;
+  const motorVisible = ascendVisible && strategies.pd_cluster?.motor && layoutRouters?.includes("motor");
+  const lockedLayout = activePoolPreset?.pd_launch ? "pool" : instanceTransfer ? "instance"
+    : pcpDeployment ? "PCP" : presetConnector ? "preset" : null;
   const layoutRouterReason = (router) => layoutRouters && !layoutRouters.includes(router)
     ? `The selected ${lockedLayout || "DP"} layout supports ${layoutRouters.map((r) => strategies.pd_cluster?.[r]?.display_name || "vLLM Router").join(" or ")}.` : null;
   const ascendReason = hub?.unsupported_routers?.ascend || ascendPdUnavailableReason(strategies[activeServingStrategy], hwProfile, pdSelect, "pd_router");
+  const motorReason = hub?.unsupported_routers?.motor || ascendReason;
   const ascendConnectorReason = ascendPdUnavailableReason(strategies[activeServingStrategy], hwProfile, pdSelect, "pd_connector");
   const smgReason = hub?.unsupported_routers?.smg || smgUnsupportedReason(recipe, strategies.pd_cluster, {
     prefill: { parallelism: effPdPrefillPar }, decode: { parallelism: effPdDecodePar },
@@ -2032,16 +2040,22 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
   // enforces this synchronously; clear stale state and URLs after the render.
   useEffect(() => {
     const updates = {};
-    if (ascendReason && pdRouter === "ascend") {
+    if (presetRouter && presetRouter !== pdRouter) {
+      setPdRouter(presetRouter);
+      updates.pd_router = presetRouter;
+    } else if (!presetRouter && ((ascendReason && pdRouter === "ascend") || pdRouter === "motor")) {
       setPdRouter("vllm");
       updates.pd_router = "";
     }
-    if (ascendConnectorReason && pdConnector === "mooncake_ascend") {
+    if (presetConnector && presetConnector !== pdConnector) {
+      setPdConnector(presetConnector);
+      updates.pd_connector = presetConnector;
+    } else if (ascendConnectorReason && pdConnector === "mooncake_ascend") {
       setPdConnector(null);
       updates.pd_connector = "";
     }
     if (Object.keys(updates).length) syncUrl(updates);
-  }, [ascendReason, ascendConnectorReason, pdRouter, pdConnector, syncUrl]);
+  }, [ascendReason, ascendConnectorReason, pdRouter, pdConnector, presetRouter, presetConnector, syncUrl]);
 
   const setPdPar = (role, mode) => {
     if (!pdModes.includes(mode)) return;
@@ -2328,14 +2342,14 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
   const isMultiNode = result.deployType === "multi_node";
   const isKvStore = result.deployType === "kv_store_lb";
   const modelId = resolveClientModelId(recipe, variant, result);
-  const { hostKey: clientHostKey, portKey: clientPortKey, port: clientPort } = resolveClientTarget(result);
+  const { hostKey: clientHostKey, portKey: clientPortKey, port: clientPort, host: defaultHost, hostVariable } = resolveClientTarget(result);
 
   // curl/bench target. PD / routed KV-store → router host:port; everyone else
   // (incl. single-instance Mooncake) → the vllm-serve node (head node for
   // multi-node TP). Defaults to localhost so the single-node demo case still
   // works copy-paste; user can fill the Cluster endpoints panel to point at a
   // real cluster.
-  const clientHost = endpoints[clientHostKey] || "localhost";
+  const clientHost = endpoints[clientHostKey] || defaultHost;
   const clientPortStr = endpoints[clientPortKey] || clientPort;
 
   // Apply cluster-endpoint substitution to all rendered command/env strings.
@@ -2389,9 +2403,9 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
   // not generally localhost and a wrong default would mislead the reader.
   const effectiveEndpoints = useMemo(() => {
     const defaults = { [clientPortKey]: clientPort };
-    if (!isMultiNode) defaults[clientHostKey] = "localhost";
+    if (!isMultiNode && !hostVariable) defaults[clientHostKey] = defaultHost;
     return { ...defaults, ...endpoints };
-  }, [clientPortKey, clientPort, isMultiNode, clientHostKey, endpoints]);
+  }, [clientPortKey, clientPort, isMultiNode, hostVariable, clientHostKey, defaultHost, endpoints]);
 
   const displayedResult = useMemo(() => {
     if (result.deploymentError || result.pdLaunch || result.singleEnginePool) return result;
@@ -2535,7 +2549,7 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
   const hwFullName = hwProfile?.brand
     ? `${hwProfile.brand} ${hwProfile.display_name || hwId}`
     : (hwProfile?.display_name || hwId);
-  const statusHeader = hwStatus === "verified" && !activeKvOffload && !["dynamo", "smg", "ascend-proxy"].includes(result.orchestrator) ? (
+  const statusHeader = hwStatus === "verified" && !activeKvOffload && !["dynamo", "smg", "ascend-proxy", "motor"].includes(result.orchestrator) ? (
     <span className="text-[11px] font-medium text-green-500 inline-flex items-center gap-1.5">
       <span className="inline-block w-1.5 h-1.5 rounded-full bg-green-500" />
       Verified on {hwFullName}
@@ -2952,6 +2966,7 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
     tasks: recipe.meta?.tasks,
     modelId,
     host: clientHost,
+    hostVariable: endpoints[clientHostKey] ? undefined : hostVariable,
     port: clientPortStr,
   });
   const benchCmd = clientBenchCmd && hubBenchPrefix + clientBenchCmd;
@@ -3004,6 +3019,7 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
           const endpointsControls = (
             <EndpointsPopoverButton
               clientHostKey={clientHostKey}
+              needsRouterIp={!!hostVariable}
               clientPortKey={clientPortKey}
               clientPortHint={clientPort}
               placeholders={placeholdersInUse}
@@ -3454,7 +3470,7 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
           {/* PD Router — which orchestrator fronts the prefill/decode pools.
               Nested under Strategy: it only exists for pd_cluster and never
               changes the pools, just the launcher + front door. */}
-          {activeServingStrategy === "pd_cluster" && (strategies.pd_cluster?.dynamo || strategies.pd_cluster?.smg || strategies.pd_cluster?.ascend) && (
+          {activeServingStrategy === "pd_cluster" && (strategies.pd_cluster?.dynamo || strategies.pd_cluster?.smg || strategies.pd_cluster?.ascend || motorVisible) && (
             <ConfigRow label="PD Router" nested>
               <PillGroup>
                 <Pill
@@ -3495,12 +3511,21 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
                 >
                   <span className="font-semibold">{strategies.pd_cluster.ascend.display_name || "Ascend Router"}</span>
                 </Pill>}
+                {motorVisible && <Pill
+                  active={effPdRouter === "motor"}
+                  pressed={effPdRouter === "motor"}
+                  disabled={!!motorReason || !!layoutRouterReason("motor")}
+                  onClick={() => selectPdRouter("motor")}
+                  title={layoutRouterReason("motor") || motorReason || `${strategies.pd_cluster.motor.display_name} — ${strategies.pd_cluster.motor.description}`}
+                >
+                  <span className="font-semibold">{strategies.pd_cluster.motor.display_name}</span>
+                </Pill>}
               </PillGroup>
               <p className="text-[11px] text-muted-foreground mt-2 leading-snug">
                 {effPdRouter === "dynamo"
                   ? strategies.pd_cluster.dynamo.description
                   : effPdRouter === "smg" ? (isSmgGrpc ? "SMG gRPC router with NIXL prefill/decode workers. Supports TP/TEP pools without KV offload." : strategies.pd_cluster.smg.description)
-                  : effPdRouter === "ascend" ? strategies.pd_cluster.ascend.description
+                  : effPdRouter === "ascend" || effPdRouter === "motor" ? strategies.pd_cluster[effPdRouter].description
                   : "vllm-router with --vllm-pd-disaggregation fronts the pools; each role is a `vllm serve` on its own HTTP port."}
                 {strategies.pd_cluster[effPdRouter]?.docs && (
                   <>
@@ -3517,7 +3542,7 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
                 )}
               </p>
               {result.routerUnavailableReason && (
-                <p className="text-[11px] text-amber-600 mt-2">{result.routerUnavailableReason} Showing vLLM Router commands.</p>
+                <p className="text-[11px] text-amber-600 mt-2">{result.routerUnavailableReason} Showing {result.router?.label || "vLLM Router"} commands.</p>
               )}
               {result.parserWarnings?.map((warning) => (
                 <p key={warning} className="text-[11px] text-amber-600 mt-2">{warning}</p>
@@ -5147,7 +5172,7 @@ function PdClusterBlock({ result, verifyCmd, benchCmd, statusHeader, onRankChang
       )}
       {layout && (worker || active.isRouter) && (
         <div className="px-4 pt-3 text-[11px] text-[var(--command-fg)]/55 font-mono leading-snug">
-          # {worker ? `${worker.host} · ${worker.id} · ${poolProcessDescription(worker)}` : `Proxy · ${result.router.host}:${result.router.port}`}
+          # {worker ? `${worker.host} · ${worker.id} · ${poolProcessDescription(worker)}` : `${result.pdRouter === "motor" ? result.router.label : "Proxy"} · ${result.router.host}:${result.router.port}`}
           {active.hint && <> · {active.hint}</>}
         </div>
       )}

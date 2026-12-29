@@ -35,10 +35,15 @@ export function resolveClientTarget(result, endpoints = {}) {
   const hostKey = routed ? "ROUTER_HOST" : deployType === "multi_node" ? "HEAD_IP" : "VLLM_HOST";
   const portKey = routed ? "ROUTER_PORT" : "VLLM_PORT";
   const defaultPort = result?.router?.port ?? optionValue(singleEngineArgv(result), "--port") ?? (isPd ? 30000 : hasKvRouter ? 30080 : 8000);
+  // A layerwise Coordinator listens on the address it advertises to Decode.
+  // Clients must use that same interface when no explicit target is supplied.
+  const routerIp = isPd && (result.pdRouter ?? result.pd_router) === "motor"
+    && optionValue(result.router?.argv, "--host") === "$ROUTER_HOST" && !endpoints[hostKey];
   return {
     hostKey,
     portKey,
-    host: normalizeClientHost(endpoints[hostKey]),
+    host: routerIp ? "$ROUTER_HOST" : normalizeClientHost(endpoints[hostKey]),
+    ...(routerIp && { hostVariable: hostKey }),
     port: String(endpoints[portKey] || defaultPort),
   };
 }
@@ -107,7 +112,7 @@ export function renderJsonClient({ client, modelId, servedModelName, host: rawHo
   const requestModel = servedModelName || modelId;
   const body = JSON.stringify({ model: requestModel, ...client.request_body }, null, 2);
   // Only a declared proxy host variable may expand. Bound addresses and request data stay literal.
-  const variable = /^HOST_[A-Z0-9_]+$/.test(hostVariable ?? "") ? '"${' + hostVariable + '}"' : null;
+  const variable = /^(?:HOST_[A-Z0-9_]+|ROUTER_HOST)$/.test(hostVariable ?? "") ? '"${' + hostVariable + '}"' : null;
   const url = variable ? "http://" + variable + shellQuote(`:${port}${client.endpoint}`) : shellQuote(clientUrl(host, port, client.endpoint));
   // Keep the join at runtime: Next 15's minifier folds a literal array into
   // a template whose backslash-newlines become JavaScript line continuations.

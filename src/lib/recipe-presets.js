@@ -530,14 +530,15 @@ export function validatePresets(recipe, taxonomy, strategyIds, kvStoreIds = [], 
       }
     }
     const isPd = p.strategy === "pd_cluster";
+    const brand = taxonomy?.hardware_profiles?.[p.hardware]?.brand;
     if (p.single_engine_pool) {
       try { validateSingleEnginePool(p, taxonomy?.hardware_profiles?.[p.hardware]); }
       catch (error) { errors.push(`${where}: ${error.message}`); }
     } else if (p.pd_launch || isAscendPoolOption(p.select?.kv_offload)) {
-      if (!isPd || taxonomy?.hardware_profiles?.[p.hardware]?.brand !== "Huawei"
-          || p.select?.pd_router !== "ascend" || p.select?.pd_connector !== "mooncake_ascend"
+      if (!isPd || brand !== "Huawei"
+          || !["ascend", "motor"].includes(p.select?.pd_router) || p.select?.pd_connector !== "mooncake_ascend"
           || !isAscendPoolOption(p.select?.kv_offload) || !p.pd_launch) {
-        errors.push(`${where}: pd_launch requires a Huawei pd_cluster preset, Ascend router, Mooncake PD connector and an Ascend Store backend`);
+        errors.push(`${where}: pd_launch requires a Huawei pd_cluster preset, Ascend Router or Motor, Mooncake PD connector and an Ascend Store backend`);
       }
       if (p.default || !p.variants?.length) errors.push(`${where}: fixed pool layouts must be opt-in and name the qualified variants`);
       if (p.pd_launch) {
@@ -574,9 +575,19 @@ export function validatePresets(recipe, taxonomy, strategyIds, kvStoreIds = [], 
     const checkSelect = (s, at) => {
       if (!s) return;
       if (s.pd_router !== undefined && !isPd) errors.push(`${at}.pd_router: only a pd_cluster preset picks a PD router`);
+      // Points may change the default router, but inherit the preset's supported set.
+      const router = s.pd_router ?? p.select?.pd_router;
+      if (p.supported_pd_routers || router === "motor") {
+        if (!isPd || brand !== "Huawei") errors.push(`${at}.pd_router: Motor and supported_pd_routers require a Huawei pd_cluster preset`);
+        if (p.supported_pd_routers && (!Array.isArray(p.supported_pd_routers) || !p.supported_pd_routers.includes(router))) {
+          errors.push(`${at}.pd_router: select a router listed in ${where}.supported_pd_routers`);
+        }
+        if ((s.pd_connector ?? p.select?.pd_connector) !== "mooncake_ascend") {
+          errors.push(`${at}.pd_connector: Motor and supported_pd_routers require mooncake_ascend`);
+        }
+      }
       if (s.pd_connector !== undefined) {
         const c = pdConnectors[s.pd_connector];
-        const brand = taxonomy?.hardware_profiles?.[p.hardware]?.brand;
         if (!isPd) errors.push(`${at}.pd_connector: only a pd_cluster preset picks a KV transfer connector`);
         else if (!c) errors.push(`${at}.pd_connector: unknown connector "${s.pd_connector}"`);
         else if (c.brands?.length && !c.brands.includes(brand)) errors.push(`${at}.pd_connector: ${s.pd_connector} doesn't run on ${p.hardware} (${c.brands.join(" / ")} only)`);
@@ -691,7 +702,7 @@ export function validatePresets(recipe, taxonomy, strategyIds, kvStoreIds = [], 
     checkDelta(p, where);
     checkCompanions(p, where);
     checkTopology(p, where);
-    checkSelect(p.select, `${where}.select`);
+    checkSelect(p.select || {}, `${where}.select`);
     checkRoles(p, where);
     const points = presetPoints(p);
     if (!points.length) checkWidths(p, where);

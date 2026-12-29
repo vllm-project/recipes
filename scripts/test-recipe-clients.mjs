@@ -13,6 +13,7 @@ import { buildVariantRendering, renderCommand, resolveSelection } from "../src/l
 import { selectionMarkdown } from "../src/lib/recipe-markdown.js";
 import { resolveCommand } from "../src/lib/command-synthesis.js";
 import { resolveOmniTasks } from "../src/lib/omni-tasks.js";
+import { ascendPdRecipe, ascendPdPools } from "./fixtures/ascend-pd.mjs";
 
 const load = (url) => yaml.load(fs.readFileSync(url, "utf8"));
 const taxonomy = load(new URL("../taxonomy.yaml", import.meta.url));
@@ -126,6 +127,35 @@ test("targets preserve single, multi, PD and routed/routerless KV behavior", () 
     assert.ok(clients.benchmark_command.includes("--port 12345"));
     assert.ok(clients.benchmark_command.includes("--model example/alternate-checkpoint"));
   }
+});
+
+test("Motor clients use the Coordinator's advertised IPv4 address for layerwise transfer", () => {
+  const recipe = ascendPdRecipe();
+  recipe.client = fixture.client;
+  const preset = recipe.presets.ascend_pd;
+  preset.select.pd_router = "motor";
+  const render = () => resolveCommand(recipe, "default", "pd_cluster", preset.hardware, [], strategies, taxonomy,
+    [], 2, ascendPdPools(), {}, null, null, "python", "motor", "http", null, "ascend_pd", null, "mooncake_ascend");
+  assert.equal(resolveClientTarget(render()).host, "localhost");
+  for (const role of Object.values(preset.roles)) {
+    role.json_args["--kv-transfer-config"] = { kv_connector_extra_config: { use_layerwise: true } };
+  }
+  const result = render();
+  const target = resolveClientTarget(result);
+  assert.equal(target.host, "$ROUTER_HOST");
+  assert.deepEqual(resolveClientTarget({ deploy_type: "pd_cluster", pd_router: "motor", router: result.router }), target);
+  const generated = resolveClientCommands({ modelId: recipe.model.model_id, ...target });
+  assert.ok(generated.verifyCmd.includes("$ROUTER_HOST"));
+  assert.ok(generated.benchCmd.includes("--host $ROUTER_HOST"));
+  const clients = renderRecipeClients(recipe, "default", result);
+  const ui = resolveClientCommands({ client: recipe.client, modelId: clients.model_id, ...target });
+  assert.equal(ui.verifyCmd, clients.verify_command);
+  assert.equal(ui.benchCmd, clients.benchmark_command);
+  assert.ok(ui.verifyCmd.includes('http://"${ROUTER_HOST}":'));
+  assert.ok(ui.benchCmd.includes('--host "${ROUTER_HOST}"'));
+  const bound = renderRecipeClients(recipe, "default", result, { ROUTER_HOST: "192.0.2.1" });
+  assert.ok(bound.verify_command.includes("http://192.0.2.1:"));
+  assert.ok(bound.benchmark_command.includes("--host 192.0.2.1"));
 });
 
 const posixShell = [

@@ -67,9 +67,11 @@ When every variant's \`supported_hardware\` leaves out a whole brand (a recipe w
 A recipe vllm-ascend owns can also offer NVIDIA and AMD through generic variants (\`<variant>_generic\`): the same checkpoint with vLLM's defaults, derived at build time and not verified on that hardware. The recipe JSON lists them in \`source.derived.variants\` (generic → original variant); a configuration JSON rendering one carries \`derived: { from_variant, source, owner, verified: false }\`, and the Markdown says so under the description.
 
 Select the PD router and KV connector independently, subject to catalog compatibility.
-For Ascend, \`pd_router=ascend\` selects Ascend Router; \`pd_connector=mooncake_ascend\`
-selects Mooncake (Ascend). Each choice requires Ascend hardware, PD disaggregation
-and an active model preset that explicitly declares it in \`select\`.
+On Huawei hardware, Ascend PD presets can select Ascend Router (\`pd_router=ascend\`)
+or MindIE Motor Coordinator (\`pd_router=motor\`). Coordinator routes existing workers
+using \`pd_connector=mooncake_ascend\`. It leaves cluster deployment to the operator.
+Presets offering both list them in \`supported_pd_routers\`. The first entry in a
+rendering is the preset or point default. The effective router appears in \`pd_router\`.
 The catalog defaults to \`MooncakeConnectorV2\` with pool-size placeholders.
 Recipes can override the implementation and settings through existing named preset
 \`json_args\` edits, including when KV offload is composed; there is no name allowlist.
