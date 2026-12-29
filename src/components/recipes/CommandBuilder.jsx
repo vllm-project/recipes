@@ -7,6 +7,7 @@ import { track } from "@vercel/analytics";
 import { useSearchParams } from "next/navigation";
 import { changesPoolSelection, replaceQuery } from "@/lib/url-state";
 import { Copy, Check, Terminal, Gauge, Sparkles, ChevronDown, Package, Info, Zap, Globe, Wrench, Brain, ExternalLink } from "lucide-react";
+import { groupGpuCounts } from "@/lib/gpu-counts";
 import { checkpointLink } from "@/lib/checkpoint-link";
 import { brandsLabel, hiddenTwinVariants, variantDisplay, isUncoveredHardware, recipeCoverage, uncoveredHardwareReason } from "@/lib/recipe-coverage";
 import { formatInstanceTopology } from "@/lib/instance-topology";
@@ -1043,7 +1044,7 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
         return ai - bi;
       }
     );
-  }, [taxonomy]);
+  }, [taxonomy, recipe.meta?.hardware]);
 
   const hwProfile = taxonomy.hardware_profiles?.[hwId] || {};
   // A generic variant and its source show as one pill: whichever runs here.
@@ -2682,6 +2683,23 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
   if (isOmni) {
     const omniVariants = Object.entries(recipe.variants || {});
     const showOmniVariants = omniVariants.length > 1;
+    const hardwareState = (id, p) => {
+      const precisionOk = isPrecisionCompatible(p, currentVariant);
+      const variantHardwareOk = isVariantHardwareSupported(currentVariant, id, p);
+      const status = recipe.meta?.hardware?.[id];
+      const isUnsupported = status === "unsupported";
+      const scoped = scopedVariants || recipe.meta?.supported_variants?.[id];
+      const disabled = isUnsupported || (scoped
+        ? !pickFittingVariant(recipe, p, id)
+        : !precisionOk || !variantHardwareOk);
+      return { precisionOk, variantHardwareOk, status, isUnsupported, scoped, disabled };
+    };
+    const hardwareChoices = hwByBrand.map(([brand, profiles]) => [
+      brand, groupGpuCounts(profiles, hwId, hwProfile.gpu_count, (id, p) => !hardwareState(id, p).disabled),
+    ]);
+    const counts = hardwareChoices.flatMap(([, groups]) => groups)
+      .find(({ target }) => target[0] === hwId)?.choices || [];
+
     const omniTaskAxes = Array.isArray(recipe.omni?.task_axes)
       ? recipe.omni.task_axes.filter((axis) => axis?.id && Array.isArray(axis.options))
       : [];
@@ -2790,21 +2808,14 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
           <div className="rounded-xl border border-border divide-y divide-border">
             <ConfigRow label="Hardware">
               <div className="space-y-1.5">
-                {hwByBrand.map(([brand, profiles]) => (
+                {hardwareChoices.map(([brand, profiles]) => (
                   <div key={brand} className="flex flex-wrap items-center gap-2">
                     <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground/70 w-14 shrink-0">
                       {brand}
                     </span>
                     <PillGroup>
-                      {profiles.map(([id, p]) => {
-                        const precisionOk = isPrecisionCompatible(p, currentVariant);
-                        const variantHardwareOk = isVariantHardwareSupported(currentVariant, id, p);
-                        const status = recipe.meta?.hardware?.[id];
-                        const isUnsupported = status === "unsupported";
-                        const scoped = scopedVariants || recipe.meta?.supported_variants?.[id];
-                        const disabled = isUnsupported || (scoped
-                          ? !pickFittingVariant(recipe, p, id)
-                          : !precisionOk || !variantHardwareOk);
+                      {profiles.map(({ target: [id, p], choices }) => {
+                        const { precisionOk, variantHardwareOk, status, isUnsupported, scoped, disabled } = hardwareState(id, p);
                         const verifiedNote = status === "verified"
                           ? "\n\nVerified — author has tested this hardware end-to-end"
                           : "";
@@ -2826,7 +2837,7 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
                             title={reason}
                           >
                             <HwStatusDot status={status} />
-                            <span className="font-semibold">{p.display_name}</span>
+                            <span className="font-semibold">{choices.length > 1 ? p.gpu_model : p.display_name}</span>
                             {!p.unified_memory && p.vram_gb > 0 && p.gpu_count > 0 && (
                               <span className="text-muted-foreground ml-1.5 font-mono">
                                 {Math.round(p.vram_gb / p.gpu_count)}G/{acceleratorUnit(p)}
@@ -2840,6 +2851,25 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
                 ))}
               </div>
             </ConfigRow>
+
+            {counts.length > 1 && (
+              <ConfigRow label="GPU count">
+                <PillGroup>
+                  {counts.map(([id, p]) => (
+                    <Pill
+                      key={id}
+                      active={hwId === id}
+                      pressed={hwId === id}
+                      disabled={hardwareState(id, p).disabled}
+                      onClick={() => selectHardware(id)}
+                      title={p.description}
+                    >
+                      {p.gpu_count}
+                    </Pill>
+                  ))}
+                </PillGroup>
+              </ConfigRow>
+            )}
 
             {showOmniTaskRow && (
               <ConfigRow
@@ -2914,6 +2944,7 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
                 <PillGroup>
                   {omniVariants.map(([key, v]) => {
                     const reason = scopedVariants && variantUnavailableReason(recipe, key, hwId, hwProfile);
+                    const budget = variantVramMinimumGb(v, hwId);
                     const compatible = !reason && variantRunsOnHardware(hwProfile, v, hwId);
                     return (
                       <Pill
@@ -2922,12 +2953,12 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
                         disabled={!compatible}
                         onClick={() => compatible && selectVariant(key)}
                         title={compatible
-                          ? [v.description, "Min " + v.vram_minimum_gb + " GB to load."].filter(Boolean).join("\n\n")
+                          ? [v.description, "VRAM budget of " + budget + " GB."].filter(Boolean).join("\n\n")
                           : reason || "Unavailable on the selected hardware."
                         }
                       >
                         <span className="font-mono font-semibold">{(v.label || v.precision)?.toUpperCase()}</span>
-                        <span className="text-muted-foreground ml-1.5 font-mono">{v.vram_minimum_gb} GB</span>
+                        <span className="text-muted-foreground ml-1.5 font-mono">{budget} GB</span>
                       </Pill>
                     );
                   })}

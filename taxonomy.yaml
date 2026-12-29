@@ -27,6 +27,7 @@ model_hubs:
 hardware_profiles:
   # ── NVIDIA Hopper ──
   h100:
+    gpu_model: "H100"
     brand: NVIDIA
     generation: hopper
     compute_arch: sm90
@@ -36,7 +37,47 @@ hardware_profiles:
     vram_gb: 640
     multi_node: false
 
+  h100_1x:
+    gpu_model: "H100"
+    brand: NVIDIA
+    generation: hopper
+    compute_arch: sm90
+    display_name: "H100 1x"
+    description: "1 × NVIDIA H100 · 80 GB per GPU"
+    gpu_count: 1
+    vram_gb: 80
+    multi_node: false
+    scalable: false
+    restricted: true
+
+  h100_2x:
+    gpu_model: "H100"
+    brand: NVIDIA
+    generation: hopper
+    compute_arch: sm90
+    display_name: "H100 2x"
+    description: "2 × NVIDIA H100 · 80 GB per GPU"
+    gpu_count: 2
+    vram_gb: 160
+    multi_node: false
+    scalable: false
+    restricted: true
+
+  h100_4x:
+    gpu_model: "H100"
+    brand: NVIDIA
+    generation: hopper
+    compute_arch: sm90
+    display_name: "H100 4x"
+    description: "4 × NVIDIA H100 · 80 GB per GPU"
+    gpu_count: 4
+    vram_gb: 320
+    multi_node: false
+    scalable: false
+    restricted: true
+
   h200:
+    gpu_model: "H200"
     brand: NVIDIA
     generation: hopper
     compute_arch: sm90
@@ -46,9 +87,49 @@ hardware_profiles:
     vram_gb: 1128
     multi_node: false
 
+  h200_1x:
+    gpu_model: "H200"
+    brand: NVIDIA
+    generation: hopper
+    compute_arch: sm90
+    display_name: "H200 1x"
+    description: "1 × NVIDIA H200 · 141 GB per GPU"
+    gpu_count: 1
+    vram_gb: 141
+    multi_node: false
+    scalable: false
+    restricted: true
+
+  h200_2x:
+    gpu_model: "H200"
+    brand: NVIDIA
+    generation: hopper
+    compute_arch: sm90
+    display_name: "H200 2x"
+    description: "2 × NVIDIA H200 · 141 GB per GPU"
+    gpu_count: 2
+    vram_gb: 282
+    multi_node: false
+    scalable: false
+    restricted: true
+
+  h200_4x:
+    gpu_model: "H200"
+    brand: NVIDIA
+    generation: hopper
+    compute_arch: sm90
+    display_name: "H200 4x"
+    description: "4 × NVIDIA H200 · 141 GB per GPU"
+    gpu_count: 4
+    vram_gb: 564
+    multi_node: false
+    scalable: false
+    restricted: true
+
   # ── NVIDIA Blackwell ──
   # Specs follow semianalysis InferenceX GPU table (inferencex.semianalysis.com/gpu-specs).
   b200:
+    gpu_model: "B200"
     brand: NVIDIA
     generation: blackwell
     compute_arch: sm100
@@ -57,6 +138,45 @@ hardware_profiles:
     gpu_count: 8
     vram_gb: 1440
     multi_node: false
+
+  b200_1x:
+    gpu_model: "B200"
+    brand: NVIDIA
+    generation: blackwell
+    compute_arch: sm100
+    display_name: "B200 1x"
+    description: "1 × NVIDIA B200 · 180 GB per GPU"
+    gpu_count: 1
+    vram_gb: 180
+    multi_node: false
+    scalable: false
+    restricted: true
+
+  b200_2x:
+    gpu_model: "B200"
+    brand: NVIDIA
+    generation: blackwell
+    compute_arch: sm100
+    display_name: "B200 2x"
+    description: "2 × NVIDIA B200 · 180 GB per GPU"
+    gpu_count: 2
+    vram_gb: 360
+    multi_node: false
+    scalable: false
+    restricted: true
+
+  b200_4x:
+    gpu_model: "B200"
+    brand: NVIDIA
+    generation: blackwell
+    compute_arch: sm100
+    display_name: "B200 4x"
+    description: "4 × NVIDIA B200 · 180 GB per GPU"
+    gpu_count: 4
+    vram_gb: 720
+    multi_node: false
+    scalable: false
+    restricted: true
 
   gb200:
     brand: NVIDIA
@@ -70,6 +190,7 @@ hardware_profiles:
 
   # ── NVIDIA Blackwell Ultra ──
   b300:
+    gpu_model: "B300"
     brand: NVIDIA
     generation: blackwell
     compute_arch: sm103
@@ -78,6 +199,45 @@ hardware_profiles:
     gpu_count: 8
     vram_gb: 2144
     multi_node: false
+
+  b300_1x:
+    gpu_model: "B300"
+    brand: NVIDIA
+    generation: blackwell
+    compute_arch: sm103
+    display_name: "B300 1x"
+    description: "1 × NVIDIA B300 · 268 GB per GPU"
+    gpu_count: 1
+    vram_gb: 268
+    multi_node: false
+    scalable: false
+    restricted: true
+
+  b300_2x:
+    gpu_model: "B300"
+    brand: NVIDIA
+    generation: blackwell
+    compute_arch: sm103
+    display_name: "B300 2x"
+    description: "2 × NVIDIA B300 · 268 GB per GPU"
+    gpu_count: 2
+    vram_gb: 536
+    multi_node: false
+    scalable: false
+    restricted: true
+
+  b300_4x:
+    gpu_model: "B300"
+    brand: NVIDIA
+    generation: blackwell
+    compute_arch: sm103
+    display_name: "B300 4x"
+    description: "4 × NVIDIA B300 · 268 GB per GPU"
+    gpu_count: 4
+    vram_gb: 1072
+    multi_node: false
+    scalable: false
+    restricted: true
 
   gb300:
     brand: NVIDIA
@@ -152,6 +312,7 @@ hardware_profiles:
   # `restricted: true` keeps it out of the picker unless a recipe explicitly
   # lists it in `meta.hardware` (same pattern as the TPU profiles).
   rtx_pro_6000:
+    gpu_model: "RTX Pro 6000"
     brand: NVIDIA
     generation: blackwell
     compute_arch: sm120
@@ -167,6 +328,7 @@ hardware_profiles:
   # `restricted: true` keeps it out of the picker unless a recipe explicitly
   # lists it in `meta.hardware` (same pattern as the TPU profiles).
   rtx_pro_6000_2x:
+    gpu_model: "RTX Pro 6000"
     brand: NVIDIA
     generation: blackwell
     compute_arch: sm120
@@ -182,6 +344,7 @@ hardware_profiles:
   # `restricted: true` keeps it out of the picker unless a recipe explicitly
   # lists it in `meta.hardware` (same pattern as the TPU profiles).
   rtx_pro_6000_4x:
+    gpu_model: "RTX Pro 6000"
     brand: NVIDIA
     generation: blackwell
     compute_arch: sm120
@@ -225,6 +388,7 @@ hardware_profiles:
   # `restricted: true` keeps it out of the picker unless a recipe explicitly
   # lists it in `meta.hardware` (same pattern as the TPU profiles).
   rtx_pro_6000_8x:
+    gpu_model: "RTX Pro 6000"
     brand: NVIDIA
     generation: blackwell
     compute_arch: sm120
