@@ -1,4 +1,8 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { resolveCommand } from "../src/lib/command-synthesis.js";
 import { selectionMarkdown } from "../src/lib/recipe-markdown.js";
@@ -69,6 +73,66 @@ test("the active preset and point determine the router default and the allowed c
   assert.ok(baseline.selection.adjusted.some((a) => a.param === "pd_router"));
 });
 
+test("direct CPCD uses the configured bind and timeout without requiring a config file", () => {
+  const recipe = ascendPdRecipe(), p = recipe.presets.ascend_pd;
+  const original = read(recipe).rendering;
+  p.supported_pd_routers = ["ascend", "motor"];
+  p.coordinator = { bind: "127.0.0.1", startup_timeout: 1800 };
+  const motor = () => read(recipe, { pd_router: "motor" }).rendering;
+  const r = motor();
+  assert.deepEqual(values(r.router.argv, "--host"), ["127.0.0.1"]);
+  assert.deepEqual(values(r.router.argv, "--startup-timeout"), ["1800"]);
+  assert.doesNotMatch(r.router.command, /--config|coord-ports/);
+  assert.doesNotMatch(r.router.dockerCommand, /--volume/);
+  assert.deepEqual(r.prefill, original.prefill);
+  assert.deepEqual(r.decode, original.decode);
+  assert.deepEqual(read(recipe).rendering.router, original.router);
+  p.coordinator.bind = "${PREFILL_NODE_1}";
+  assert.deepEqual(values(motor().router.argv, "--host"), ["$PREFILL_NODE_1"]);
+  p.coordinator.bind = "$ROUTER_HOST";
+  assert.deepEqual(values(motor().router.argv, "--host"), ["$ROUTER_HOST"]);
+  p.coordinator = { bind: "$PREFILL_NODE_1", config: { inference_workers_config: { worker_metaserver_base_port: 0 } } };
+  assert.ok(motor().router.command.includes('"worker_metaserver_base_port": 0'));
+  p.coordinator.config.api_config = { coordinator_obs_port: 8001 };
+  assert.throws(() => resolveCommand(recipe, "default", "pd_cluster", p.hardware, [], strategies, taxonomy,
+    [], 2, null, {}, null, null, "python", "motor", "http", null, "ascend_pd", null, "mooncake_ascend"), /worker port/);
+});
+
+test("native and Docker launchers prepare the same Coordinator JSON before startup", (t) => {
+  const recipe = sharedAscendPdRecipe("ascend_950dt"), p = recipe.presets.ascend_pd;
+  p.select.pd_router = "motor";
+  const config = { api_config: { coordinator_obs_port: 18082 } };
+  p.coordinator = { bind: "$PD_WORKER_HOST", config };
+  const resolved = read(recipe);
+  const { router } = resolved.rendering;
+  assert.deepEqual(router.config, config);
+  assert.deepEqual(values(router.argv, "--config"), ["./coord-ports.json"]);
+  assert.deepEqual(values(router.argv, "--startup-timeout"), []);
+  const page = "https://recipes.vllm.ai/test/Ascend-PD";
+  assert.ok(selectionMarkdown(recipe, resolved, { taxonomy, strategies, urls: { page, json: page + ".json" } }).includes(router.command));
+  const shell = process.platform === "win32" ? join(process.env.ProgramFiles || "C:/Program Files", "Git/bin/bash.exe") : "/bin/sh";
+  if (!existsSync(shell)) return t.skip("POSIX shell required");
+  const cwd = mkdtempSync(join(tmpdir(), "motor config "));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const run = (tool, command) => {
+    const script = `${tool}() { test -s ./coord-ports.json && printf '%s\\0' "$@"; }
+PD_WORKER_HOST=192.0.2.1
+ROUTER_PORT=18085
+${command}`;
+    const args = execFileSync(shell, ["-c", script], { cwd, encoding: "utf8" }).split("\0").slice(0, -1);
+    const file = join(cwd, "coord-ports.json");
+    assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), config);
+    rmSync(file);
+    return args;
+  };
+  const native = run("python3", router.command);
+  assert.deepEqual(values(native, "--host"), ["192.0.2.1"]);
+  assert.deepEqual(values(native, "--config"), ["./coord-ports.json"]);
+  const docker = run("docker", router.dockerCommand);
+  assert.match(values(docker, "--volume")[0], /motor config .*\/coord-ports\.json:\/etc\/coord-ports\.json:ro$/);
+  assert.deepEqual(docker.slice(docker.indexOf("-m")), native.map((arg) => arg === "./coord-ports.json" ? "/etc/coord-ports.json" : arg));
+});
+
 test("a Coordinator-only shared-host preset uses internal DP HTTP listeners and a reachable CDP host", () => {
   const recipe = sharedAscendPdRecipe("ascend_950dt");
   const p = recipe.presets.ascend_pd;
@@ -89,6 +153,17 @@ test("a Coordinator-only shared-host preset uses internal DP HTTP listeners and 
   const md = selectionMarkdown(recipe, read(recipe), { strategies, taxonomy, urls: { page, json: page + ".json" } });
   assert.ok(md.includes('export ROUTER_PORT="${ROUTER_PORT:-30000}"'));
   assert.match(md, /IPv4 address reachable from Decode/);
+  p.coordinator = { bind: "192.0.2.21", config: { inference_workers_config: { worker_metaserver_base_port: 18090 } } };
+  assert.deepEqual(values(read(recipe).rendering.router.argv, "--host"), ["192.0.2.21"]);
+  const bound = selectionMarkdown(recipe, read(recipe), { taxonomy, strategies, urls: { page, json: page + ".json" } });
+  assert.doesNotMatch(bound, /Set `ROUTER_HOST`/);
+  const direct = () => resolveCommand(recipe, "default", "pd_cluster", p.hardware, [], strategies, taxonomy,
+    [], 2, null, {}, null, null, "python", "motor", "http", null, "ascend_pd", null, "mooncake_ascend");
+  p.coordinator.config.inference_workers_config.worker_metaserver_base_port = 0;
+  assert.throws(direct, /nonzero.*CDP/);
+  p.coordinator = { bind: "0.0.0.0" };
+  assert.throws(direct, /reachable/);
+  delete p.coordinator;
   for (const role of Object.values(p.roles)) {
     role.json_args["--kv-transfer-config"] = { kv_connector: "MooncakeLayerwiseConnector" };
   }

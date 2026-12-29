@@ -5,6 +5,7 @@
 export const CLIENT_ENDPOINT_PATTERN = "^/(?!/)[A-Za-z0-9._~/-]*$";
 export const CLIENT_RESERVED_BENCHMARK_ARG_PATTERN = "^(?:--(?:model|served[-_]model[-_]name|host|port|endpoint|backend|base[-_]url|dataset(?:[-_]name)?)(?:[=\\s]|$)|-m)";
 const RESERVED_BENCHMARK_ARG_RE = new RegExp(CLIENT_RESERVED_BENCHMARK_ARG_PATTERN);
+const CLIENT_HOST_VARIABLE = /^(?:HOST_[A-Z0-9_]+|ROUTER_HOST|PD_WORKER_HOST|(?:PREFILL|DECODE)_NODE_\d+)$/;
 
 export function optionValue(argv = [], flag) {
   for (let i = argv.length - 1; i >= 0; i--) {
@@ -32,18 +33,19 @@ export function resolveClientTarget(result, endpoints = {}) {
   const isPd = deployType === "pd_cluster";
   const hasKvRouter = deployType === "kv_store_lb" && !!result.router;
   const routed = isPd || hasKvRouter;
-  const hostKey = routed ? "ROUTER_HOST" : deployType === "multi_node" ? "HEAD_IP" : "VLLM_HOST";
+  // A Coordinator bound to a worker address shares that worker's endpoint
+  // input. A saved ROUTER_HOST from another deployment must not replace it.
+  const bind = isPd && (result.pdRouter ?? result.pd_router) === "motor"
+    ? optionValue(result.router?.argv, "--host") : undefined;
+  const variable = bind?.startsWith("$") && CLIENT_HOST_VARIABLE.test(bind.slice(1)) ? bind.slice(1) : null;
+  const hostKey = variable || (routed ? "ROUTER_HOST" : deployType === "multi_node" ? "HEAD_IP" : "VLLM_HOST");
   const portKey = routed ? "ROUTER_PORT" : "VLLM_PORT";
   const defaultPort = result?.router?.port ?? optionValue(singleEngineArgv(result), "--port") ?? (isPd ? 30000 : hasKvRouter ? 30080 : 8000);
-  // A layerwise Coordinator listens on the address it advertises to Decode.
-  // Clients must use that same interface when no explicit target is supplied.
-  const routerIp = isPd && (result.pdRouter ?? result.pd_router) === "motor"
-    && optionValue(result.router?.argv, "--host") === "$ROUTER_HOST" && !endpoints[hostKey];
   return {
     hostKey,
     portKey,
-    host: routerIp ? "$ROUTER_HOST" : normalizeClientHost(endpoints[hostKey]),
-    ...(routerIp && { hostVariable: hostKey }),
+    host: normalizeClientHost(endpoints[hostKey] || (bind === "0.0.0.0" ? undefined : bind)),
+    ...(variable && !endpoints[hostKey] && { hostVariable: variable }),
     port: String(endpoints[portKey] || defaultPort),
   };
 }
@@ -112,7 +114,7 @@ export function renderJsonClient({ client, modelId, servedModelName, host: rawHo
   const requestModel = servedModelName || modelId;
   const body = JSON.stringify({ model: requestModel, ...client.request_body }, null, 2);
   // Only a declared proxy host variable may expand. Bound addresses and request data stay literal.
-  const variable = /^(?:HOST_[A-Z0-9_]+|ROUTER_HOST)$/.test(hostVariable ?? "") ? '"${' + hostVariable + '}"' : null;
+  const variable = CLIENT_HOST_VARIABLE.test(hostVariable ?? "") ? '"${' + hostVariable + '}"' : null;
   const url = variable ? "http://" + variable + shellQuote(`:${port}${client.endpoint}`) : shellQuote(clientUrl(host, port, client.endpoint));
   // Keep the join at runtime: Next 15's minifier folds a literal array into
   // a template whose backslash-newlines become JavaScript line continuations.

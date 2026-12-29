@@ -163,6 +163,51 @@ const posixShell = [
   process.platform === "win32" && path.join(process.env.ProgramFiles || "C:/Program Files", "Git/bin/bash.exe"),
   "/bin/sh",
 ].find((candidate) => candidate && fs.existsSync(candidate));
+
+test("Motor clients follow fixed and worker binds in both exports and the builder", () => {
+  const result = (bind) => ({
+    deployType: "pd_cluster", pdRouter: "motor",
+    router: { argv: ["python3", "-m", "coord", "--host", bind, "--port", "$ROUTER_PORT"], port: 18349 },
+  });
+  for (const bind of ["127.0.0.1", "192.0.2.9", "0.0.0.0"]) {
+    const target = resolveClientTarget(result(bind));
+    const host = bind === "0.0.0.0" ? "localhost" : bind;
+    assert.deepEqual(target, { hostKey: "ROUTER_HOST", host, portKey: "ROUTER_PORT", port: "18349" });
+    const clients = renderRecipeClients(fixture, "default", result(bind));
+    assert.ok(clients.verify_command.includes(`http://${host}:18349/`));
+    assert.ok(clients.benchmark_command.includes("--host " + host));
+  }
+  for (const name of ["PREFILL_NODE_1", "DECODE_NODE_12", "PD_WORKER_HOST"]) {
+    const deployment = result("$" + name);
+    const target = resolveClientTarget(deployment, { ROUTER_HOST: "stale.example" });
+    assert.equal(target.hostKey, name);
+    assert.equal(target.hostVariable, name);
+    assert.equal(target.host, "$" + name);
+    const clients = renderRecipeClients(fixture, "default", deployment);
+    const ui = resolveClientCommands({ client: fixture.client, modelId: clients.model_id, ...target });
+    assert.equal(ui.verifyCmd, clients.verify_command);
+    assert.equal(ui.benchCmd, clients.benchmark_command);
+    assert.ok(ui.verifyCmd.includes('http://"${' + name + '}":18349/'));
+    assert.ok(ui.benchCmd.includes('--host "${' + name + '}"'));
+    const endpoints = { [name]: "192.0.2.11", ROUTER_HOST: "stale.example", ROUTER_PORT: "31234" };
+    const bound = resolveClientTarget(deployment, endpoints);
+    assert.deepEqual(bound, { hostKey: name, host: "192.0.2.11", portKey: "ROUTER_PORT", port: "31234" });
+    const custom = renderRecipeClients(fixture, "default", deployment, endpoints);
+    assert.ok(custom.verify_command.includes("http://192.0.2.11:31234/"));
+    assert.ok(custom.benchmark_command.includes("--host 192.0.2.11"));
+    assert.ok(custom.benchmark_command.includes("--port 31234"));
+    if (posixShell) {
+      for (const client of [fixture.client, undefined]) {
+        const { verifyCmd, benchCmd } = resolveClientCommands({ client, modelId: clients.model_id, ...target });
+        const assign = name + "=192.0.2.11\n";
+        assert.ok(shellArgs("curl", assign + verifyCmd).some((arg) => arg.startsWith("http://192.0.2.11:18349/")));
+        const args = shellArgs("vllm", assign + benchCmd);
+        assert.equal(args[args.indexOf("--host") + 1], "192.0.2.11");
+      }
+    }
+  }
+});
+
 function shellArgs(name, command) {
   // Shadow executables and inspect real shell argv without contacting a server.
   const script = name + '() { printf "%s\\0" "$@"; }\n' + command;

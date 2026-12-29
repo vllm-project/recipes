@@ -447,6 +447,21 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
           obj({ vllm: { type: "string" }, dynamo: { type: "string" }, pip: strings, model_revision: { type: "string" } }),
         ] };
         const routerPort = { type: "integer", minimum: 1, maximum: 65535 };
+        // The Coordinator JSON takes precedence over CLI flags. Keep the HTTP
+        // listener and the generated PD topology under the renderer's control.
+        const coordinator = { ...obj({
+          bind: { type: "string", minLength: 1 },
+          startup_timeout: { type: "integer", minimum: 1 },
+          config: { ...obj({
+            api_config: { ...obj({
+              coordinator_api_mgmt_port: routerPort,
+              coordinator_obs_port: routerPort,
+            }), minProperties: 1 },
+            inference_workers_config: obj({
+              worker_metaserver_base_port: { type: "integer", minimum: 0, maximum: 65532 },
+            }, { required: ["worker_metaserver_base_port"] }),
+          }), minProperties: 1 },
+        }), minProperties: 1 };
         // Reconfigure a companion process, keyed by its id: a feature key,
         // `kv_offload:<option>` or `strategy:<strategy>` (`companions[].feature`).
         const companionOverrides = keyed({ pattern: "^((kv_offload|strategy):)?[a-z0-9][a-z0-9_]*$" }, {
@@ -462,6 +477,7 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
             .map((field) => [field, pdLaunch.properties[field]])), { minProperties: 1 }),
           shared_node: { type: "boolean" },
           router_port: routerPort,
+          coordinator,
           label: { type: "string" },
           concurrency: { type: "integer", minimum: 1 },
           description: { type: "string" },
@@ -491,6 +507,7 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
             description: "Routers qualified for this Huawei Mooncake PD preset, including its default select.pd_router",
           },
           router_port: routerPort,
+          coordinator,
           variants: { type: "array", minItems: 1, items: { type: "string" } },
           workload: { type: "string" },
           description: { type: "string" },

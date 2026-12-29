@@ -1,5 +1,5 @@
 import { ascendDockerArgv, ascendDockerFlags, ascendDockerOptions, ascendWorkerMounts } from "./ascend-docker.js";
-import { ascendPdRouters, buildMotorRouter, fixedAscendTransfer, motorLayerwise } from "./motor-router.js";
+import { ascendPdRouters, buildMotorRouter, coordinatorPorts, directCoordinatorBind, fixedAscendTransfer, motorLayerwise } from "./motor-router.js";
 import { reserveTransferPorts } from "./transfer-ports.js";
 import { resolveInstanceTopology, supportsDcpSize, validateInstanceDeviceIds, validateInstanceDeviceMask } from "./instance-topology.js";
 import { poolProcessFlags, poolRoleMeta, renderAscendPoolLaunch, renderSingleEnginePool, singleEnginePoolConnector, validateSingleEnginePool, verifyPoolProcessFlags } from "./ascend-pool-launch.js";
@@ -3732,8 +3732,14 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
       const image = isDockerEnabled(recipe, variant, hwProfile)
         && computeDockerMeta(recipe, variant, hwProfile, hwProfileId, taxonomy, motor ? presetImage(preset.image)?.vllm : undefined).image;
       if (motor) {
-        ascendRouter = buildMotorRouter({ motor, prefill, decode, layerwise, image,
-          host: layerwise ? "$ROUTER_HOST" : "0.0.0.0", port: "$ROUTER_PORT" });
+        const ports = coordinatorPorts(preset);
+        const host = directCoordinatorBind(preset, layerwise, { prefill: pMeta, decode: dMeta });
+        for (const group of [...prefill, ...decode]) {
+          if (group.some((ep) => ep.host === host && (ports.includes(ep.port) || ep.port === (preset.router_port ?? 30000))))
+            throw new RangeError("coordinator.bind conflicts with a worker port on " + host);
+        }
+        ascendRouter = buildMotorRouter({ motor, prefill, decode, layerwise, image, host,
+          port: "$ROUTER_PORT", coordinator: preset.coordinator });
       } else {
         const pEndpoints = prefill.flat();
         const dEndpoints = decode.flat();

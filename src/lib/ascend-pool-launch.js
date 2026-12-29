@@ -4,7 +4,7 @@ import { isEnvPassthrough } from "./env-format.js";
 import { applyEnvLayer } from "./recipe-env.js";
 import { createMemcacheConfig, memoryConfigCheck, newDramCheck, checkMemcacheEndpoints } from "./ascend-memcache-config.js";
 import { supportsDcpSize } from "./instance-topology.js";
-import { ascendPdRouters, buildMotorRouter } from "./motor-router.js";
+import { ascendPdRouters, buildMotorRouter, coordinatorPorts, isIPv4, validateCoordinator } from "./motor-router.js";
 // A process starts one command in a prepared container. Multiple commands
 // can participate in one model-parallel group or serve separate DP ranks.
 const roles = ["prefill", "decode"];
@@ -51,7 +51,7 @@ function roleDcp(preset, role) {
 function validBind(bind, hosts, ipv4Only = false) {
   if (typeof bind !== "string" || !bind) return false;
   if (hosts.some((host) => bind === "$" + poolHostVariable(host) || bind === "${" + poolHostVariable(host) + "}")) return true;
-  if (/^[.\d]+$/.test(bind)) return bind.split(".").length === 4 && bind.split(".").every((v) => /^(?:0|[1-9]\d{0,2})$/.test(v) && Number(v) <= 255);
+  if (/^[.\d]+$/.test(bind)) return isIPv4(bind);
   if (ipv4Only) return false;
   // URL's hostname parser validates IPv6, including compressed forms.
   if (bind.includes(":")) {
@@ -408,9 +408,11 @@ export function validateAscendPoolLaunch(preset, hardware, architecture) {
   if (!Array.isArray(hosts) || !hosts.length || hosts.some((h) => typeof h !== "string" || !validName.test(h)) || unique(hosts).length !== hosts.length)
     fail("hosts must be unique physical host IDs");
   if (!hosts.includes(proxy?.host) || !tcpPort(preset.router_port)) fail("proxy host or router_port is invalid");
-  if (proxy.bind != null && !validBind(proxy.bind, hosts, routers.includes("motor")))
-    fail(routers.includes("motor") ? "Motor requires an IPv4 address or declared host reference for proxy.bind"
-      : "proxy.bind requires a valid IP, hostname, or declared host reference");
+  if (proxy.bind != null && !validBind(proxy.bind, hosts))
+    fail("proxy.bind requires a valid IP, hostname, or declared host reference");
+  const motorBind = preset.coordinator?.bind ?? proxy.bind;
+  if (routers.includes("motor") && motorBind != null && !validBind(motorBind, hosts, true))
+    fail("Motor bind requires an IPv4 address or declared host reference");
   // Point deltas only apply supported role settings. Check the authored point
   // as well, so an independent service list cannot silently disappear on merge.
   const selectedPoint = preset.points?.[preset.point];
@@ -443,6 +445,8 @@ export function validateAscendPoolLaunch(preset, hardware, architecture) {
   const usedHosts = new Set([proxy.host]);
   const devices = new Map(), ports = new Map(), ipc = new Map();
   reserve(ports, proxy.host + ":" + preset.router_port, "proxy");
+  validateCoordinator(preset, hardware);
+  reserveCoordinatorPorts(ports, preset);
   for (const role of roles) {
     const cfg = preset.roles?.[role];
     if (!cfg || !positive(cfg.tp) || !positive(cfg.pp ?? 1) || !positive(cfg.pcp ?? 1) || !cfg.processes?.length)
@@ -549,7 +553,10 @@ export function validateAscendPoolLaunch(preset, hardware, architecture) {
   if (!unresolvedConnector && !storeWorkers.size) fail("a pool launch requires at least one process with AscendStoreConnector");
   // If every connector depends on defaults or JSON edits, only the final
   // worker argv can establish the live protocol. Still validate the proxy.
-  checkProxyMode(layout, proxy.bind, unresolvedConnector && !protocols.size ? null : protocols);
+  const proxyBind = routers.includes("ascend") ? proxy.bind : motorBind;
+  checkProxyMode(layout, proxyBind, unresolvedConnector && !protocols.size ? null : protocols);
+  if (preset.coordinator?.bind != null && protocols.has(layerwisePush))
+    checkLayerwiseBind(layout, motorBind);
   if (usedHosts.size !== hosts.length) fail("every declared host must be used");
   if (stages === undefined) return;
   const started = new Set();
@@ -852,6 +859,11 @@ export function renderSingleEnginePool(preset, argv, env, poolInputs = {}) {
       inputs, preflight_command: preflight, launch_command: launch, serve_argv: argv.map((arg) => template(arg, bindings)) } };
 }
 
+function reserveCoordinatorPorts(ports, preset) {
+  for (const port of coordinatorPorts(preset))
+    reserve(ports, preset.pd_launch.proxy.host + ":" + port, "coordinator.config");
+}
+
 function poolRouter(preset, layout, bindings, protocols, proxy, motor) {
   const host = layout.proxy.host, bind = layout.proxy.bind ?? "0.0.0.0";
   const port = preset.router_port;
@@ -875,7 +887,7 @@ function poolRouter(preset, layout, bindings, protocols, proxy, motor) {
         return { host: ip, port };
       });
     };
-    return { ...target, ...buildMotorRouter({ motor, host: target.bind, port, layerwise,
+    return { ...target, ...buildMotorRouter({ motor, host: target.bind, port, layerwise, coordinator: preset.coordinator,
       prefill: [group("prefill")], decode: [group("decode")] }) };
   }
 
@@ -952,6 +964,7 @@ export function renderAscendPoolLaunch({ preset, pdNodes, poolInputs = {}, build
     files.set(destination, { path, storage });
   }
   const ports = new Map([[layout.proxy.host + ":" + preset.router_port, "proxy"]]);
+  if (motor) reserveCoordinatorPorts(ports, preset);
   const ipc = new Map(), topology = topologyOf(preset, architecture), protocols = new Set(), storeWorkers = new Set();
   for (const role of roles) for (const worker of preset.roles[role].processes) {
     const base = build(role, worker);
@@ -1154,8 +1167,11 @@ export function renderAscendPoolLaunch({ preset, pdNodes, poolInputs = {}, build
   const pdLaunch = { ...layout, ...(poolMode && { pool_mode: poolMode, can_create_pool: canCreatePool }),
     backend: preset.select.kv_offload, preflight, inputs, steps };
   // A CDP callback and clients must use the same reachable interface.
-  if (motor && protocols.has(layerwisePush) && layout.proxy.bind == null)
-    pdLaunch.proxy = { ...layout.proxy, bind: "$" + poolHostVariable(layout.proxy.host) };
+  if (motor) {
+    const bind = preset.coordinator?.bind ?? layout.proxy.bind
+      ?? (protocols.has(layerwisePush) ? "$" + poolHostVariable(layout.proxy.host) : undefined);
+    if (bind !== undefined) pdLaunch.proxy = { ...layout.proxy, bind };
+  }
   const router = poolRouter(preset, pdLaunch, bindings, protocols, proxy, motor);
   if (poolMode === "existing") {
     delete pdLaunch.pool_config;

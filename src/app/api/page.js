@@ -72,6 +72,9 @@ or MindIE Motor Coordinator (\`pd_router=motor\`). Coordinator routes existing w
 using \`pd_connector=mooncake_ascend\`. It leaves cluster deployment to the operator.
 Presets offering both list them in \`supported_pd_routers\`. The first entry in a
 rendering is the preset or point default. The effective router appears in \`pd_router\`.
+When a Coordinator preset supplies auxiliary ports, \`router.config\` contains
+the JSON to write to \`./coord-ports.json\` before executing \`router.argv\`.
+The copyable \`router.command\` includes this preparation step.
 The catalog defaults to \`MooncakeConnectorV2\` with pool-size placeholders.
 Recipes can override the implementation and settings through existing named preset
 \`json_args\` edits, including when KV offload is composed; there is no name allowlist.

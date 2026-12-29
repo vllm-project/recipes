@@ -149,7 +149,7 @@ function serveSection(r) {
     const defaultPort = port === undefined ? "" : 'export ROUTER_PORT="${ROUTER_PORT:-' + port + '}"\n';
     if (r.router?.command) {
       out.push("", `### ${r.router.label || "Router"}`, "");
-      if (r.pd_router === "motor" && r.router.argv.includes("cdp")) {
+      if (r.pd_router === "motor" && r.router.argv.includes("cdp") && r.router.argv.includes("$ROUTER_HOST")) {
         out.push("Set `ROUTER_HOST` to the Coordinator IPv4 address reachable from Decode.", "");
       }
       if (r.router.install && !(r.orchestrator_install || []).some((i) => i.command === r.router.install)) out.push(fence(r.router.install), "");

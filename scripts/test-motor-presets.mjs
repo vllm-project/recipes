@@ -76,3 +76,48 @@ test("preset and point defaults must belong to the declared router list", () => 
   p.points = { bad: { label: "Bad", select: { pd_router: "ascend" } } };
   assert.match(errors(recipe).join("\n"), /points.bad.select.pd_router: .*supported_pd_routers/);
 });
+
+test("only Motor-enabled Huawei presets can configure the Coordinator", () => {
+  const { hf_id: _id, ...recipe } = ascendPdRecipe();
+  const p = recipe.presets.ascend_pd;
+  p.coordinator = { bind: "$PREFILL_NODE_1", startup_timeout: 1800 };
+  assert.match(errors(recipe).join("\n"), /coordinator.*Motor/);
+  p.supported_pd_routers = ["ascend", "motor"];
+  assert.ok(validate(recipe), JSON.stringify(validate.errors));
+  assert.deepEqual(errors(recipe), []);
+  for (const bind of ["127.1", "256.0.0.1", "host.example", "$HOST_P", "$DECODE_NODE_5", "$PD_WORKER_HOST", "$(pwd)"]) {
+    p.coordinator.bind = bind;
+    assert.match(errors(recipe).join("\n"), /coordinator.bind/, bind);
+  }
+  for (const options of [{}, { bind: 0 }, { startup_timeout: "120" }, { startup_timeout: 0 },
+    { startup_timeout: 0.5 }, { config: {} }, { config: "config.json" },
+    { config: { api_config: { coordinator_api_host: "0.0.0.0" } } },
+    { config: { api_config: { coordinator_api_infer_port: 8000 } } },
+    { config: { api_config: { coordinator_obs_port: 65536 } } },
+    { config: { inference_workers_config: { worker_metaserver_base_port: 65533 } } }]) {
+    p.coordinator = options;
+    assert.equal(validate(recipe), false, JSON.stringify(options));
+  }
+});
+
+test("point overrides preserve Coordinator defaults and validate effective port conflicts", () => {
+  const { hf_id: _id, ...recipe } = ascendPdRecipe();
+  const p = recipe.presets.ascend_pd;
+  p.select.pd_router = "motor";
+  p.coordinator = { startup_timeout: 1500, config: {
+    api_config: { coordinator_obs_port: 18082, coordinator_api_mgmt_port: 18081 },
+    inference_workers_config: { worker_metaserver_base_port: 18090 },
+  } };
+  p.points = { tuned: { label: "Tuned", router_port: 18085,
+    coordinator: { config: { api_config: { coordinator_obs_port: 18083 } } } } };
+  assert.ok(validate(recipe), JSON.stringify(validate.errors));
+  assert.deepEqual(errors(recipe), []);
+  const effective = effectivePreset(p, "tuned").coordinator;
+  assert.equal(effective.startup_timeout, 1500);
+  assert.deepEqual(effective.config.api_config, { coordinator_obs_port: 18083, coordinator_api_mgmt_port: 18081 });
+  assert.equal(p.coordinator.config.api_config.coordinator_obs_port, 18082);
+  for (const port of [18081, 18085, 18093]) {
+    p.points.tuned.coordinator.config.api_config.coordinator_obs_port = port;
+    assert.match(errors(recipe).join("\n"), /points.tuned: coordinator.config.*conflict/);
+  }
+});

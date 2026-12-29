@@ -178,7 +178,7 @@ function PopoverButton({ label, code, icon: Icon, disabled, disabledNote }) {
 // is a form for editing $VAR / NODE_N substitutions. Lives on each command
 // block header next to cURL/Bench so the user finds it where they realize
 // "this curl is hitting localhost — I need to point it elsewhere."
-function EndpointsPopoverButton({ clientHostKey, clientPortKey, clientPortHint, placeholders, endpoints, onChange, onReset, poolLayout, onApplyBindings, needsRouterIp }) {
+function EndpointsPopoverButton({ clientHostKey, clientPortKey, clientHostHint = "localhost", clientPortHint, placeholders, endpoints, onChange, onReset, poolLayout, onApplyBindings }) {
   const [open, setOpen] = useState(false);
   const [bindingError, setBindingError] = useState("");
   const [rect, setRect] = useState(null);
@@ -202,8 +202,6 @@ function EndpointsPopoverButton({ clientHostKey, clientPortKey, clientPortHint, 
       window.removeEventListener("keydown", onKey);
     };
   }, [open]);
-
-  const clientHostHint = needsRouterIp ? "IPv4 reachable from Decode" : "localhost";
 
   const extras = placeholders.filter(
     (p) => !(p.kind === "var" && (p.name === clientHostKey || p.name === clientPortKey)),
@@ -3019,7 +3017,7 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
           const endpointsControls = (
             <EndpointsPopoverButton
               clientHostKey={clientHostKey}
-              needsRouterIp={!!hostVariable}
+              clientHostHint={hostVariable ? "Coordinator IPv4 address" : defaultHost}
               clientPortKey={clientPortKey}
               clientPortHint={clientPort}
               placeholders={placeholdersInUse}

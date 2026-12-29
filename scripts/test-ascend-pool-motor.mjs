@@ -48,6 +48,53 @@ test("fixed PD keeps the proxy stage and all worker commands when switching to M
   assert.deepEqual(resolve(recipe, "ascend").rendering.router, original.router);
 });
 
+test("fixed PD prepares the Coordinator config on the router host and keeps the proxy unchanged", () => {
+  const recipe = poolRecipe(), preset = recipe.presets.pd;
+  preset.supported_pd_routers = ["ascend", "motor"];
+  preset.pd_launch.proxy.bind = "127.0.0.1";
+  const inputs = { "hosts.pd0.address": "192.0.2.10" };
+  const original = resolve(recipe, "ascend", inputs).rendering;
+  const config = {
+    api_config: { coordinator_api_mgmt_port: 18081, coordinator_obs_port: 18082 },
+    inference_workers_config: { worker_metaserver_base_port: 18090 },
+  };
+  preset.coordinator = { bind: "$HOST_PD0", startup_timeout: 1500, config };
+  const resolved = resolve(recipe, "motor", inputs);
+  const { router, clients, pd_launch, prefill, decode } = resolved.rendering;
+  assert.deepEqual([prefill, decode, pd_launch.stages], [original.prefill, original.decode, original.pd_launch.stages]);
+  assert.equal(pd_launch.proxy.bind, "$HOST_PD0");
+  assert.equal(router.bind, "192.0.2.10");
+  assert.deepEqual(values(router.argv, "--host"), [router.bind]);
+  assert.deepEqual(values(router.argv, "--config"), ["./coord-ports.json"]);
+  assert.deepEqual(values(router.argv, "--startup-timeout"), ["1500"]);
+  assert.deepEqual(router.config, config);
+  assert.match(router.command, /coord-ports\.json[\s\S]*"worker_metaserver_base_port":\s*18090[\s\S]*python3 -m coord/);
+  assert.equal(clients.host, router.bind);
+  assert.ok(clients.verify_command.includes("http://192.0.2.10:9000/"));
+  assert.ok(clients.benchmark_command.includes("--host 192.0.2.10"));
+  assert.equal(poolStageTabs(pd_launch, resolved.rendering).at(-1).command, router.command);
+  const page = "https://recipes.vllm.ai/test/Ascend-PD";
+  const md = selectionMarkdown(recipe, resolved, { taxonomy, strategies, urls: { page, json: page + ".json" } });
+  assert.ok(md.includes(router.command));
+  assert.deepEqual(resolve(recipe, "ascend", inputs).rendering.router, original.router);
+  preset.pd_launch.proxy.bind = "router.example.org";
+  assert.equal(resolve(recipe, "motor", inputs).rendering.router.bind, "192.0.2.10");
+  assert.equal(resolve(recipe, "ascend", inputs).rendering.router.bind, "router.example.org");
+  preset.pd_launch.proxy.bind = "127.0.0.1";
+  delete preset.coordinator.bind;
+  assert.equal(resolve(recipe, "motor", inputs).rendering.router.bind, "127.0.0.1");
+});
+
+test("fixed PD rejects undeclared Coordinator hosts and ports used by a local worker", () => {
+  const preset = poolRecipe().presets.pd;
+  preset.supported_pd_routers = ["ascend", "motor"];
+  const validate = () => validateAscendPoolLaunch(preset, taxonomy.hardware_profiles[preset.hardware]);
+  preset.coordinator = { bind: "$HOST_MISSING" };
+  assert.throws(validate, /bind|host reference/i);
+  preset.coordinator = { config: { api_config: { coordinator_obs_port: 8001 } } };
+  assert.throws(validate, /conflict|8001/i);
+});
+
 test("a Motor-only PD launch exposes one group per role across hosts and skips headless workers", () => {
   const recipe = poolRecipe(), preset = recipe.presets.pd;
   preset.select.pd_router = "motor";
@@ -110,4 +157,8 @@ test("pooled Motor dispatch follows the live transfer protocol, independent of t
   assert.throws(() => direct("host.example.org"), /IPv4.*HOST_PD0/);
   preset.pd_launch.proxy.bind = "host.example.org";
   assert.throws(() => validateAscendPoolLaunch(preset, taxonomy.hardware_profiles[preset.hardware]), /IPv4/);
+  preset.coordinator = { bind: "$HOST_PD0" };
+  assert.equal(direct("192.0.2.12").router.bind, "192.0.2.12");
+  preset.coordinator.bind = "0.0.0.0";
+  assert.throws(() => direct("192.0.2.12"), /reachable/);
 });

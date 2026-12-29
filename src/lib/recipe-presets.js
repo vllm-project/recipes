@@ -58,6 +58,7 @@
 
 import { envToExports } from "./env-format.js";
 import { validatePdInstanceDelta } from "./pd-instances.js";
+import { validateCoordinator } from "./motor-router.js";
 import { isAscendPoolOption, validateAscendPoolLaunch, validateSingleEnginePool } from "./ascend-pool-launch.js";
 import { applyEnvLayer } from "./recipe-env.js";
 export { isAscendPoolOption } from "./ascend-pool-launch.js";
@@ -205,6 +206,7 @@ export function effectivePreset(preset, pointKey, inheritedRoleMode, hardwareDev
   if (!pt) return preset;
   const out = { ...mergeDelta(preset, pt), point: key };
   if (preset.pd_launch && pt.pd_launch) out.pd_launch = deepMerge(preset.pd_launch, pt.pd_launch);
+  if (pt.coordinator) out.coordinator = deepMerge(preset.coordinator || {}, pt.coordinator);
   if (pt.router_port !== undefined) out.router_port = pt.router_port;
   if (pt.shared_node !== undefined) out.shared_node = pt.shared_node;
   const changesSharing = Boolean(out.shared_node) !== Boolean(preset.shared_node);
@@ -531,6 +533,10 @@ export function validatePresets(recipe, taxonomy, strategyIds, kvStoreIds = [], 
     }
     const isPd = p.strategy === "pd_cluster";
     const brand = taxonomy?.hardware_profiles?.[p.hardware]?.brand;
+    if (p.coordinator && !p.pd_launch) {
+      try { validateCoordinator(p, taxonomy?.hardware_profiles?.[p.hardware]); }
+      catch (error) { errors.push(`${where}: ${error.message}`); }
+    }
     if (p.single_engine_pool) {
       try { validateSingleEnginePool(p, taxonomy?.hardware_profiles?.[p.hardware]); }
       catch (error) { errors.push(`${where}: ${error.message}`); }
@@ -711,12 +717,14 @@ export function validatePresets(recipe, taxonomy, strategyIds, kvStoreIds = [], 
       const at = `${where}.points.${pt.key}`;
       if (isAscendPoolOption(pt.select?.kv_offload) && !p.pd_launch && !p.single_engine_pool) errors.push(`${at}: select the Ascend pool on the preset`);
       if (pt.pd_launch && !p.pd_launch) errors.push(`${at}.pd_launch requires a pd_launch preset`);
-      if (p.pd_launch || p.single_engine_pool) {
+      if (p.pd_launch || p.single_engine_pool || p.coordinator || pt.coordinator) {
         const active = effectivePreset(p, pt.key, undefined, gpus);
-        if (active.select?.kv_offload !== p.select?.kv_offload) errors.push(`${at}: a pool point must keep its preset backend`);
+        if ((p.pd_launch || p.single_engine_pool) && active.select?.kv_offload !== p.select?.kv_offload)
+          errors.push(`${at}: a pool point must keep its preset backend`);
         try {
+          if (!p.pd_launch) validateCoordinator(active, taxonomy?.hardware_profiles?.[p.hardware]);
           if (p.single_engine_pool) validateSingleEnginePool(active, taxonomy?.hardware_profiles?.[p.hardware]);
-          else validatePoolPreset(active, taxonomy?.hardware_profiles?.[p.hardware], recipe.model?.architecture);
+          else if (p.pd_launch) validatePoolPreset(active, taxonomy?.hardware_profiles?.[p.hardware], recipe.model?.architecture);
         } catch (error) { errors.push(`${at}: ${error.message}`); }
       }
       if (pt.roles && !isPd) errors.push(`${at}.roles: only a pd_cluster preset has roles`);
