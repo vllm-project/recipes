@@ -799,8 +799,8 @@ kv_offload:
     args:
       - "--kv-transfer-config"
       - '{"kv_connector":"SimpleCPUOffloadConnector","kv_role":"kv_both","kv_connector_extra_config":{"cpu_bytes_to_use_per_rank":236223201280,"lazy_offload":false}}'
-    # vLLM-TorchTPU has no implementation of this connector; Huawei Ascend NPU
-    # is not validated for this offload path.
+    # vLLM-TorchTPU has no implementation of this connector; vllm-ascend removed
+    # its own in v0.34.0rc1 (vllm-ascend#21276) and points to OffloadingConnector.
     hardware:
       tpu: unsupported
       npu: unsupported
@@ -853,7 +853,9 @@ kv_offload:
       - single_node_tp
       - single_node_tep
       - single_node_dep
-    # Huawei Ascend NPU has no validated LMCache path.
+    # Ascend supports LMCache, but needs LMCache + LMCache-Ascend installed from
+    # source, not the wheel below. Re-enable with an Ascend install in
+    # hardware_overrides.
     hardware:
       npu: unsupported
     args:
