@@ -2700,6 +2700,13 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
     const counts = hardwareChoices.flatMap(([, groups]) => groups)
       .find(({ target }) => target[0] === hwId)?.choices || [];
 
+    const grouped = hardwareChoices.some(([, groups]) => groups.some(({ choices }) => choices.length > 1));
+    const brandTargets = hardwareChoices.map(([brand, groups]) => {
+      const available = groups.find(({ target: [id, p] }) => !hardwareState(id, p).disabled);
+      return [brand, available?.target[0]];
+    });
+    const recommended = recipe.meta?.default_variant?.[hwId];
+
     const omniTaskAxes = Array.isArray(recipe.omni?.task_axes)
       ? recipe.omni.task_axes.filter((axis) => axis?.id && Array.isArray(axis.options))
       : [];
@@ -2768,6 +2775,35 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
       currentVariant.precision?.toUpperCase(),
     ].filter(Boolean).join(" · ");
 
+    const launchPanel = (
+      <div
+        className={`rounded-2xl overflow-hidden bg-[var(--command-bg)] border border-border transition-shadow ${changed ? "ring-2 ring-vllm-blue/30" : ""}`}
+      >
+        <SingleCommandBlock
+          command={omniSubbedCommand}
+          env={omniSubbedEnv}
+          verifyCmd={omniCurl}
+          benchCmd={omniBench}
+          collapsible={grouped}
+          statusHeader={grouped ? (
+            <span className="flex flex-wrap items-center gap-2 text-xs text-[var(--command-fg)]">
+              <strong>{counts.length > 1 ? `${hwProfile.gpu_count} × ${hwProfile.gpu_model}` : hwProfile.display_name}</strong>
+              {currentVariant.label || currentVariant.precision?.toUpperCase()}
+              {statusHeader && variant === recommended && (
+                <span className="text-green-700 dark:text-green-400">Verified</span>
+              )}
+            </span>
+          ) : statusHeader}
+          installMode={effectiveInstallMode}
+          dockerMeta={dockerMeta}
+          configSummary={omniConfigSummary}
+          endpointsControls={omniEndpointsControls}
+          commandNote={commandNote}
+          onCopy={trackCommandCopy}
+        />
+      </div>
+    );
+
     return (
       <TooltipProvider>
         <div className="space-y-4" onClickCapture={keepClickedRowInPlace}>
@@ -2787,32 +2823,27 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
             <DependenciesBlock deps={modeDependencies} />
           )}
 
-          <div
-            className={`rounded-2xl overflow-hidden bg-[var(--command-bg)] border border-border transition-shadow ${changed ? "ring-2 ring-vllm-blue/30" : ""}`}
-          >
-            <SingleCommandBlock
-              command={omniSubbedCommand}
-              env={omniSubbedEnv}
-              verifyCmd={omniCurl}
-              benchCmd={omniBench}
-              statusHeader={statusHeader}
-              installMode={effectiveInstallMode}
-              dockerMeta={dockerMeta}
-              configSummary={omniConfigSummary}
-              endpointsControls={omniEndpointsControls}
-              commandNote={commandNote}
-              onCopy={trackCommandCopy}
-            />
-          </div>
-
+          {!grouped && launchPanel}
           <div className="rounded-xl border border-border divide-y divide-border">
             <ConfigRow label="Hardware">
-              <div className="space-y-1.5">
-                {hardwareChoices.map(([brand, profiles]) => (
-                  <div key={brand} className="flex flex-wrap items-center gap-2">
-                    <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground/70 w-14 shrink-0">
+              <div className={grouped ? "flex flex-wrap items-start gap-2" : "space-y-1.5"}>
+                {grouped && brandTargets.length > 1 && (
+                  <select
+                    aria-label="Hardware vendor"
+                    className="rounded-md border border-border bg-background px-2 py-1 text-xs font-medium"
+                    value={hwProfile.brand || "Other"}
+                    onChange={(event) => selectHardware(brandTargets.find(([brand]) => brand === event.target.value)[1])}
+                  >
+                    {brandTargets.map(([brand, id]) => (
+                      <option key={brand} disabled={!id}>{brand}</option>
+                    ))}
+                  </select>
+                )}
+                {hardwareChoices.filter(([brand]) => !grouped || brand === (hwProfile.brand || "Other")).map(([brand, profiles]) => (
+                  <div key={brand} className={grouped ? "flex-1 min-w-48" : "flex flex-wrap items-center gap-2"}>
+                    {!grouped && <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground/70 w-14 shrink-0">
                       {brand}
-                    </span>
+                    </span>}
                     <PillGroup>
                       {profiles.map(({ target: [id, p], choices }) => {
                         const { precisionOk, variantHardwareOk, status, isUnsupported, scoped, disabled } = hardwareState(id, p);
@@ -2830,7 +2861,8 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
                             : `${p.description}${verifiedNote}`;
                         return (
                           <Pill
-                            key={id}
+                            key={p.gpu_model || id}
+                            pressed={hwId === id}
                             active={hwId === id}
                             disabled={disabled}
                             onClick={() => !disabled && selectHardware(id)}
@@ -2838,7 +2870,7 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
                           >
                             <HwStatusDot status={status} />
                             <span className="font-semibold">{choices.length > 1 ? p.gpu_model : p.display_name}</span>
-                            {!p.unified_memory && p.vram_gb > 0 && p.gpu_count > 0 && (
+                            {!grouped && !p.unified_memory && p.vram_gb > 0 && p.gpu_count > 0 && (
                               <span className="text-muted-foreground ml-1.5 font-mono">
                                 {Math.round(p.vram_gb / p.gpu_count)}G/{acceleratorUnit(p)}
                               </span>
@@ -2867,6 +2899,46 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
                       {p.gpu_count}
                     </Pill>
                   ))}
+                  {hwProfile.vram_gb > 0 && !hwProfile.unified_memory && (
+                    <span className="self-center text-xs text-muted-foreground ml-2">
+                      {Math.round(hwProfile.vram_gb / hwProfile.gpu_count)} GB per GPU
+                    </span>
+                  )}
+                </PillGroup>
+              </ConfigRow>
+            )}
+
+            {showOmniVariants && (
+              <ConfigRow
+                label={recipe.omni?.variant_label || "Variant"}
+                hint={recipe.omni?.variant_hint || "VRAM shown is the minimum to LOAD the model (weights + runtime overhead). vLLM-Omni inference may need more for activations and intermediate tensors."}
+              >
+                <PillGroup>
+                  {omniVariants.map(([key, v]) => {
+                    const reason = scopedVariants && variantUnavailableReason(recipe, key, hwId, hwProfile);
+                    const budget = variantVramMinimumGb(v, hwId);
+                    const compatible = !reason && variantRunsOnHardware(hwProfile, v, hwId);
+                    if (grouped && scopedVariants && !compatible) return null;
+                    return (
+                      <Pill
+                        key={key}
+                        pressed={variant === key}
+                        active={variant === key}
+                        disabled={!compatible}
+                        onClick={() => compatible && selectVariant(key)}
+                        title={compatible
+                          ? [v.description, "VRAM budget of " + budget + " GB."].filter(Boolean).join("\n\n")
+                          : reason || "Unavailable on the selected hardware."
+                        }
+                      >
+                        <span className="font-mono font-semibold">{(v.label || v.precision)?.toUpperCase()}</span>
+                        {grouped && key === recommended && (
+                          <span className="ml-1.5 text-blue-700 dark:text-blue-300">Recommended</span>
+                        )}
+                        {!grouped && <span className="text-muted-foreground ml-1.5 font-mono">{budget} GB</span>}
+                      </Pill>
+                    );
+                  })}
                 </PillGroup>
               </ConfigRow>
             )}
@@ -2935,37 +3007,9 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
                 )}
               </ConfigRow>
             ))}
-
-            {showOmniVariants && (
-              <ConfigRow
-                label={recipe.omni?.variant_label || "Variant"}
-                hint={recipe.omni?.variant_hint || "VRAM shown is the minimum to LOAD the model (weights + runtime overhead). vLLM-Omni inference may need more for activations and intermediate tensors."}
-              >
-                <PillGroup>
-                  {omniVariants.map(([key, v]) => {
-                    const reason = scopedVariants && variantUnavailableReason(recipe, key, hwId, hwProfile);
-                    const budget = variantVramMinimumGb(v, hwId);
-                    const compatible = !reason && variantRunsOnHardware(hwProfile, v, hwId);
-                    return (
-                      <Pill
-                        key={key}
-                        active={variant === key}
-                        disabled={!compatible}
-                        onClick={() => compatible && selectVariant(key)}
-                        title={compatible
-                          ? [v.description, "VRAM budget of " + budget + " GB."].filter(Boolean).join("\n\n")
-                          : reason || "Unavailable on the selected hardware."
-                        }
-                      >
-                        <span className="font-mono font-semibold">{(v.label || v.precision)?.toUpperCase()}</span>
-                        <span className="text-muted-foreground ml-1.5 font-mono">{budget} GB</span>
-                      </Pill>
-                    );
-                  })}
-                </PillGroup>
-              </ConfigRow>
-            )}
           </div>
+
+          {grouped && launchPanel}
         </div>
       </TooltipProvider>
     );
@@ -4573,7 +4617,7 @@ function PoolStartupCheck({ command, hasCheck = true }) {
   </details>;
 }
 
-function SingleCommandBlock({ command, env, setup, pool, companions, verifyCmd, benchCmd, statusHeader, installMode, dockerMeta, configSummary, endpointsControls, commandNote, onCopy }) {
+function SingleCommandBlock({ collapsible = false, command, env, setup, pool, companions, verifyCmd, benchCmd, statusHeader, installMode, dockerMeta, configSummary, endpointsControls, commandNote, onCopy }) {
   const [tab, setTab] = useState("vllm");
   // The `docker pull` for the image lives in the Install block above.
   const isXpu = !!dockerMeta?.isXpu;
@@ -4630,6 +4674,17 @@ function SingleCommandBlock({ command, env, setup, pool, companions, verifyCmd, 
   const fullScript = activePrelude
     ? `${activePrelude}${activePrelude.endsWith("&&") ? "\n" : "\n\n"}${rawActive}`
     : rawActive;
+  const script = (
+    <>
+      {activePrelude && (
+        <pre className="px-4 pt-3 pb-1 text-[12px] text-[var(--command-fg)]/70 font-mono leading-relaxed whitespace-pre overflow-x-auto">
+          <ShellCode>{activePrelude}</ShellCode>
+        </pre>
+      )}
+      {!activeCompanion && pool && <PoolStartupCheck command={pool.preflight_command} />}
+      <CommandBody command={activeCompanion ? rawActive : pool?.launch_command || rawActive} />
+    </>
+  );
   const actions = (
     <div className="flex items-center gap-1.5 shrink-0">
       <CopyButton text={fullScript} onCopy={onCopy} />
@@ -4678,13 +4733,15 @@ function SingleCommandBlock({ command, env, setup, pool, companions, verifyCmd, 
         </div>
       )}
       {!activeCompanion && <CommandNote note={commandNote} />}
-      {activePrelude && (
-        <pre className="px-4 pt-3 pb-1 text-[12px] text-[var(--command-fg)]/70 font-mono leading-relaxed whitespace-pre overflow-x-auto">
-          <ShellCode>{activePrelude}</ShellCode>
-        </pre>
-      )}
-      {!activeCompanion && pool && <PoolStartupCheck command={pool.preflight_command} />}
-      <CommandBody command={activeCompanion ? rawActive : pool?.launch_command || rawActive} />
+      {collapsible ? (
+        <details className="group/script">
+          <summary className="flex items-center gap-2 cursor-pointer px-4 py-3 text-xs text-[var(--command-fg)]">
+            <ChevronDown size={14} className="group-open/script:rotate-180" />
+            Launch command
+          </summary>
+          {script}
+        </details>
+      ) : script}
     </div>
   );
 }
