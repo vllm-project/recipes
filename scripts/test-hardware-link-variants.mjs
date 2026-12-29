@@ -10,6 +10,9 @@ import { matchingPresets, withPreset } from "../src/lib/recipe-presets.js";
 import { loadStrategies } from "../src/lib/strategies.js";
 import { loadTaxonomy } from "../src/lib/taxonomy.js";
 import { applyBuilderQueryUpdates, presetLinkQuery } from "../src/lib/selection-params.js";
+import { detectPlaceholdersAll, pdHostEndpointError, substitute, substituteEnv } from "../src/lib/cluster-endpoints.js";
+import { pdHostVariable } from "../src/lib/pd-instances.js";
+import { placedAscendPdRecipe } from "./fixtures/pd-instance-placement.mjs";
 
 test("a hardware-scoped link can pin the literal default checkpoint", () => {
   const params = new URLSearchParams("hardware=b200&variant=fp8");
@@ -36,6 +39,41 @@ test("builder navigation resets PD coordinates only when the deployment changes"
   const params = new URLSearchParams(linked);
   assert.equal(applyBuilderQueryUpdates(params, { prefill_instance: "2", features: "mtp" }), false);
   assert.deepEqual(Object.fromEntries(params), { prefill_instance: "2", decode_instance: "2", prefill_rank: "1", decode_rank: "3", features: "mtp" });
+});
+
+test("placed workers share one address per physical host across instance, point and command changes", () => {
+  const recipe = placedAscendPdRecipe();
+  const query = new URLSearchParams(presetLinkQuery("ascend_pd", recipe.presets.ascend_pd));
+  const render = () => resolveSelection(recipe, query, strategies, taxonomy).rendering;
+  applyBuilderQueryUpdates(query, { prefill_instance: "2" });
+  const { pd_placement, prefill, decode, router } = render();
+  assert.equal(prefill.current_instance, 2);
+  const keys = pd_placement.hosts.map(pdHostVariable);
+  const commands = [prefill.command, decode.command, router.command, prefill.docker_command, router.dockerCommand];
+  const detected = detectPlaceholdersAll(...commands, ...Object.values(prefill.env), ...Object.values(decode.env));
+  assert.deepEqual(detected.map((p) => p.name).filter((k) => /^(?:HOST_|PREFILL_NODE_|DECODE_NODE_)/.test(k)), ["HOST_A3"]);
+  const endpoints = { HOST_A3: "127.0.0.1", ROUTER_HOST: "127.0.0.1" };
+  assert.equal(pdHostEndpointError(keys, endpoints), undefined);
+  assert.equal(substituteEnv(prefill.env, endpoints).HCCL_IF_IP, endpoints.HOST_A3);
+  assert.equal(substituteEnv(decode.env, endpoints).VLLM_HOST_IP, endpoints.HOST_A3);
+  assert.equal(substitute('"${HOST_A3}" "$HOST_A3" $HOST_A3B', endpoints), '"127.0.0.1" "127.0.0.1" $HOST_A3B');
+  assert.match(substitute(router.command, endpoints), /127\.0\.0\.1/);
+  assert.match(substitute(prefill.docker_command, endpoints), /127\.0\.0\.1/);
+
+  applyBuilderQueryUpdates(query, { point: "split" });
+  assert.equal(query.has("prefill_instance"), false);
+  const split = render();
+  assert.equal(split.prefill.current_instance, 0);
+  const splitKeys = split.pd_placement.hosts.map(pdHostVariable);
+  assert.deepEqual(splitKeys, ["HOST_A3", "HOST_A3B"]);
+  assert.equal(pdHostEndpointError(splitKeys, {}), undefined);
+  assert.equal(pdHostEndpointError(splitKeys, { HOST_A3: "10.0.0.1", HOST_A3B: "10.0.0.2" }), undefined);
+  for (const [a, b] of [["10.0.0.1", "10.0.0.1"], ["Worker", "worker."], ["::1", "0:0:0:0:0:0:0:1"]]) {
+    assert.match(pdHostEndpointError(splitKeys, { HOST_A3: a, HOST_A3B: b }), /different worker addresses/);
+  }
+  for (const host of ["10.0.0.1:8081", "1.2.3.456", "host..example"]) {
+    assert.match(pdHostEndpointError(splitKeys, { HOST_A3: host }), /hostname or IP/);
+  }
 });
 
 const profiles = {

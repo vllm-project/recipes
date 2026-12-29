@@ -57,7 +57,7 @@
 // topology together with its flags.
 
 import { envToExports } from "./env-format.js";
-import { validatePdInstanceDelta } from "./pd-instances.js";
+import { pdInstanceTransfer, validateInstancePlacement, validatePdInstanceDelta } from "./pd-instances.js";
 import { isAscendPoolOption, validateAscendPoolLaunch, validateSingleEnginePool } from "./ascend-pool-launch.js";
 import { applyEnvLayer } from "./recipe-env.js";
 export { isAscendPoolOption } from "./ascend-pool-launch.js";
@@ -219,7 +219,7 @@ export function effectivePreset(preset, pointKey, inheritedRoleMode, hardwareDev
       const baseRole = preset.roles?.[role];
       const pointRole = pt.roles?.[role];
       const merged = mergeDelta(baseRole ?? {}, pointRole ?? {});
-      // Switching to one shared host discards the dedicated layout. Preserve
+      // Switching to equal halves discards the previous allocation. Preserve
       // explicit point fields so validation can report conflicting declarations.
       if (changesSharing && out.shared_node) {
         if (pointRole?.devices === undefined) delete merged.devices;
@@ -230,8 +230,10 @@ export function effectivePreset(preset, pointKey, inheritedRoleMode, hardwareDev
         const mode = baseRole.parallelism ?? inheritedRoleMode?.(role);
         const changesMode = mode && pointRole?.parallelism && pointRole.parallelism !== mode;
         const changesNodes = baseRole.nodes != null && pointRole?.nodes != null && pointRole.nodes !== baseRole.nodes;
-        const baseDevices = baseRole.devices?.length ?? hardwareDeviceCount;
-        const changesDevices = pointRole?.devices != null && pointRole.devices.length !== baseDevices;
+        // Instances in a role have equal capacity. Replacing a list can change
+        // its device count per service independently of the number of services.
+        const capacity = (r) => r.instances?.[0]?.devices?.length ?? r.devices?.length ?? hardwareDeviceCount;
+        const changesDevices = capacity(merged) !== capacity(baseRole);
         const resizesPool = (mode === "tp" || mode === "tep") && (changesSharing || changesNodes || changesDevices);
         if (changesMode || resizesPool) {
           delete merged.tp;
@@ -597,7 +599,18 @@ export function validatePresets(recipe, taxonomy, strategyIds, kvStoreIds = [], 
       }
     };
     const gpus = taxonomy?.hardware_profiles?.[p.hardware]?.gpu_count;
-    const checkWidths = (d, at) => {
+    // A point can replace one instance list while inheriting the other.
+    // Check device assignments across the two effective roles together.
+    const checkEffectiveLayout = (d, at) => {
+      try {
+        if (validateInstancePlacement(d, gpus)) {
+          const { router, connector } = pdInstanceTransfer(d.roles);
+          if (taxonomy?.hardware_profiles?.[p.hardware]?.brand !== "Huawei"
+              || d.select?.pd_router !== router || d.select?.pd_connector !== connector) {
+            errors.push(`${at}: instance placement requires Huawei hardware, pd_router: ${router} and pd_connector: ${connector}`);
+          }
+        }
+      } catch (error) { errors.push(`${at}: ${error.message}`); }
       if (d.dp !== undefined) {
         if (!supportsInstanceTopology(p.strategy)) {
           errors.push(`${at}.dp: select a standalone TP, TEP or DP serving strategy for this topology`);
@@ -694,14 +707,14 @@ export function validatePresets(recipe, taxonomy, strategyIds, kvStoreIds = [], 
     checkSelect(p.select, `${where}.select`);
     checkRoles(p, where);
     const points = presetPoints(p);
-    if (!points.length) checkWidths(p, where);
+    if (!points.length) checkEffectiveLayout(p, where);
     if (points.filter((pt) => pt.default).length > 1) errors.push(`${where}.points: more than one default point`);
     for (const pt of points) {
       const at = `${where}.points.${pt.key}`;
+      const active = effectivePreset(p, pt.key, undefined, gpus);
       if (isAscendPoolOption(pt.select?.kv_offload) && !p.pd_launch && !p.single_engine_pool) errors.push(`${at}: select the Ascend pool on the preset`);
       if (pt.pd_launch && !p.pd_launch) errors.push(`${at}.pd_launch requires a pd_launch preset`);
       if (p.pd_launch || p.single_engine_pool) {
-        const active = effectivePreset(p, pt.key, undefined, gpus);
         if (active.select?.kv_offload !== p.select?.kv_offload) errors.push(`${at}: a pool point must keep its preset backend`);
         try {
           if (p.single_engine_pool) validateSingleEnginePool(active, taxonomy?.hardware_profiles?.[p.hardware]);
@@ -711,7 +724,7 @@ export function validatePresets(recipe, taxonomy, strategyIds, kvStoreIds = [], 
       if (pt.roles && !isPd) errors.push(`${at}.roles: only a pd_cluster preset has roles`);
       checkDelta(pt, at);
       checkCompanions(pt, at);
-      checkWidths({ ...p, ...pt }, at);
+      checkEffectiveLayout(active, at);
       checkTopology(pt, at);
       checkSelect(pt.select, `${at}.select`);
       checkRoles(pt, at);

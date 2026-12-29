@@ -48,6 +48,28 @@ export function detectPlaceholdersAll(...texts) {
   return [...seen.values()];
 }
 
+// Bind a physical worker once even when it runs several services. Validate
+// only declared host variables: the client can use that same host for routing.
+export function pdHostEndpointError(variables, endpoints) {
+  const assigned = new Map();
+  for (const key of variables) {
+    const value = endpoints[key];
+    if (!value) continue;
+    let address;
+    try {
+      // URL canonicalizes equivalent IPv4/IPv6 spellings and DNS case. A
+      // host field is substituted into shell commands without a port.
+      const hostname = value.replace(/\.$/, "");
+      if (hostname.length <= 253 && hostname.split(".").every((label) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label))) {
+        address = new URL(`http://${hostname}`).hostname;
+      } else if (/^[a-f0-9:.]+$/i.test(value)) address = new URL(`http://[${value}]`).hostname;
+    } catch { /* Invalid IP literal. */ }
+    if (!address) return `Enter a hostname or IP address for $${key}.`;
+    if (assigned.has(address)) return `$${assigned.get(address)} and $${key} need different worker addresses.`;
+    assigned.set(address, key);
+  }
+}
+
 /**
  * Replace $VAR / NODE_N placeholders in `text` with values from `endpoints`
  * (a flat `{ name: value }` map keyed by the placeholder name without `$`).

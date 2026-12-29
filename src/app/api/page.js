@@ -86,6 +86,16 @@ For a role declaring independent instances,
 \`instances[].node_commands[]\` contains all launches for that role, while role-level \`node_commands[]\`
 contains the selected instance's launches.
 
+An Ascend PD rendering with \`pd_placement\` assigns each instance to one named host.
+\`node_count\` and \`selection.nodes\` count distinct physical worker hosts.
+\`pd_placement.hosts\` lists their names, \`instance_count\` counts all Prefill and Decode services,
+and \`device_count\` counts the devices assigned across those hosts.
+Counts use logical device IDs on each host.
+Each entry in \`prefill.instances[]\` or \`decode.instances[]\` includes its \`host\` and ordered local \`devices\`.
+Use the same service IP for every instance on a host (for example, \`$HOST_A3\` for \`a3\`).
+The role's \`host\`, \`devices\`, and \`poolGpus\` describe the selected instance and its assigned device count.
+The preset fixes role parallelism, one node per instance, and node rank zero.
+
 ## Static files
 
 Built with the site; cheap to fetch in bulk.

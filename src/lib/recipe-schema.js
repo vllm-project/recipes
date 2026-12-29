@@ -369,11 +369,12 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
         const id = { type: "string", pattern: "^[a-z][a-z0-9_]*$" };
         const ids = { type: "array", minItems: 1, uniqueItems: true, items: id };
         const port = { type: "integer", minimum: 1, maximum: 65535 };
+        const devices = { type: "array", minItems: 1, uniqueItems: true, items: { type: "integer", minimum: 0 } };
         const poolProcess = obj({
           id, host: id,
           group: id, node_rank: { type: "integer", minimum: 0 }, headless: { type: "boolean" },
           args: strings, env: envMap,
-          devices: { type: "array", minItems: 1, uniqueItems: true, items: { type: "integer", minimum: 0 } },
+          devices,
           dp_start: { type: "integer", minimum: 0 }, local_dp: { type: "integer", minimum: 1 },
           http_port: port, kv_port: { anyOf: [port, { type: "string", pattern: "^[0-9]{1,5}$" }] },
           http_ports: { type: "array", minItems: 1, uniqueItems: true, items: port },
@@ -423,14 +424,17 @@ export function buildRecipeSchema({ taxonomy, strategies }) {
           proxy: obj({ host: id, bind: { type: "string", minLength: 1 }, mode: { enum: ["standard", "layerwise"] }, args: strings }, { required: ["host"] }),
           stages: { type: "array", minItems: 1, items: { ...stage, minProperties: 1 } },
         }, { required: ["hosts", "proxy"] });
-        const instance = obj({ ...delta, engine_id: { type: "string", pattern: "\\S" } });
+        const instance = {
+          ...obj({ ...delta, engine_id: { type: "string", pattern: "\\S" }, host: id, devices }),
+          dependencies: { host: ["devices"], devices: ["host"] },
+        };
         const size = { type: "integer", minimum: 1 };
         const widths = { dp: size, tp: size, pp: size, pcp: size };
         const role = obj({ ...delta, nodes: { type: "integer", minimum: 1 }, parallelism: pdMode,
           instances: { type: "array", minItems: 1, items: instance },
           processes: { type: "array", minItems: 1, items: poolProcess }, rank_arg: { enum: ["rank", "start_rank"] },
           data_parallel_lb: pdDpLb,
-          devices: { type: "array", minItems: 1, uniqueItems: true, items: { type: "integer", minimum: 0 } },
+          devices,
           ...widths, dcp: size });
         const roles = obj({ prefill: role, decode: role });
         const select = obj({

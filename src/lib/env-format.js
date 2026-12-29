@@ -12,7 +12,6 @@ export function isEnvPassthrough(key, value) {
 // connector's JSON naming the router or this node) they are spliced out of the
 // single quotes so bash still expands them; any other `$` stays literal.
 const ADDRESS_NAME = "(?:ROUTER_HOST|ROUTER_PORT|HEAD_IP|PD_WORKER_HOST|(?:PREFILL|DECODE)_NODE_\\d+)";
-const ADDRESS_PLACEHOLDER = new RegExp("(\\$" + ADDRESS_NAME + "(?![A-Za-z0-9_])|\\$\\{" + ADDRESS_NAME + "\\})");
 const ENV_REFERENCE = /(\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*)/;
 
 function quoteWithReferences(s, references) {
@@ -25,11 +24,17 @@ function quoteWithReferences(s, references) {
     .join("");
 }
 
-export function shellQuote(s) {
-  if (typeof s !== "string" || s.length === 0) return s;
-  if (/^\$[A-Z_][A-Z0-9_]*$/.test(s)) return s;
-  return quoteWithReferences(s, ADDRESS_PLACEHOLDER);
+// Only expand additional address variables declared by the active deployment.
+export function makeShellQuote(addresses = []) {
+  const names = [ADDRESS_NAME, ...addresses.filter((name) => /^[A-Z_][A-Z0-9_]*$/.test(name))].join("|");
+  const refs = new RegExp("(\\$(?:" + names + ")(?![A-Za-z0-9_])|\\$\\{(?:" + names + ")\\})");
+  return (s) => {
+    if (typeof s !== "string" || !s || /^\$[A-Z_][A-Z0-9_]*$/.test(s)) return s;
+    return quoteWithReferences(s, refs);
+  };
 }
+
+export const shellQuote = makeShellQuote();
 
 // For env assignments, expand named references inside the value while keeping
 // the result a single shell word. All other shell syntax stays quoted.

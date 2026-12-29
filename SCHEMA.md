@@ -1019,8 +1019,9 @@ The singular role command follows the selected node. Markdown lists all launches
 
 ### Prefill and Decode on a shared node
 
-Set `shared_node: true` on a `pd_cluster` preset or point when both roles
-run on one physical host. NVIDIA, AMD and Huawei hardware profiles with an even
+Set `shared_node: true` on a `pd_cluster` preset or point to split one host
+equally between one Prefill group and one Decode group.
+NVIDIA, AMD and Huawei hardware profiles with an even
 number of devices (at least two) support this layout. Prefill uses the first half of the local device IDs
 and Decode uses the second half. Both roles use the host address `$PD_WORKER_HOST`.
 Omit `roles.<role>.nodes` or set it to `1`.
@@ -1090,18 +1091,20 @@ A point inherits each role's list and can replace it with its own list.
 Changing the number of devices rederives TP/TEP unless the point supplies
 `tp`. DEP retains its per-replica TP width. A point that switches to
 `shared_node: true` drops inherited lists and uses the shared-node halves.
-Specify device IDs only on dedicated presets or points.
+Use role-level device IDs only on dedicated presets or points.
 
 ### Independent Prefill and Decode instances
 
 An Ascend PD preset using `select.pd_router: ascend` and
 `select.pd_connector: mooncake_ascend` can declare `roles.<role>.instances`.
-Each list entry starts an independent vLLM service on dedicated nodes.
+Each list entry starts an independent vLLM service. Services use dedicated
+nodes by default. To run several services on a host, see
+[Place PD instances on specific hosts and devices](#place-pd-instances-on-specific-hosts-and-devices).
 The role's `nodes`, DP, PP, PCP, TP, and DP load-balancing mode apply to
 **each** service. For example, two instances of a role with `dp: 4` each
 run four DP ranks.
-A role without a list uses its existing single group. A point can replace
-either list as a whole. On dedicated hosts, a role's ordered `devices` list
+On dedicated nodes a role without a list uses its existing single group.
+A point can replace either list as a whole. A role's ordered `devices` list
 applies on every host of each instance. A point switching to `shared_node: true`
 drops inherited instance lists and runs one group per role. Set its role node
 counts to one if the dedicated preset used larger groups.
@@ -1176,6 +1179,89 @@ Select an instance with `prefill_instance` or `decode_instance` in the URL
 role with an instance list, JSON publishes `instances[].node_commands[]`
 for every instance of that role and role-level `node_commands[]` for the selected
 instance. Markdown lists each instance's commands in launch order.
+
+### Place PD instances on specific hosts and devices
+
+Select `pd_router: ascend` and `pd_connector: mooncake_ascend` on the
+preset or point. Set `host` and `devices` on **every** entry of both
+roles' `instances` lists. Include a one-entry list for a role
+with a single service. Each instance runs on one host. Omit `nodes` or set
+it to `1` on each role. Omit role-level `devices`, `shared_node: true` and
+`pd_launch`.
+
+This preset runs three Prefill services and one Decode service on eight
+NPUs of a 16-device A3 host. Each service uses TP2.
+
+```yaml
+presets:
+  a3_3p1d:
+    label: A3 3P1D
+    hardware: ascend_910c
+    strategy: pd_cluster
+    select: { pd_router: ascend, pd_connector: mooncake_ascend }
+    router_port: 8199
+    roles:
+      prefill:
+        parallelism: tp
+        tp: 2
+        instances:
+          - host: a3
+            devices: [8, 9]
+            engine_id: "0"
+            args: [--port, "8081"]
+            json_args: { --kv-transfer-config: { MooncakeConnectorV2: { kv_port: "58010" } } }
+          - host: a3
+            devices: [10, 11]
+            engine_id: "1"
+            args: [--port, "8082"]
+            json_args: { --kv-transfer-config: { MooncakeConnectorV2: { kv_port: "58020" } } }
+          - host: a3
+            devices: [12, 13]
+            engine_id: "2"
+            args: [--port, "8083"]
+            json_args: { --kv-transfer-config: { MooncakeConnectorV2: { kv_port: "58030" } } }
+      decode:
+        parallelism: tp
+        tp: 2
+        instances:
+          - host: a3
+            devices: [14, 15]
+            engine_id: "7"
+            args: [--port, "8088"]
+            json_args: { --kv-transfer-config: { MooncakeConnectorV2: { kv_port: "58080" } } }
+```
+
+Use a distinct `host` ID per physical worker machine. IDs match
+`^[a-z][a-z0-9_]*$`. Set one address per ID in **Env** or export
+the corresponding shell variable, e.g. `$HOST_A3` for `a3`. To run the
+last Prefill and Decode together on a second host, change both entries'
+`host` to `a3_b` and set `$HOST_A3_B`. Hosts can reuse local device IDs
+and ports. Keep `engine_id` unique across all hosts.
+
+- List unique local device IDs in visibility order. The list must be nonempty,
+  within the hardware profile's range and disjoint from every other list
+  on that host. Instances of the same role use the same number of devices
+  and share TP, PP, PCP, DP and load-balancing settings. Assign exactly
+  TP × PP × PCP × DP devices per instance. DCP reuses these ranks. The renderer sets
+  `ASCEND_RT_VISIBLE_DEVICES` and mounts the assigned NPUs in Docker. Omit
+  manual device masks and `--device-ids`.
+- Assign listening ports per instance. The renderer reports collisions
+  on the same host. Target the transfer connector by name so its port
+  also applies when KV offload wraps it in a MultiConnector. Allow room
+  for the [Mooncake listener ranges](#prefill-and-decode-on-a-shared-node).
+  External DP with multiple local ranks requires one consecutive HTTP port
+  per rank and an explicit `--data-parallel-rpc-port`. The supervisor
+  defaults to port 9256. Set `--data-parallel-supervisor-port` in each
+  instance's `args` when several supervisors share a host. Internal DP
+  uses one HTTP port and local IPC.
+- A point can replace either list in full. Validation includes the inherited
+  assignments of the opposite role. Changing the device count per instance
+  rederives TP/TEP unless the point sets `tp`. DEP keeps its per-replica TP.
+
+The builder shows the preset's placement. The URL's `prefill_instance` and
+`decode_instance` select commands in list order. JSON includes `host` and
+`devices` for each instance. In the example, `node_count` is 1 and
+`pd_placement` is `{"hosts":["a3"],"instance_count":4,"device_count":8}`.
 
 ### Ascend Store pool launches
 

@@ -5,7 +5,7 @@
 
 import { maxVersion, hardwareInstall, hwPipOverride, isFeatureSupportedOnHardware, isPipInstallAvailable, pdPoolModes, resolveInstall } from "./command-synthesis.js";
 import { whenMatches } from "./recipe-context.js";
-import { pdNodeHost } from "./pd-instances.js";
+import { pdHostVariable, pdNodeHost } from "./pd-instances.js";
 import { SELECTION_PARAMS, defaultFeaturesFor, synthesizeInstall } from "./recipe-render.js";
 import { envToExports } from "./env-format.js";
 import { formatInstanceTopology } from "./instance-topology.js";
@@ -31,12 +31,17 @@ function labelFeature(recipe, key) {
 
 function configLine(recipe, resolved, strategies) {
   const { selection, hwProfile, rendering } = resolved;
-  const hw = `${hwProfile.gpu_count ? `${hwProfile.gpu_count}× ` : ""}${hwProfile.display_name || selection.hardware}`;
+  const hw = `${hwProfile.gpu_count && !rendering?.pd_placement ? `${hwProfile.gpu_count}× ` : ""}${hwProfile.display_name || selection.hardware}`;
   const parts = [`hardware \`${selection.hardware}\` (${hw})`];
   if (!resolved.omni) {
     parts.push(`strategy \`${selection.strategy}\` (${strategies[selection.strategy]?.display_name || selection.strategy})`);
     if (rendering?.deploy_type === "multi_node" || rendering?.deploy_type === "kv_store_lb") parts.push(`${rendering.node_count} node${rendering.node_count === 1 ? "" : "s"}${rendering.deploy_type === "kv_store_lb" ? " per instance" : ""}`);
-    if (rendering?.prefill?.instances || rendering?.decode?.instances) parts.push(`${rendering.node_count} nodes total`);
+    if (rendering?.pd_placement) {
+      const { instance_count, device_count } = rendering.pd_placement;
+      parts.push(`${rendering.node_count} physical host${rendering.node_count === 1 ? "" : "s"}`,
+        `${instance_count} instances (${rendering.prefill.instances.length} Prefill, ${rendering.decode.instances.length} Decode)`,
+        `${device_count} assigned devices`);
+    } else if (rendering?.prefill?.instances || rendering?.decode?.instances) parts.push(`${rendering.node_count} nodes total`);
   }
   parts.push(`variant \`${selection.variant}\` (${labelVariant(recipe, selection.variant)})`);
   if (selection.task) parts.push(`task \`${selection.task}\``);
@@ -100,6 +105,10 @@ function serveSection(r) {
     const mc = r.mooncake;
     out.push(`Disaggregated prefill/decode${r.pd_connector ? ` (KV transfer: \`${r.pd_connector}\`)` : ""}. ${mc || r.infra ? "Start in this order" : "Start both pools, then the router"}.`);
     if (r.shared_node) out.push("", "Run Prefill and Decode in separate shells on the same host, `$PD_WORKER_HOST`.");
+    if (r.pd_placement) {
+      out.push("", "Run each instance in a separate shell on its assigned host. Export each host's service IP in all worker and router shells.", "");
+      for (const host of r.pd_placement.hosts) out.push(`- Host \`${host}\` uses \`$${pdHostVariable(host)}\`.`);
+    }
     const step = (title, description, command) => {
       out.push("", `### ${title}`, "");
       if (description) out.push(description, "");
@@ -119,10 +128,12 @@ function serveSection(r) {
     for (const role of ["prefill", "decode"]) {
       const p = r[role];
       if (!p?.command) continue;
-      out.push("", `### ${role === "prefill" ? "Prefill" : "Decode"}`, "", r.shared_node
-        ? `Local devices: ${p.devices.join(", ")}.`
-        : "Run each command on its named node. Ranks differ; do not repeat one command on every node.");
-      if (!r.shared_node && p.devices) out.push("", `Devices on each ${role} node: ${p.devices.join(", ")}.`);
+      out.push("", `### ${role === "prefill" ? "Prefill" : "Decode"}`);
+      if (!r.pd_placement) {
+        out.push("", r.shared_node ? `Local devices: ${p.devices.join(", ")}.`
+          : "Run each command on its named node. Ranks differ; do not repeat one command on every node.");
+        if (!r.shared_node && p.devices) out.push("", `Devices on each ${role} node: ${p.devices.join(", ")}.`);
+      }
       if (p.instance_topology) {
         out.push("", `${formatInstanceTopology(p.instance_topology)} · ${p.instance_topology.nodesPerReplica} node(s) per replica.`);
       } else if (r.prefill.pcp > 1) {
@@ -133,10 +144,11 @@ function serveSection(r) {
       for (const group of groups) {
         if (p.instances) {
           const id = group.engine_id == null ? "" : ` · engine_id ${JSON.stringify(group.engine_id)}`;
-          out.push("", `#### Instance ${group.instance_index + 1}${id}`);
+          const placement = r.pd_placement ? ` · host \`${group.host}\` · devices ${group.devices.join(", ")}` : "";
+          out.push("", `#### Instance ${group.instance_index + 1}${id}${placement}`);
         }
         for (const node of group.node_commands) {
-          if (!r.shared_node) {
+          if (!r.shared_node && !r.pd_placement) {
             const host = pdNodeHost(role, { nodes: p.nodes, currentInstance: group.instance_index }, node.node_rank);
             out.push("", `${p.instances ? "#####" : "####"} ${host} (node rank ${node.node_rank})`);
           }
@@ -150,6 +162,7 @@ function serveSection(r) {
       if (r.router.install && !(r.orchestrator_install || []).some((i) => i.command === r.router.install)) out.push(fence(r.router.install), "");
       const command = withEnv(r.router.env, r.router.command);
       out.push(fence(defaultPort + command));
+      if (r.pd_placement && r.router.dockerCommand) out.push(...dockerNote(defaultPort + r.router.dockerCommand));
     }
     if (r.registration) step(r.registration.label || "Register workers", r.registration.description, defaultPort + r.registration.command);
     return out;
@@ -298,6 +311,11 @@ function pdOptions(recipe, resolved, strategies) {
     "- This pool preset fixes the physical hosts, devices, role sizes, Ascend proxy, and transfer connector.",
     ...(resolved.rendering.pd_launch.can_create_pool ? ["- `pool_mode=existing` checks an existing Memcache pool. `pool_mode=new` prepares fresh configurations for the selected deployment."] : []),
     "- `prefill_rank` and `decode_rank` select the displayed role node. `node_commands[]` includes all hosts and their processes.",
+  ];
+  if (resolved.rendering?.pd_placement) return [
+    "- This preset fixes the hosts, devices and parallelism. Each instance runs on one host at node rank zero.",
+    "- Use `prefill_instance` and `decode_instance` to select a zero-based service index in each role. `instances[].node_commands[]` includes all launches.",
+    `- This preset uses \`pd_router=${resolved.rendering.pd_router}\` and \`pd_connector=${resolved.rendering.pd_connector}\`.`,
   ];
   const pd = strategies.pd_cluster;
   const routers = ["vllm", ...["dynamo", "smg", "ascend"].filter((key) => pd?.[key])];

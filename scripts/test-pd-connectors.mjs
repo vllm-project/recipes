@@ -11,6 +11,7 @@ import { selectionMarkdown, selectionUrls } from "../src/lib/recipe-markdown.js"
 import { contentDir } from "../src/lib/content-root.js";
 import { detectPlaceholdersAll, substitute } from "../src/lib/cluster-endpoints.js";
 import { ascendPdPools, ascendPdRecipe, sharedAscendPdRecipe } from "./fixtures/ascend-pd.mjs";
+import { placedAscendPdRecipe, placedDpAscendPdRecipe } from "./fixtures/pd-instance-placement.mjs";
 
 // Recipes live in their source repos; read the assembled tree (run
 // build-recipes-api or assemble-content first).
@@ -447,6 +448,151 @@ function renderAscendPreset(fixture, point) {
   return renderCommand(fixture, "default", "pd_cluster", hw, 1, [], strategies, taxonomy, nodes, null, "ascend_pd", point, true);
 }
 
+test("3P1D routes all four TP2 workers on one host with instance-specific ports, masks and IDs", () => {
+  const fixture = placedAscendPdRecipe();
+  const r = renderAscendPreset(fixture, "single");
+  assert.deepEqual(r.router.argv.slice(r.router.argv.indexOf("--prefiller-hosts")), [
+    "--prefiller-hosts", "$HOST_A3", "$HOST_A3", "$HOST_A3", "--prefiller-ports", "8081", "8082", "8083",
+    "--decoder-hosts", "$HOST_A3", "--decoder-ports", "8088",
+  ]);
+  for (const [i, instance] of [...r.prefill.instances, ...r.decode.instances].entries()) {
+    const [node] = instance.node_commands;
+    const cfg = JSON.parse(flag(node.argv, "--kv-transfer-config"));
+    assert.equal(cfg.engine_id, ["0", "1", "2", "7"][i]);
+    assert.equal(Number(cfg.kv_port), [58010, 58020, 58030, 58080][i]);
+    assert.equal(flag(node.argv, "--port"), ["8081", "8082", "8083", "8088"][i]);
+    assert.equal(flag(node.argv, "--tensor-parallel-size"), "2");
+    assert.equal(node.env.ASCEND_RT_VISIBLE_DEVICES, [8 + i * 2, 9 + i * 2].join(","));
+    assert.ok(!node.argv.includes("--device-ids"));
+    assert.equal(node.env.VLLM_HOST_IP, "$HOST_A3");
+  }
+});
+
+test("placed instances reserve the transfer child's ports when KV offload wraps Mooncake", () => {
+  const fixture = placedAscendPdRecipe();
+  const query = new URLSearchParams({ hardware: "ascend_910c", strategy: "pd_cluster", preset: "ascend_pd",
+    point: "single", kv_offload: "simple" });
+  const { rendering } = resolveSelection(fixture, query, strategies, taxonomy);
+  for (const [i, worker] of rendering.prefill.instances.entries()) {
+    const cfg = JSON.parse(flag(worker.node_commands[0].argv, "--kv-transfer-config"));
+    const [transfer] = cfg.kv_connector_extra_config.connectors;
+    assert.equal(transfer.kv_connector, "MooncakeConnectorV2");
+    assert.equal(Number(transfer.kv_port), [58010, 58020, 58030][i]);
+  }
+  const preset = fixture.presets.ascend_pd;
+  preset.select.kv_offload = "simple";
+  preset.roles.decode.instances[0].args = ["--port", "58032"];
+  assert.throws(() => renderAscendPreset(fixture, "single"), /prefill.*2.*scheduler.*58032.*decode.*overlap/);
+});
+
+function twoHostFixture() {
+  const fixture = placedAscendPdRecipe();
+  const preset = fixture.presets.ascend_pd;
+  delete preset.points;
+  for (const [role, devices] of [["prefill", [0, 1]], ["decode", [2, 3, 4, 5]]]) {
+    const cfg = preset.roles[role];
+    delete cfg.nodes;
+    cfg.tp = devices.length;
+    cfg.instances = ["a", "b"].map((host) => ({
+      ...structuredClone(cfg.instances[0]), host, devices: [...devices], engine_id: role + host,
+    }));
+  }
+  return fixture;
+}
+
+test("each host runs 1P1D with the same ports and local IDs but different TP per role", () => {
+  const fixture = twoHostFixture();
+  const { prefill } = fixture.presets.ascend_pd.roles;
+  prefill.instances[1].devices.reverse();
+  prefill.env.PEER = "http://$DECODE_NODE_1:8088";
+  prefill.instances[1].json_args["--kv-transfer-config"].kv_connector_extra_config = { local: "${PREFILL_NODE_1}:8222" };
+  const r = renderAscendPreset(fixture);
+  assert.deepEqual(r.pd_placement, { hosts: ["a", "b"], instance_count: 4, device_count: 12 });
+  assert.equal(r.node_count, 2);
+  assert.deepEqual(r.router.argv.slice(r.router.argv.indexOf("--prefiller-hosts")), [
+    "--prefiller-hosts", "$HOST_A", "$HOST_B", "--prefiller-ports", "8081", "8081",
+    "--decoder-hosts", "$HOST_A", "$HOST_B", "--decoder-ports", "8088", "8088",
+  ]);
+  const node = r.prefill.instances[1].node_commands[0];
+  assert.equal(node.env.ASCEND_RT_VISIBLE_DEVICES, "1,0");
+  assert.equal(node.env.PEER, "http://$HOST_A:8088");
+  assert.equal(node.env.HCCL_IF_IP, "$HOST_B");
+  for (const command of [node.command, node.docker_command]) assert.ok(command.includes('"${HOST_B}"'));
+  for (const role of ["prefill", "decode"]) {
+    const cfg = kvCfg(r, role).kv_connector_extra_config;
+    assert.equal(cfg.prefill.tp_size, 2);
+    assert.equal(cfg.decode.tp_size, 4);
+    assert.equal(r[role].nodes, 1);
+    assert.equal(r[role].poolGpus, role === "prefill" ? 2 : 4);
+  }
+});
+
+test("placed workers report the same PP, PCP and inferred DP widths in launch flags and Mooncake", () => {
+  const fixture = placedAscendPdRecipe();
+  const { prefill, decode } = fixture.presets.ascend_pd.roles;
+  Object.assign(prefill, { parallelism: "dep", tp: 1, pcp: 2 });
+  Object.assign(decode, { tp: 1, pp: 2 });
+  const render = () => renderAscendPreset(fixture, "single");
+  const r = render();
+  for (const { node_commands: [node] } of r.prefill.instances) {
+    assert.equal(flag(node.argv, "--prefill-context-parallel-size"), "2");
+    assert.equal(flag(node.argv, "--data-parallel-size"), "1");
+    assert.ok(!node.docker_argv.includes("--env=ASCEND_RT_VISIBLE_DEVICES"));
+  }
+  assert.equal(flag(r.decode.argv, "--pipeline-parallel-size"), "2");
+  for (const role of ["prefill", "decode"]) {
+    const extra = kvCfg(r, role).kv_connector_extra_config;
+    assert.equal(extra.prefill.pcp_size, 2);
+    assert.equal(extra.prefill.dp_size, 1);
+    assert.equal(extra.decode.pp_size, 2);
+  }
+  decode.json_args = { "--kv-transfer-config": { kv_connector_extra_config: { prefill: { pcp_size: 4 } } } };
+  assert.throws(render, /prefill pcp_size must match/);
+});
+
+test("placement validation includes unselected workers, final CLI aliases and derived KV listeners", () => {
+  for (const [change, error] of [
+    [(p, d) => { d.devices[0] = 1; }, /b.*device 1.*prefill.*1.*decode.*1/],
+    [(p, d) => { d.args = ["--port=8081"]; }, /b.*prefill.*1.*HTTP.*8081.*decode.*1.*overlap/],
+    [(p, d) => { d.args = ["--port=8e3"]; }, /b.*decode.*1.*invalid HTTP/],
+    [(p) => { p.args.push("--data-parallel-supervisor-port=65536"); }, /b.*prefill.*1.*supervisor-port/],
+    [(p) => { p.json_args["--kv-transfer-config"].kv_connector_extra_config = { use_layerwise: true }; }, /matching transfer connectors/],
+    [(p, d) => { d.args = ["--port", "58012"]; }, /b.*prefill.*scheduler.*58012.*decode.*overlap/],
+    [(p) => { p.json_args["--kv-transfer-config"].MooncakeConnectorV2.kv_port = "65534"; }, /b.*prefill.*scheduler.*65535/],
+    [(p) => { p.devices[0] = 16; }, /b.*prefill.*1.*invalid device ID 16/],
+    [(p) => { p.args.push("--device_ids=0,1"); }, /remove --device-ids/],
+    [(p) => { p.env = { PEER: "$DECODE_NODE_3" }; }, /unknown instance host/],
+    [(p, d, roles) => { roles.prefill.tp = 1; }, /TP.*devices per instance/],
+    [(p, d, roles) => { roles.decode.env.ASCEND_RT_VISIBLE_DEVICES = "0,1"; }, /conflicts.*device mask/],
+  ]) {
+    const fixture = twoHostFixture();
+    const roles = fixture.presets.ascend_pd.roles;
+    change(roles.prefill.instances[1], roles.decode.instances[1], roles);
+    assert.throws(() => renderAscendPreset(fixture), error);
+  }
+});
+
+test("only external multi-port DP reserves one HTTP range, TCP handshake and supervisor per instance", () => {
+  const fixture = placedDpAscendPdRecipe();
+  const preset = fixture.presets.ascend_pd;
+  const [d0, d1] = preset.points.two_decode.roles.decode.instances;
+  const render = () => renderAscendPreset(fixture, "two_decode");
+  d1.args = ["--port", "8210", "-dpp", "13345"];
+  assert.doesNotThrow(render); // all engines local to one frontend use IPC
+  preset.roles.decode.data_parallel_lb = "external";
+  assert.throws(render, /a3.*DP RPC.*13345.*DP RPC.*overlap/);
+  d1.args = ["--port", "8210"];
+  assert.throws(render, /a3.*set --data-parallel-rpc-port.*decode.*1/);
+  d1.args.push("--data_parallel_rpc_port=13445");
+  assert.throws(render, /DP supervisor.*9256.*DP supervisor.*overlap/);
+  d1.args.push("--data_parallel_supervisor_port=9257");
+  assert.deepEqual(render().router.argv.slice(-4), ["8200", "8201", "8210", "8211"]);
+  d0.args[1] = "8209";
+  assert.throws(render, /HTTP.*8209.*8210.*HTTP.*overlap/);
+  d0.args[1] = "9257";
+  assert.throws(render, /HTTP.*9257.*DP supervisor.*overlap/);
+});
+
 test("shared A3 PD uses one host, two eight-NPU pools and four external decode endpoints", () => {
   const r = renderAscendPreset(sharedAscendPdRecipe());
   assert.equal(r.shared_node, true);
@@ -853,6 +999,20 @@ function instanceNodes(role, count) {
   assert.deepEqual(role.instances.map((instance) => instance.instance_index), Array.from({ length: count }, (_, i) => i));
   return role.instances.map((instance) => instance.node_commands);
 }
+
+test("dedicated roles keep literal HOST_* strings and the authored supervisor flag spelling", () => {
+  const fixture = instanceRecipe(2, 2);
+  const { decode } = fixture.presets.ascend_pd.roles;
+  decode.args = ["--data-parallel-supervisor-port=9257"];
+  decode.json_args["--kv-transfer-config"] = { kv_connector_extra_config: { tag: "$HOST_A3" } };
+  const { instances } = renderAscendPreset(fixture).decode;
+  for (const { node_commands } of instances) {
+    for (const node of node_commands) {
+      assert.ok(node.argv.includes("--data-parallel-supervisor-port=9257"));
+      for (const command of [node.command, node.docker_command]) assert.ok(command.includes('"tag":"$HOST_A3"'));
+    }
+  }
+});
 
 test("instance workers bind locally and resolve role address templates against their own hosts", () => {
   for (const nodes of [1, 2]) {
