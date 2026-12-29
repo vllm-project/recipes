@@ -1,4 +1,5 @@
 [
+{"date":"2026-12-28T18:17:36Z","repo":"vllm-project/vllm-omni","sha":"13e5d6a9b59f33d6d924bc5d097d5c7c5b515e59","title":"[Doc] Add the MAGI-2 Base NPU recipe with BF16-only DLO cache","pr":13238,"author":"Oliver7th","recipes":[{"id":"sand-ai/MAGI-2","status":"modified"}]},
 {"date":"2026-12-28T17:21:58Z","repo":"vllm-project/vllm-omni","sha":"aef1b7a0d7c5662ccffe9409bde919276c0fa21b","title":"[Doc] Group Ascend entries at end of MAGI-2 supported_hardware","pr":13236,"author":"Isotr0py","recipes":[{"id":"sand-ai/MAGI-2","status":"modified"}]},
 {"date":"2026-12-28T16:43:58Z","repo":"vllm-project/vllm","sha":"83a56d8fcd87117c9a856b1be7237c7e9bfa712f","title":"[Kimi K3][Specialized decode] Enable the specialized decode by default where supported","pr":68731,"author":"mgoin","recipes":[{"id":"moonshotai/Kimi-K3.1-Pro","status":"modified"}]},
 {"date":"2026-12-28T16:38:23Z","repo":"vllm-project/vllm-omni","sha":"060778d5fa26edc1cdc725f30436e4c9970ce4d7","title":"[Doc] Add MAGI-2 serving recipes and separate Preview guides","pr":13233,"author":"lishunyang12","recipes":[{"id":"sand-ai/MAGI-2","status":"added"}]},
