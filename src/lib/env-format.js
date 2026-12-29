@@ -26,7 +26,7 @@ function quoteWithReferences(s, references) {
 
 // Only expand additional address variables declared by the active deployment.
 export function makeShellQuote(addresses = []) {
-  const names = [ADDRESS_NAME, ...addresses.filter((name) => /^[A-Z_][A-Z0-9_]*$/.test(name))].join("|");
+  const names = [ADDRESS_NAME, ...addresses].join("|");
   const refs = new RegExp("(\\$(?:" + names + ")(?![A-Za-z0-9_])|\\$\\{(?:" + names + ")\\})");
   return (s) => {
     if (typeof s !== "string" || !s || /^\$[A-Z_][A-Z0-9_]*$/.test(s)) return s;

@@ -29,7 +29,7 @@ import { holdInPlace } from "@/lib/hold-in-place";
 import { whenMatches } from "@/lib/recipe-context";
 import { ADVANCED_OPTIONS } from "@/lib/advanced-options";
 import { TooltipProvider, InfoTip } from "@/components/ui/tooltip";
-import { detectPlaceholdersAll, pdHostEndpointError, substitute, substituteEnv, loadEndpoints, saveEndpoint, clearEndpoints } from "@/lib/cluster-endpoints";
+import { detectPlaceholdersAll, substitute, substituteEnv, loadEndpoints, saveEndpoint, clearEndpoints } from "@/lib/cluster-endpoints";
 import { resolveClientCommands } from "@/lib/client-commands";
 
 // Tuning guidance for a feature's sub-mode, shown under the Features row while
@@ -177,7 +177,7 @@ function PopoverButton({ label, code, icon: Icon, disabled, disabledNote }) {
 // is a form for editing $VAR / NODE_N substitutions. Lives on each command
 // block header next to cURL/Bench so the user finds it where they realize
 // "this curl is hitting localhost — I need to point it elsewhere."
-function EndpointsPopoverButton({ clientHostKey, clientPortKey, clientPortHint, placeholders, endpoints, onChange, onReset, poolLayout, onApplyBindings, workerHostKeys = [], hostError }) {
+function EndpointsPopoverButton({ clientHostKey, clientPortKey, clientPortHint, placeholders, endpoints, onChange, onReset, poolLayout, onApplyBindings }) {
   const [open, setOpen] = useState(false);
   const [bindingError, setBindingError] = useState("");
   const [rect, setRect] = useState(null);
@@ -207,9 +207,7 @@ function EndpointsPopoverButton({ clientHostKey, clientPortKey, clientPortHint, 
   const extras = placeholders.filter(
     (p) => !(p.kind === "var" && (p.name === clientHostKey || p.name === clientPortKey)),
   );
-  const filledCount = workerHostKeys.length
-    ? [clientHostKey, clientPortKey, ...extras.map((p) => p.name)].filter((key) => endpoints[key]).length
-    : Object.values(endpoints).filter(Boolean).length;
+  const filledCount = Object.values(endpoints).filter(Boolean).length;
   const roomBelow = rect && window.innerHeight - rect.bottom;
   const openAbove = poolLayout && rect && rect.top > roomBelow;
 
@@ -290,13 +288,12 @@ function EndpointsPopoverButton({ clientHostKey, clientPortKey, clientPortHint, 
                   <EndpointInput
                     key={`${p.kind}:${p.name}`}
                     label={p.label}
-                    hint={workerHostKeys.includes(p.name) ? "host" : endpointHintFor(p.name)}
+                    hint={endpointHintFor(p.name)}
                     value={endpoints[p.name] || ""}
                     onChange={(v) => onChange(p.name, v)}
                   />
                 ))}
               </div>
-              {hostError && <p className="mt-2 text-xs text-amber-600">{hostError}</p>}
               {extras.some((p) => p.name === "IFACE_NAME") && (
                 <div className="mt-2 text-[11px] text-muted-foreground leading-snug">
                   Tip: find your inter-node fabric NIC with{" "}
@@ -1184,7 +1181,7 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
   const pcpDeployment = activeServingStrategy === "pd_cluster" && !activePoolPreset ? pdPcpDeployment(pdRecipe, hwProfile, hwId, pdSelect) : null;
   const instanceTransfer = useMemo(() => activeServingStrategy === "pd_cluster" && !activePoolPreset ? pdInstanceTransfer(pdPreset?.roles) : null,
     [activeServingStrategy, activePoolPreset, pdPreset]);
-  const placedInstances = !!instanceTransfer && hasInstancePlacement(pdPreset.roles);
+  const placedInstances = hasInstancePlacement(servingPreset?.roles);
   const requiredTransfer = activePoolPreset?.pd_launch
     ? { router: activePoolPreset.select.pd_router, connector: activePoolPreset.select.pd_connector }
     : pcpDeployment ?? instanceTransfer;
@@ -1391,17 +1388,16 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
       decode: fixedDecodeMode ? [fixedDecodeMode] : supported(decodePerNode) };
   }, [pdModes, recipe, prefillPerNode, decodePerNode, hwId, sharedNode, fixedPrefillMode, fixedDecodeMode]);
   const prefillModes = pcpDeployment?.prefillMode ? [pcpDeployment.prefillMode] : pdAvailableModes.prefill;
-  const pickPoolMode = (requested, modes, fallback) => modes.includes(requested) ? requested
+  const pickPoolMode = (requested, modes, fallback) => placedInstances ? fallback : modes.includes(requested) ? requested
     : hasDeviceSelection && modes.includes(fallback) ? fallback : (modes[0] || "tp");
-  const effPdPrefillPar = placedInstances ? pdDefaultPar.prefill : pickPoolMode(pdPrefillPar, prefillModes, pdDefaultPar.prefill);
-  const requestedDecodeMode = placedInstances ? pdDefaultPar.decode : pickPoolMode(pdDecodePar, pdAvailableModes.decode, pdDefaultPar.decode);
+  const effPdPrefillPar = pickPoolMode(pdPrefillPar, prefillModes, pdDefaultPar.prefill);
+  const requestedDecodeMode = pickPoolMode(pdDecodePar, pdAvailableModes.decode, pdDefaultPar.decode);
   // Floor the sizes too, not just clicks — a pool whose DEFAULT mode carries a
   // floor (K3's decode is dep) would otherwise render below it.
-  const singleHostPerInstance = sharedNode || placedInstances;
-  const requestedPrefillNodes = singleHostPerInstance ? 1 : Math.max(pdPrefillNodes, nodesNeededFor(effPdPrefillPar, prefillPerNode));
-  const requestedDecodeNodes = singleHostPerInstance ? 1 : Math.max(pdDecodeNodes, nodesNeededFor(requestedDecodeMode, decodePerNode));
-  const requestedPrefillRank = singleHostPerInstance ? 0 : pdPrefillRank;
-  const requestedDecodeRank = singleHostPerInstance ? 0 : pdDecodeRank;
+  const requestedPrefillNodes = sharedNode ? 1 : Math.max(pdPrefillNodes, nodesNeededFor(effPdPrefillPar, prefillPerNode));
+  const requestedDecodeNodes = sharedNode ? 1 : Math.max(pdDecodeNodes, nodesNeededFor(requestedDecodeMode, decodePerNode));
+  const requestedPrefillRank = sharedNode ? 0 : pdPrefillRank;
+  const requestedDecodeRank = sharedNode ? 0 : pdDecodeRank;
 
   const renderPools = useCallback((pools) => {
     const advArgs = advanced.flatMap((id) => advancedById[id]?.args || []);
@@ -1462,12 +1458,9 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
   const pdHasInstances = !!(result.prefill?.instanceCount || result.decode?.instanceCount);
   const prefillTotalNodes = effPdPrefillNodes * (result.prefill?.instanceCount ?? 1);
   const decodeTotalNodes = effPdDecodeNodes * (result.decode?.instanceCount ?? 1);
-  const pdTotalNodes = result.pdPlacement ? result.nodeCount : sharedNode ? 1 : prefillTotalNodes + decodeTotalNodes;
-  const placementSummary = result.pdPlacement && [
-    `${pdTotalNodes} host${pdTotalNodes === 1 ? "" : "s"}`,
-    `${result.pdPlacement.instanceCount} instances`,
-    `${result.pdPlacement.deviceCount} NPUs`,
-  ].join(" · ");
+  const pdTotalNodes = sharedNode ? 1 : prefillTotalNodes + decodeTotalNodes;
+  const placementSummary = result.pdPlacement && `${result.nodeCount} host${result.nodeCount === 1 ? "" : "s"}`
+    + ` · ${result.pdPlacement.instanceCount} instances · ${result.pdPlacement.deviceCount} NPUs`;
   const sharePrefillRank = result.pdLaunch || result.prefill?.instanceCount ? result.prefill.currentNode : effPdPrefillRank;
   const shareDecodeRank = result.pdLaunch || result.decode?.instanceCount ? result.decode.currentNode : effPdDecodeRank;
 
@@ -1532,10 +1525,8 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
         q.set("prefill_mode", effPdPrefillPar);
         q.set("decode_mode", effPdDecodePar);
       }
-      if (!result.pdLaunch) {
-        if (pdPrefillInstance > 0) q.set("prefill_instance", String(pdPrefillInstance));
-        if (pdDecodeInstance > 0) q.set("decode_instance", String(pdDecodeInstance));
-      }
+      if (pdPrefillInstance > 0) q.set("prefill_instance", String(pdPrefillInstance));
+      if (pdDecodeInstance > 0) q.set("decode_instance", String(pdDecodeInstance));
       if (sharePrefillRank > 0) q.set("prefill_rank", String(sharePrefillRank));
       if (shareDecodeRank > 0) q.set("decode_rank", String(shareDecodeRank));
       q.set("pd_router", workerRouter === "ascend" ? result.pdRouter || "vllm" : workerRouter);
@@ -1630,17 +1621,11 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
     const updates = {};
     const reasons = {};
     const query = new URLSearchParams(pendingQs.current ?? searchParams.toString());
-    // A fixed placement accepts only the instance index. Drop obsolete pool
-    // coordinates so switching back to an editable point restores its defaults.
+    // Fixed placements only expose the instance index in share links.
     if (placedInstances) {
-      for (const role of ["prefill", "decode"]) {
-        for (const field of ["nodes", "rank", "mode"]) {
-          const param = `${role}_${field}`;
-          if (query.has(param)) updates[param] = "";
-        }
-        const key = `${role}_instance`;
-        const index = selection.result[role]?.currentInstance;
-        if (index != null && query.has(key) && query.get(key) !== String(index)) updates[key] = index ? String(index) : "";
+      const fixed = new URLSearchParams(shareQuery);
+      for (const [key, value] of query) {
+        if (/^(prefill|decode)_(nodes|rank|mode|instance)$/.test(key) && fixed.get(key) !== value) updates[key] = fixed.get(key);
       }
     }
     for (const role of Object.keys(selection.restored ?? {})) {
@@ -2366,10 +2351,8 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
   // Apply cluster-endpoint substitution to all rendered command/env strings.
   // Detection runs on the *un*substituted commands so the panel can list
   // every placeholder still pending a value.
-  const workerHostKeys = result.pdPlacement?.hostVariables;
-  const hostError = workerHostKeys && pdHostEndpointError(workerHostKeys, endpoints);
   const placeholdersInUse = useMemo(() => {
-    const texts = workerHostKeys?.map((key) => "$" + key) ?? [];
+    const texts = [];
     if (result.command) texts.push(result.command);
     for (const c of result.companions || []) texts.push(c.command);
     if (result.headCommand) texts.push(result.headCommand);
@@ -2407,7 +2390,7 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
       for (const v of Object.values(e)) if (typeof v === "string") texts.push(v);
     }
     return detectPlaceholdersAll(...texts);
-  }, [result, workerHostKeys]);
+  }, [result]);
 
   // Merge in sensible defaults for the curl/bench/router target so the
   // rendered command is paste-runnable even when the user hasn't filled
@@ -2417,10 +2400,8 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
   const effectiveEndpoints = useMemo(() => {
     const defaults = { [clientPortKey]: clientPort };
     if (!isMultiNode) defaults[clientHostKey] = "localhost";
-    const bindings = { ...defaults, ...endpoints };
-    if (hostError) for (const key of workerHostKeys) delete bindings[key];
-    return bindings;
-  }, [clientPortKey, clientPort, isMultiNode, clientHostKey, endpoints, workerHostKeys, hostError]);
+    return { ...defaults, ...endpoints };
+  }, [clientPortKey, clientPort, isMultiNode, clientHostKey, endpoints]);
 
   const displayedResult = useMemo(() => {
     if (result.deploymentError || result.pdLaunch || result.singleEnginePool) return result;
@@ -3037,8 +3018,6 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
               clientPortKey={clientPortKey}
               clientPortHint={clientPort}
               placeholders={placeholdersInUse}
-              workerHostKeys={workerHostKeys}
-              hostError={hostError}
               poolLayout={poolLayout}
               endpoints={poolLayout ? siteBindings[presetPick] || {} : endpoints}
               onChange={updateEndpoint}
@@ -3059,7 +3038,6 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
           className={`rounded-2xl overflow-hidden bg-[var(--command-bg)] border border-border transition-shadow ${changed ? "ring-2 ring-vllm-blue/30" : ""
             }`}
         >
-          {hostError && <p role="alert" className="px-4 pt-3 text-xs text-amber-500">{hostError} Commands keep the worker host variables until you correct the addresses in Env.</p>}
           {result.deploymentError || dockerMeta.mountError ? (
             <p role="alert" className="px-4 py-5 text-sm text-amber-600">{result.deploymentError || dockerMeta.mountError}</p>
           ) : isPd ? (
@@ -3883,7 +3861,7 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
                 {["prefill", "decode"].map((role) => (
                   <div key={role} className="flex flex-wrap gap-x-3 gap-y-1">
                     <span className="w-12 capitalize">{role}</span>
-                    {result.pdPlacement.nodes[role].map(({ host, devices }, index) => (
+                    {pdPreset.roles[role].instances.map(({ host, devices }, index) => (
                       <span key={index} className="text-muted-foreground">
                         {index + 1} · <code>{host}</code> · {deviceRange(devices)}
                       </span>
@@ -4240,6 +4218,7 @@ function EndpointInput({ label, hint, name, value, defaultValue, onChange }) {
 
 // Sensible per-placeholder placeholder hints (shown when the field is empty).
 function endpointHintFor(name) {
+  if (name.startsWith("HOST_")) return "host";
   if (name.endsWith("_DP_RPC_PORT")) return "12345";
   if (name.endsWith("_PORT")) return "port";
   if (name === "PD_WORKER_HOST" || /^(?:PREFILL|DECODE)_NODE_\d+$/.test(name)) return "host";
@@ -5144,6 +5123,7 @@ function PdClusterBlock({ result, verifyCmd, benchCmd, statusHeader, onRankChang
     setTab(firstTab);
   }, [firstTab, isDynamo, isSmg]);
   const active = tabs.find((t) => t.id === tab) || tabs[0];
+  const singlePlacedInstance = result.pdPlacement && active.meta?.instanceCount === 1;
   const stageNode = active.nodes?.find((node) => node.host === active.meta.host) || active.nodes?.[0];
   const processes = stageNode?.processes;
   const worker = processes?.find((p) => p.id === processId) || processes?.[0];
@@ -5213,13 +5193,13 @@ function PdClusterBlock({ result, verifyCmd, benchCmd, statusHeader, onRankChang
           {!result.sharedNode && !result.pdPlacement && active.meta.devices && ` · ${deviceRange(active.meta.devices)} per node`}
           {active.meta.instanceTopology ? ` · ${formatInstanceTopology(active.meta.instanceTopology)}`
             : ` · TP=${active.meta.tp}${active.meta.pp > 1 ? ` · PP=${active.meta.pp}` : ""}${result.prefill.pcp > 1 ? ` · PCP=${active.meta.pcp}` : ""}`}
-          {result.pdPlacement && active.meta.instanceCount === 1 && ` · engine_id ${active.meta.engineId}`}
+          {singlePlacedInstance && ` · engine_id ${active.meta.engineId}`}
           {!active.meta.instanceTopology && active.meta.parallelism === "dep" && (active.meta.devices || active.meta.nodes > 1 || result.prefill.pcp > 1) && (
             <> {" · DP="}{active.meta.dpSize}{" (dp_local="}{active.meta.dpLocal}{result.pdPlacement ? ")" : ", one vllm serve per node)"}</>
           )}
         </div>
       )}
-      {active.meta?.instanceCount && (!result.pdPlacement || active.meta.instanceCount > 1) && (
+      {active.meta?.instanceCount && !singlePlacedInstance && (
         <label className="px-4 pt-2 flex items-center gap-2 text-[11px] text-[var(--command-fg)]/70">
           Instance
           <select

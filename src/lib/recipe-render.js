@@ -423,8 +423,7 @@ export function renderCommand(recipe, variantKey, strategy, hwId, nodeCount, fea
     const renderRole = (role) => {
       const current = result[role];
       // Layout/control state stays internal; this is the published contract.
-      const fields = ["nodes", "parallelism", "devices", "tp", "pp", "dpLocal", "dpSize", "poolGpus", "currentNode", "startRank"];
-      if (result.pdPlacement) fields.push("host");
+      const fields = ["nodes", "parallelism", "devices", "tp", "pp", "dpLocal", "dpSize", "poolGpus", "currentNode", "startRank", "host"];
       if (result.prefill.pcp > 1) fields.push("pcp");
       const meta = Object.fromEntries(fields.filter((k) => current[k] !== undefined).map((k) => [k, current[k]]));
       if (current.instanceTopology) meta.instance_topology = current.instanceTopology;

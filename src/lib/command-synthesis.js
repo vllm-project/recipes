@@ -4,7 +4,8 @@ import { resolveInstanceTopology, supportsDcpSize, validateInstanceDeviceIds, va
 import { poolProcessFlags, poolRoleMeta, renderAscendPoolLaunch, renderSingleEnginePool, singleEnginePoolConnector, validateSingleEnginePool, verifyPoolProcessFlags } from "./ascend-pool-launch.js";
 import { BASELINE, applyPresetArgOps, effectivePreset, overrideCompanion, toggleOwnedFlags, matchingPresets, presetImage, presetPoints, resolvePresetKey, supportsInstanceTopology, validatePoolPreset, withPreset } from "./recipe-presets.js";
 import { isEnvPassthrough, makeShellQuote, shellEnvAssignment, shellEnvValue, shellQuote } from "./env-format.js";
-import { pdInstanceHostValue, pdInstanceTransfer, pdNodeHost, recordPdInstanceTransfer, setPdInstanceEngineId, validateInstancePlacement, validatePdInstanceDelta } from "./pd-instances.js";
+import { pdInstanceIndex } from "./selection-params.js";
+import { pdHostVariable, pdInstanceHostValue, pdInstanceTransfer, pdNodeHost, recordPdInstanceTransfer, setPdInstanceEngineId, validateInstancePlacement, validatePdInstanceDelta } from "./pd-instances.js";
 import { applyEnvLayer, removeEnvKeys } from "./recipe-env.js";
 export { supportsAscendUb } from "./ascend-docker.js";
 
@@ -2331,8 +2332,9 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
   const sharedNode = strategy.deploy_type === "pd_cluster" && preset?.shared_node === true;
   const instanceTransfer = pdInstanceTransfer(preset?.roles);
   const hasPdInstances = !!instanceTransfer;
-  const pdPlacement = validateInstancePlacement(preset, hwProfile.gpu_count);
-  const quoteServeArg = pdPlacement ? makeShellQuote(pdPlacement.hostVariables) : shellQuote;
+  const pdPlacement = validateInstancePlacement(preset, hwProfile);
+  const placementRoles = pdPlacement && preset.roles;
+  const quoteServeArg = pdPlacement ? makeShellQuote(pdPlacement.hosts.map(pdHostVariable)) : shellQuote;
   const instanceFlags = pdPlacement ? placedInstanceFlags : ascendPcpRoleFlags;
   if (pdPlacement) nodeCount = pdPlacement.hosts.length;
   if (sharedNode && hasPdInstances) throw new RangeError("PD shared_node cannot declare instances. Independent instances require dedicated nodes.");
@@ -2460,17 +2462,15 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
     const selected = typeof raw === "number" ? { nodes: raw } : raw || {};
     const presetRole = preset?.roles?.[role];
     const count = presetRole?.instances?.length;
-    const selectedInstance = pick?.instance ?? selected.instance ?? 0;
-    const index = count ? Math.max(0, Math.min(count - 1, Number.isInteger(selectedInstance) ? selectedInstance : 0)) : 0;
-    const placed = pdPlacement?.nodes[role][index];
-    const location = placed ? `${placed.host} ${role}.instances[${index}]` : role;
-    const fail = (message) => { throw new RangeError(`PD ${location}: ${message}`); };
+    const index = pdInstanceIndex(pick?.instance ?? selected.instance, count);
+    const placed = placementRoles?.[role].instances[index];
+    const fail = (message) => { throw new RangeError(`PD ${role}: ${message}`); };
     const declaredDevices = placed?.devices ?? presetRole?.devices;
     const fixedMode = fixedPdRoleMode(recipe, role, hwProfile, hwProfileId);
     const nodes = sharedNode || placed ? 1 : selected.nodes ?? (hasDeviceList || hasPdInstances || fixedMode
       ? pdPoolDefaultNodes(recipe, role, hwProfile, hwProfileId, variant, declaredDevices) : (nodeCount > 1 ? 1 : 0));
     if (hasDeviceList && nodes < 1) fail("devices requires dedicated role nodes (nodes >= 1).");
-    if (declaredDevices !== undefined && (!Array.isArray(declaredDevices) || !declaredDevices.length
+    if (!placed && declaredDevices !== undefined && (!Array.isArray(declaredDevices) || !declaredDevices.length
         || !Number.isInteger(hwProfile.gpu_count) || declaredDevices.some((id) => !Number.isInteger(id) || id < 0 || id >= gpuCount)
         || new Set(declaredDevices).size !== declaredDevices.length)) {
       fail(`devices must be a non-empty list of unique integer IDs from 0 to ${gpuCount - 1}.`);
@@ -3148,7 +3148,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
         // The transfer config is serialized below, after resolving its engine ID.
         if (out[i - 1] === "--kv-transfer-config") return arg;
         const localBind = out[i - 1] === "--host" || (typeof arg === "string" && arg.startsWith("--host="));
-        return pdInstanceHostValue(arg, roleOverride, localBind ? localHost : instanceHead, pdPlacement);
+        return pdInstanceHostValue(arg, roleOverride, localBind ? localHost : instanceHead, placementRoles);
       });
     }
     if (poolProcess) verifyPoolProcessFlags(preset, roleOverride, poolProcess, parallelArgValues(out));
@@ -3258,7 +3258,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
       setPdInstanceEngineId(config, roleOverride, instanceMeta);
       out = [...out];
       out[cfgIndex] = JSON.stringify(config, (key, value) =>
-        key === "engine_id" ? value : pdInstanceHostValue(value, roleOverride, instanceHead, pdPlacement));
+        key === "engine_id" ? value : pdInstanceHostValue(value, roleOverride, instanceHead, placementRoles));
     }
     return dynamo ? dynamoParserArgs(dedupeArgs(out), dynamo, parserWarnings) : out;
   }
@@ -3420,7 +3420,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
         const localBind = key === "HCCL_IF_IP" || key === "VLLM_HOST_IP" || (pool.instanceCount && key === "VLLM_NIXL_SIDE_CHANNEL_HOST");
         const bindToNode = localBind || (mode === "dep" && !(hasPdInstances && key === "MASTER_ADDR"));
         const host = pdNodeHost(roleOverride, pool, bindToNode ? pool.currentNode : 0);
-        env[key] = pool.instanceCount ? pdInstanceHostValue(env[key], roleOverride, host, pdPlacement) : host;
+        env[key] = pool.instanceCount ? pdInstanceHostValue(env[key], roleOverride, host, placementRoles) : host;
       }
     }
 
@@ -3566,18 +3566,17 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
     let decodeArgs = finalizePdArgs("decode", rawDecodeArgs);
     if (nativePdPcp) validateNixlPcp(prefillArgs, decodeArgs, pMeta, dMeta);
     if (ascendPdPcp) validateAscendPcp(prefillArgs, decodeArgs, pMeta, dMeta);
-    const workerPort = (role, args, fallback, meta) => {
+    const workerPort = (role, args, fallback, flags = structuredPd && parallelArgValues(args)) => {
       if (!structuredPd && !nativePdPcp && !sharedNode && !hasDeviceList) return fallback;
-      const portValue = structuredPd ? parallelArgValues(args).get("--port") : lastFlagValue(args, "--port");
+      const portValue = flags ? flags.get("--port") : lastFlagValue(args, "--port");
       const port = Number(portValue ?? (args.includes("--port") ? NaN : 8000));
       if (!Number.isInteger(port) || port < 1 || port > 65535 || (pdPlacement && portValue != null && !/^\d+$/.test(portValue))) {
-        const location = pdPlacement ? `${meta.host} ${role}.instances[${meta.currentInstance}]` : role;
-        throw new RangeError(`PD ${location}: invalid HTTP port.`);
+        throw new RangeError(`PD ${role}: invalid HTTP port.`);
       }
       return port;
     };
-    const prefillPort = workerPort("prefill", prefillArgs, 8001, pMeta);
-    const decodePort = workerPort("decode", decodeArgs, 8002, dMeta);
+    const prefillPort = workerPort("prefill", prefillArgs, 8001);
+    const decodePort = workerPort("decode", decodeArgs, 8002);
     const localEndpoints = (meta) => (meta.structuredLaunch ? meta.structuredLaunch.external
       : !meta.internalDp && externalDp && meta.parallelism === "dep") ? meta.dpLocal : 1;
     const endpoints = (role, meta, port, local) => {
@@ -3712,14 +3711,16 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
       const instanceEndpoints = (role, meta, args) => {
         const final = dedupeArgs(args);
         const fallback = (ascendPdPcp || hasPdInstances) && final.includes("--port") ? NaN : 8000;
-        const port = structuredPd ? workerPort(role, final, 8000, meta) : Number(lastFlagValue(final, "--port") ?? fallback);
+        const flags = structuredPd && parallelArgValues(final);
+        const port = structuredPd ? workerPort(role, final, 8000, flags) : Number(lastFlagValue(final, "--port") ?? fallback);
+        const local = localEndpoints(meta);
         if (hasPdInstances) {
           const config = rawTransferConfigOf(final);
           const name = recordPdInstanceTransfer(config, role, meta, { prefill: pMeta, decode: dMeta }, engineIds);
           if (pdPlacement) {
             const env = buildEnv(role, { instance: meta.currentInstance, rank: 0 });
             reserveInstancePorts(hostPorts.get(meta.host), role, meta, {
-              flags: parallelArgValues(final), config, env, port, local: localEndpoints(meta), architecture: recipe.model?.architecture,
+              flags, config, env, port, local, architecture: recipe.model?.architecture,
             });
           }
           if (transferConnector && name !== transferConnector) {
@@ -3727,7 +3728,7 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
           }
           transferConnector = name;
         }
-        return endpoints(role, meta, port, localEndpoints(meta));
+        return endpoints(role, meta, port, local);
       };
       const ascendEndpoints = (role, meta, args) => {
         if (!meta.instanceCount) return instanceEndpoints(role, meta, args);

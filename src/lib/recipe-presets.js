@@ -57,7 +57,7 @@
 // topology together with its flags.
 
 import { envToExports } from "./env-format.js";
-import { pdInstanceTransfer, validateInstancePlacement, validatePdInstanceDelta } from "./pd-instances.js";
+import { validateInstancePlacement, validatePdInstanceDelta } from "./pd-instances.js";
 import { isAscendPoolOption, validateAscendPoolLaunch, validateSingleEnginePool } from "./ascend-pool-launch.js";
 import { applyEnvLayer } from "./recipe-env.js";
 export { isAscendPoolOption } from "./ascend-pool-launch.js";
@@ -598,18 +598,11 @@ export function validatePresets(recipe, taxonomy, strategyIds, kvStoreIds = [], 
         errors.push(`${at}.kv_offload: unknown option "${s.kv_offload}"`);
       }
     };
-    const gpus = taxonomy?.hardware_profiles?.[p.hardware]?.gpu_count;
-    // A point can replace one instance list while inheriting the other.
-    // Check device assignments across the two effective roles together.
+    const hardware = taxonomy?.hardware_profiles?.[p.hardware];
+    const gpus = hardware?.gpu_count;
     const checkEffectiveLayout = (d, at) => {
       try {
-        if (validateInstancePlacement(d, gpus)) {
-          const { router, connector } = pdInstanceTransfer(d.roles);
-          if (taxonomy?.hardware_profiles?.[p.hardware]?.brand !== "Huawei"
-              || d.select?.pd_router !== router || d.select?.pd_connector !== connector) {
-            errors.push(`${at}: instance placement requires Huawei hardware, pd_router: ${router} and pd_connector: ${connector}`);
-          }
-        }
+        validateInstancePlacement(d, hardware);
       } catch (error) { errors.push(`${at}: ${error.message}`); }
       if (d.dp !== undefined) {
         if (!supportsInstanceTopology(p.strategy)) {

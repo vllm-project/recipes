@@ -1182,15 +1182,9 @@ instance. Markdown lists each instance's commands in launch order.
 
 ### Place PD instances on specific hosts and devices
 
-Select `pd_router: ascend` and `pd_connector: mooncake_ascend` on the
-preset or point. Set `host` and `devices` on **every** entry of both
-roles' `instances` lists. Include a one-entry list for a role
-with a single service. Each instance runs on one host. Omit `nodes` or set
-it to `1` on each role. Omit role-level `devices`, `shared_node: true` and
-`pd_launch`.
-
-This preset runs three Prefill services and one Decode service on eight
-NPUs of a 16-device A3 host. Each service uses TP2.
+For Ascend Router and Mooncake (Ascend), set `host` and `devices` on every
+instance of both roles, including a role with one service. This A3 example
+runs three Prefill services and one Decode service on eight NPUs.
 
 ```yaml
 presets:
@@ -1231,37 +1225,17 @@ presets:
             json_args: { --kv-transfer-config: { MooncakeConnectorV2: { kv_port: "58080" } } }
 ```
 
-Use a distinct `host` ID per physical worker machine. IDs match
-`^[a-z][a-z0-9_]*$`. Set one address per ID in **Env** or export
-the corresponding shell variable, e.g. `$HOST_A3` for `a3`. To run the
-last Prefill and Decode together on a second host, change both entries'
-`host` to `a3_b` and set `$HOST_A3_B`. Hosts can reuse local device IDs
-and ports. Keep `engine_id` unique across all hosts.
-
-- List unique local device IDs in visibility order. The list must be nonempty,
-  within the hardware profile's range and disjoint from every other list
-  on that host. Instances of the same role use the same number of devices
-  and share TP, PP, PCP, DP and load-balancing settings. Assign exactly
-  TP × PP × PCP × DP devices per instance. DCP reuses these ranks. The renderer sets
-  `ASCEND_RT_VISIBLE_DEVICES` and mounts the assigned NPUs in Docker. Omit
-  manual device masks and `--device-ids`.
-- Assign listening ports per instance. The renderer reports collisions
-  on the same host. Target the transfer connector by name so its port
-  also applies when KV offload wraps it in a MultiConnector. Allow room
-  for the [Mooncake listener ranges](#prefill-and-decode-on-a-shared-node).
-  External DP with multiple local ranks requires one consecutive HTTP port
-  per rank and an explicit `--data-parallel-rpc-port`. The supervisor
-  defaults to port 9256. Set `--data-parallel-supervisor-port` in each
-  instance's `args` when several supervisors share a host. Internal DP
-  uses one HTTP port and local IPC.
-- A point can replace either list in full. Validation includes the inherited
-  assignments of the opposite role. Changing the device count per instance
-  rederives TP/TEP unless the point sets `tp`. DEP keeps its per-replica TP.
-
-The builder shows the preset's placement. The URL's `prefill_instance` and
-`decode_instance` select commands in list order. JSON includes `host` and
-`devices` for each instance. In the example, `node_count` is 1 and
-`pd_placement` is `{"hosts":["a3"],"instance_count":4,"device_count":8}`.
+- Each instance runs on one host. Set one IP per host in **Env** or export
+  `$HOST_A3` for `a3`. To move the last Prefill and Decode to another host,
+  give both the ID `a3_b` and set `$HOST_A3_B`. Use distinct IDs matching
+  `^[a-z][a-z0-9_]*$`. Omit role-level `devices`, `shared_node: true` and `pd_launch`.
+- Assign TP × PP × PCP × DP local devices per instance in visibility order.
+  The renderer sets `ASCEND_RT_VISIBLE_DEVICES` and mounts those NPUs in Docker.
+  Devices and [listener ranges](#prefill-and-decode-on-a-shared-node) must be
+  disjoint on a host. Different hosts can reuse IDs and ports.
+- For multi-port external DP, reserve one HTTP port per local rank and set
+  `--data-parallel-rpc-port`. Override `--data-parallel-supervisor-port`
+  (default 9256) when several supervisors share a host.
 
 ### Ascend Store pool launches
 

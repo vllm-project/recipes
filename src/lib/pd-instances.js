@@ -22,51 +22,45 @@ const pdRoles = ["prefill", "decode"];
 
 export const pdHostVariable = (host) => "HOST_" + host.toUpperCase();
 
-// Either key opts in. An incomplete mapping must never silently become a
-// dedicated-host deployment or allocate a whole node to an instance.
 export function hasInstancePlacement(roles) {
-  return pdRoles.some((role) => {
-    const list = roles?.[role]?.instances;
-    return Array.isArray(list) && list.some((i) => i?.host !== undefined || i?.devices !== undefined);
-  });
+  return pdRoles.some((role) => roles?.[role]?.instances?.some((i) => i.host != null || i.devices != null));
 }
 
-// Resolve the effective preset (including point overrides) once, independently
-// of which instance the page is showing. A device ID is local to its host.
-export function validateInstancePlacement(preset, gpuCount) {
+// Check both effective roles together, including instances inherited by a point.
+export function validateInstancePlacement(preset, hardware) {
   if (!hasInstancePlacement(preset?.roles)) return null;
   const fail = (message) => { throw new RangeError("PD placement: " + message); };
+  const { roles, select } = preset;
+  const { router, connector } = pdInstanceTransfer(roles);
+  if (hardware.brand !== "Huawei" || select?.pd_router !== router || select?.pd_connector !== connector) {
+    fail(`requires Huawei hardware, pd_router: ${router} and pd_connector: ${connector}`);
+  }
   if (preset.shared_node || preset.pd_launch) fail("instances with host and devices cannot use shared_node or pd_launch.");
-  const hosts = new Map();
-  // Keep node assignments separate from service-level flags and engine IDs.
-  // Each service currently contributes one node, in instance order.
-  const nodes = { prefill: [], decode: [] };
-  let deviceCount = 0;
+
+  const hosts = new Set();
+  const assigned = new Map();
+  let instanceCount = 0;
   for (const role of pdRoles) {
-    const cfg = preset.roles[role];
-    if (!Array.isArray(cfg?.instances) || !cfg.instances.length) fail(`${role}.instances must list every instance, including a single worker.`);
-    if (cfg.devices !== undefined) fail(`set devices on each ${role} instance, not on the role.`);
-    if (cfg.nodes !== undefined && cfg.nodes !== 1) fail(`${role}.nodes must be 1 for an instance with a host.`);
-    for (const [index, instance] of cfg.instances.entries()) {
-      const { host, devices } = instance ?? {};
+    const cfg = roles[role];
+    if (!cfg?.instances?.length) fail(`${role}.instances must list every instance, including a single worker.`);
+    if (cfg.devices) fail(`set devices on each ${role} instance, not on the role.`);
+    if ((cfg.nodes ?? 1) !== 1) fail(`${role}.nodes must be 1 for an instance with a host.`);
+    instanceCount += cfg.instances.length;
+    for (const [index, { host, devices }] of cfg.instances.entries()) {
       const label = `${role}.instances[${index}]`;
-      if (typeof host !== "string" || !/^[a-z][a-z0-9_]*$/.test(host)) fail(`${label}.host must be a lowercase host ID starting with a letter.`);
-      if (!Array.isArray(devices) || !devices.length) fail(`${host} ${label}.devices must be a non-empty list.`);
+      if (!host || !/^[a-z][a-z0-9_]*$/.test(host)) fail(`${label}.host must be a lowercase host ID starting with a letter.`);
+      if (!devices?.length) fail(`${host} ${label}.devices must be a non-empty list.`);
       if (devices.length !== cfg.instances[0].devices.length) fail(`${host} ${label}: instances of the same role must have equal device counts.`);
-      if (!hosts.has(host)) hosts.set(host, new Map());
-      const used = hosts.get(host);
+      hosts.add(host);
       for (const id of devices) {
-        if (!Number.isSafeInteger(id) || id < 0 || (gpuCount != null && id >= gpuCount)) fail(`${host} ${label}: invalid device ID ${id}.`);
-        if (used.has(id)) fail(`${host}: device ${id} overlaps between ${used.get(id)} and ${label}.`);
-        used.set(id, label);
+        const key = `${host}:${id}`;
+        if (!Number.isInteger(id) || id < 0 || id >= hardware.gpu_count) fail(`${host} ${label}: invalid device ID ${id}.`);
+        if (assigned.has(key)) fail(`${host}: device ${id} overlaps between ${assigned.get(key)} and ${label}.`);
+        assigned.set(key, label);
       }
-      nodes[role].push({ host, devices });
-      deviceCount += devices.length;
     }
   }
-  const ids = [...hosts.keys()];
-  const instanceCount = nodes.prefill.length + nodes.decode.length;
-  return { hosts: ids, hostVariables: ids.map(pdHostVariable), instanceCount, deviceCount, nodes };
+  return { hosts: [...hosts], instanceCount, deviceCount: assigned.size };
 }
 
 function connectorEditErrors(edit, path) {
@@ -142,16 +136,16 @@ export function pdNodeHost(role, meta, node) {
 // so concatenations such as `${DECODE_NODE_1}suffix` expand the right name.
 const roleHostRefs = /\$(?:\{((?:PREFILL|DECODE)_NODE_\d+)\}|((?:PREFILL|DECODE)_NODE_\d+)\b)/g;
 
-export function pdInstanceHostValue(value, role, host, placement) {
+export function pdInstanceHostValue(value, role, host, roles) {
   if (typeof value !== "string" || !value.includes("$")) return value;
   return value.replace(roleHostRefs, (ref, braced, bare) => {
-    const [lane, , n] = (braced || bare).toLowerCase().split("_");
-    if (lane === role && n === "1") return braced ? "${" + host.slice(1) + "}" : host;
-    if (!placement) return ref;
-    const node = placement.nodes[lane][Number(n) - 1];
-    if (!node) throw new RangeError(`PD ${role}: unknown instance host ${ref}.`);
-    const name = pdHostVariable(node.host);
-    return braced ? "${" + name + "}" : "$" + name;
+    const key = braced || bare;
+    const [lane, , n] = key.toLowerCase().split("_");
+    if (lane === role && n === "1") return ref.replace(key, host.slice(1));
+    if (!roles) return ref;
+    const instance = roles[lane].instances[Number(n) - 1];
+    if (!instance) throw new RangeError(`PD ${role}: unknown instance host ${ref}.`);
+    return ref.replace(key, pdHostVariable(instance.host));
   });
 }
 

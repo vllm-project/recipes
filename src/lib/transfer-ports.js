@@ -23,23 +23,12 @@ export function reserveInstancePorts(reserve, role, meta, { flags, config, env, 
   reserveTransferPorts(config, location, { ...meta, architecture }, env, reserve, {
     devices: meta.devices, dp_start: 0, local_dp: meta.dpSize,
   });
-  // Only a multi-port supervisor starts separate children. A frontend
-  // owning all local DP engines uses IPC for their handshake.
-  const controlPort = (flag) => {
-    if (!flags.has(flag)) return;
-    const value = flags.get(flag);
-    if (!/^\d+$/.test(value) || Number(value) < 1 || Number(value) > 65535) {
-      throw new RangeError(`PD ${meta.host}: ${location} ${flag} must be a port in 1..65535.`);
-    }
-    return Number(value);
-  };
-  const rpc = controlPort("--data-parallel-rpc-port");
-  const supervisor = controlPort("--data-parallel-supervisor-port");
-  if (local > 1) {
-    if (rpc == null) throw new RangeError(`PD ${meta.host}: set --data-parallel-rpc-port for ${location} in the preset.`);
-    reserve(`${location} DP RPC`, rpc, 1);
-    reserve(`${location} DP supervisor`, supervisor ?? 9256, 1);
-  }
+  // Only external multi-port DP starts separate children with TCP listeners.
+  if (local === 1) return;
+  const rpc = flags.get("--data-parallel-rpc-port");
+  if (rpc == null) throw new RangeError(`PD ${meta.host}: set --data-parallel-rpc-port for ${location} in the preset.`);
+  reserve(`${location} DP RPC`, Number(rpc), 1);
+  reserve(`${location} DP supervisor`, Number(flags.get("--data-parallel-supervisor-port") ?? 9256), 1);
 }
 
 // Reserve deterministic local listeners from the final worker config. A custom

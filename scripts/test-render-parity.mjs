@@ -127,50 +127,52 @@ test("a shared PD point locks old node and rank links to the topology published 
   assert.equal(dedicated.rendering.decode.currentNode, 1);
 });
 
-test("PD placement counts physical hosts and exports every instance on shared links", () => {
+function placedSelection(recipe, point, params) {
+  const page = "https://example.org/test/Ascend-PD";
+  const query = new URLSearchParams({ hardware: "ascend_910c", strategy: "pd_cluster", preset: "ascend_pd", point, features: "none", ...params });
+  const resolved = resolveSelection(recipe, query, strategies, taxonomy);
+  const md = selectionMarkdown(recipe, resolved, { strategies, taxonomy, urls: { page, json: page + ".json" } });
+  return { ...resolved, md };
+}
+
+test("physical hosts, instance commands and masks agree across static JSON and shared links", () => {
   const recipe = placedAscendPdRecipe();
   const { hardware, strategy } = recipe.presets.ascend_pd;
-  const page = "https://example.org/test/Ascend-PD";
-  for (const [point, hosts, count] of [["single", ["a3"], 4], ["split", ["a3", "a3b"], 3]]) {
+  for (const [point, hosts, total] of [["single", ["a3"], 8], ["split", ["a3", "a3b"], 12]]) {
     const pools = pickPdNodes(taxonomy.hardware_profiles[hardware], recipe.variants.default, recipe, strategies,
       hardware, "ascend_pd", point, "default");
     assert.deepEqual(pools, { prefill: 1, decode: 1 });
     const published = renderCommand(recipe, "default", strategy, hardware, 1, [], strategies, taxonomy,
       pools, null, "ascend_pd", point, true);
-    const query = new URLSearchParams({ hardware, strategy, preset: "ascend_pd", point, features: "none" });
-    assert.deepEqual(resolveSelection(recipe, query, strategies, taxonomy).rendering, published);
+    assert.deepEqual(placedSelection(recipe, point).rendering, published);
+    assert.deepEqual(published.pd_placement, { hosts, instance_count: 4, device_count: total });
     assert.equal(published.node_count, hosts.length);
-    assert.deepEqual(published.pd_placement, { hosts, instance_count: count, device_count: 2 * count });
     assert.equal(published.shared_node, undefined);
 
-    query.set("prefill_instance", "1");
-    const resolved = resolveSelection(recipe, query, strategies, taxonomy);
-    const { rendering, selection } = resolved;
-    assert.deepEqual(selection.adjusted, []);
+    const { rendering, selection, md } = placedSelection(recipe, point, { prefill_instance: "2" });
+    const split = point === "split";
     assert.equal(selection.nodes, hosts.length);
-    assert.equal(selection.pd.prefill.instance, 1);
+    assert.deepEqual(selection.adjusted.map((a) => [a.param, a.used]), split ? [["prefill_instance", 1]] : []);
     assert.equal(rendering.prefill.host, hosts.at(-1));
-    assert.deepEqual(rendering.prefill.devices, point === "single" ? [10, 11] : [8, 9]);
+    assert.deepEqual(rendering.prefill.devices, split ? [0, 1] : [12, 13]);
     assert.deepEqual(rendering.router, published.router);
-    const md = selectionMarkdown(recipe, resolved, { strategies, taxonomy, urls: { page, json: page + ".json" } });
-    assert.ok(md.includes(`${hosts.length} physical host${hosts.length === 1 ? "" : "s"} · ${count} instances`));
-    assert.ok(md.includes(`${count * 2} assigned devices`));
+    assert.match(md, /physical hosts? · 4 instances/);
+    assert.ok(md.includes(`${total} assigned devices`));
     assert.ok(md.includes(rendering.router.command) && md.includes(rendering.router.dockerCommand));
     assert.doesNotMatch(md, /dedicated nodes|nodes total|Devices on each|\$(?:PREFILL|DECODE)_NODE_/);
-    for (const host of hosts) assert.ok(md.includes(`Host \`${host}\` uses \`$HOST_${host.toUpperCase()}\``));
     for (const role of ["prefill", "decode"]) {
       const pool = rendering[role];
-      assert.equal(pool.poolGpus, 2);
       assert.deepEqual(pool.instances, published[role].instances);
       assert.deepEqual(pool.node_commands, pool.instances[pool.current_instance].node_commands);
       assert.deepEqual(pool.docker_argv, pool.node_commands[0].docker_argv);
       for (const { host, devices, node_commands } of pool.instances) {
-        assert.equal(node_commands.length, 1);
         const [node] = node_commands;
-        assert.equal(node.node_rank, 0);
+        assert.deepEqual(node_commands.map((n) => n.node_rank), [0]);
+        assert.equal(pool.poolGpus, devices.length);
         assert.equal(node.env.HCCL_IF_IP, "$HOST_" + host.toUpperCase());
         assert.equal(node.env.ASCEND_RT_VISIBLE_DEVICES, devices.join(","));
         assert.deepEqual(node.docker_argv.filter((arg) => /^\/dev\/davinci\d+$/.test(arg)), devices.map((id) => `/dev/davinci${id}`));
+        assert.ok(md.includes(`Host \`${host}\` uses \`${node.env.HCCL_IF_IP}\``));
         assert.ok(md.includes(`host \`${host}\` · devices ${devices.join(", ")}`));
         assert.ok(md.includes(node.command) && md.includes(node.docker_command));
       }
@@ -178,51 +180,27 @@ test("PD placement counts physical hosts and exports every instance on shared li
   }
 });
 
-test("PD placement restores stale links to the selected point's hosts, modes and instance ranges", () => {
-  const recipe = placedAscendPdRecipe();
-  const query = new URLSearchParams({ hardware: "ascend_910c", strategy: "pd_cluster", preset: "ascend_pd",
-    nodes: "4", prefill_nodes: "2", decode_nodes: "3", prefill_rank: "1", decode_rank: "1",
-    prefill_mode: "dep", decode_mode: "dep", prefill_instance: "2", decode_instance: "5" });
-  const { selection, rendering } = resolveSelection(recipe, query, strategies, taxonomy);
+test("switching a 4P2D link to 4P1D resets stale coordinates and removes the second DP2 group", () => {
+  const recipe = placedDpAscendPdRecipe();
+  const two = placedSelection(recipe, "two_decode", { decode_instance: "1" });
+  assert.deepEqual(two.rendering.decode.devices, [6, 7]);
+  assert.match(two.rendering.router.command, /--decoder-ports 8200 8210/);
+  assert.match(two.md, /1 physical host · 6 instances \(4 Prefill, 2 Decode\) · 8 assigned devices/);
+  assert.ok(two.md.includes(two.rendering.decode.docker_command));
+
+  const { rendering, selection, md } = placedSelection(recipe, "one_decode", {
+    decode_instance: "1", nodes: "4", prefill_nodes: "2", decode_nodes: "3",
+    prefill_rank: "1", decode_rank: "1", prefill_mode: "dep", decode_mode: "tp",
+  });
   assert.deepEqual(Object.fromEntries(selection.adjusted.map(({ param, used }) => [param, used])), {
     nodes: 1, prefill_nodes: 1, decode_nodes: 1, prefill_rank: 0, decode_rank: 0,
-    prefill_mode: "tp", decode_mode: "tp", decode_instance: 0,
+    prefill_mode: "tp", decode_mode: "dep", decode_instance: 0,
   });
-  assert.deepEqual(rendering.prefill.devices, [12, 13]);
-  query.set("point", "split");
-  const split = resolveSelection(recipe, query, strategies, taxonomy);
-  assert.equal(split.selection.nodes, 2);
-  assert.ok(split.selection.adjusted.some((a) => a.param === "prefill_instance" && a.used === 1));
-  assert.equal(split.rendering.prefill.current_instance, 1);
-  assert.equal(split.rendering.prefill.host, "a3b");
-  assert.equal(split.rendering.decode.host, "a3b");
-  assert.deepEqual(split.rendering.prefill.devices, [8, 9]);
-});
-
-test("a 4P2D link selecting the second DP2 group drops its launch when switched to 4P1D", () => {
-  const recipe = placedDpAscendPdRecipe();
-  const page = "https://example.org/test/Ascend-PD";
-  const query = new URLSearchParams({ hardware: "ascend_910c", strategy: "pd_cluster", preset: "ascend_pd",
-    point: "two_decode", decode_instance: "1" });
-  const render = () => resolveSelection(recipe, query, strategies, taxonomy);
-  const markdown = (resolved) => selectionMarkdown(recipe, resolved, { strategies, taxonomy, urls: { page, json: page + ".json" } });
-  const two = render();
-  assert.deepEqual(two.rendering.decode.devices, [6, 7]);
-  assert.equal(two.rendering.decode.poolGpus, 2);
-  assert.match(two.rendering.router.command, /--decoder-ports 8200 8210/);
-  const both = markdown(two);
-  assert.match(both, /1 physical host · 6 instances \(4 Prefill, 2 Decode\) · 8 assigned devices/);
-  assert.ok(both.includes(two.rendering.decode.docker_command));
-
-  query.set("point", "one_decode");
-  const one = render();
-  assert.equal(one.selection.pd.decode.instance, 0);
-  assert.deepEqual(one.rendering.decode.devices, [4, 5]);
-  assert.deepEqual(one.rendering.decode.instances, two.rendering.decode.instances.slice(0, 1));
-  assert.match(one.rendering.router.command, /--decoder-ports 8200$/);
-  const single = markdown(one);
-  assert.match(single, /1 physical host · 5 instances \(4 Prefill, 1 Decode\) · 6 assigned devices/);
-  assert.doesNotMatch(single, /8210|13445|36500|\/dev\/davinci[67]\b/);
+  assert.deepEqual(rendering.decode.devices, [4, 5]);
+  assert.deepEqual(rendering.decode.instances, two.rendering.decode.instances.slice(0, 1));
+  assert.match(rendering.router.command, /--decoder-ports 8200$/);
+  assert.match(md, /1 physical host · 5 instances \(4 Prefill, 1 Decode\) · 6 assigned devices/);
+  assert.doesNotMatch(md, /8210|13445|36500|\/dev\/davinci[67]\b/);
 });
 
 test("dedicated PD reports the node URL limit and the hardware floor separately", () => {
