@@ -251,9 +251,11 @@ export function renderCommand(recipe, variantKey, strategy, hwId, nodeCount, fea
       : sel.nodes;
   }
   feats = feats.filter((f) => isFeatureAllowedForVariant(baseVariant, f));
+  // A preset that pins its own image may name a frontend the variant's lacks.
+  const mounted = withPreset(recipe, presetKey, hwId, strategy, { variantKey, point: pointPick });
   const applied = {
     features: feats, modes, kvOffload: kvOffload ?? selKv, nodeCount,
-    frontend: resolveFrontend(recipe, pick("frontend", sel.frontend, opts.frontend), taxonomy, baseVariant),
+    frontend: resolveFrontend(recipe, pick("frontend", sel.frontend, opts.frontend), taxonomy, mounted.variants?.[variantKey] || baseVariant),
     pdRouter: pick("pd_router", sel.pd_router, opts.pdRouter) ?? null,
     dcp: pick("dcp", sel.dcp, opts.dcp) ?? null,
     pdConnector: pick("pd_connector", sel.pd_connector, opts.pdConnector) ?? null,

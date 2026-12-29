@@ -911,6 +911,21 @@ test("Auto renders no frontend variable; Rust and Python force a side", () => {
   }
 });
 
+test("a preset that pins its own image may name a frontend the variant's install lacks", () => {
+  const recipe = { ...localRecipe, presets: {
+    pinned: { label: "Pinned", hardware: "local", strategy: "single_node_tp", image: "example/runtime:rust", select: { frontend: "rust" } },
+    unnamed: { label: "Unnamed", hardware: "local", strategy: "single_node_tp", image: "example/runtime:other" },
+    inherited: { label: "Inherited", hardware: "local", strategy: "single_node_tp", select: { frontend: "rust" } },
+  } };
+  recipe.model = { ...recipe.model, default_frontend: "rust" };
+  for (const [preset, frontend, env] of [["pinned", "rust", "1"], ["unnamed", "python", "0"], ["inherited", "python", "0"]]) {
+    const { selection, rendering } = resolveSelection(recipe,
+      new URLSearchParams({ hardware: "local", variant: "local", preset }), strategies, localTaxonomy);
+    assert.equal(selection.frontend, frontend);
+    assert.equal(rendering.env.VLLM_USE_RUST_FRONTEND, env);
+  }
+});
+
 test("Apple hardware disables Docker even without a recipe opt-out", () => {
   const variant = { install: { pip: { command: "install-mlx" } } };
   const meta = computeDockerMeta({}, variant, taxonomy.hardware_profiles.apple_16gb, "apple_16gb");

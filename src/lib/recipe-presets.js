@@ -373,6 +373,11 @@ export function withPreset(recipe, key, hwId, strategyName, opts = {}) {
       if (!presetApplies(recipe, raw, hwId, strategyName, vk)) continue;
       let v = out.variants[vk];
       if (!v) continue;
+      // `supported_frontends` describes the variant's own install; this image can
+      // have the frontend the preset names.
+      if (image && v.supported_frontends && p.select?.frontend) {
+        v = { ...v, supported_frontends: [...v.supported_frontends, p.select.frontend] };
+      }
       if (image) v = { ...v, hardware_overrides: { ...(v.hardware_overrides || {}), [hwId]: { ...(v.hardware_overrides?.[hwId] || {}), docker_image: image } } };
       if (tp) v = { ...v, tp: mountKeyed(v.tp, hwId, tp) };
       out.variants[vk] = v;

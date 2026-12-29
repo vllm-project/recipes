@@ -762,7 +762,7 @@ strategies:
 # key order). Each is `{ label, env? }`: synthesis merges the selected
 # frontend's `env` into every rendered command (head, workers, PD roles, Docker
 # `-e`). `auto` is the baseline: it sets nothing, so `vllm serve` picks Rust
-# when it can serve the configuration and Python otherwise (vLLM 0.36+; older
+# when it can serve the configuration and Python otherwise (vLLM 0.37+; older
 # releases run Python). It is what a recipe gets when it sets no
 # `model.default_frontend`. A variant that lists `supported_frontends` falls
 # back to the first one it lists instead. `rust` and `python` force a side. These entries are the only place recipes get `VLLM_USE_RUST_FRONTEND`.
