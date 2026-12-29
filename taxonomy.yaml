@@ -331,6 +331,17 @@ hardware_profiles:
     vram_gb: 1536
     multi_node: false
 
+  mi308x:
+    brand: AMD
+    generation: amd
+    compute_arch: gfx942
+    display_name: "MI308X"
+    description: "AMD Instinct MI308X 192 GB HBM3 · 8-GPU OAM node (CDNA 3)"
+    gpu_count: 8
+    vram_gb: 1536
+    multi_node: false
+    restricted: true
+
   mi325x:
     brand: AMD
     generation: amd
