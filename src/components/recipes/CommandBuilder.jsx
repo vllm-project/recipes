@@ -1005,9 +1005,18 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
   // All hardware profiles grouped by brand, sorted by architectural generation
   // within brand (oldest → newest; matches the semianalysis GPU timeline).
   const hwByBrand = useMemo(() => {
-    const NVIDIA_ORDER = ["h100", "h200", "b200", "gb200", "b300", "gb300", "vr200", "rtx_pro_5000", "rtx_pro_6000", "dgx_spark_gb10", "rtx_4090_2x", "rtx_5090_2x", "dgx_station_gb300"];
-    const AMD_ORDER = ["mi300x", "mi325x", "mi355x"];
-    const PPU_ORDER = ["810e", "m890"];
+    const hardwareOrder = {
+      NVIDIA: ["h100", "h200", "b200", "gb200", "b300", "gb300", "vr200", "rtx_pro_5000", "rtx_pro_6000", "dgx_spark_gb10", "rtx_4090_2x", "rtx_5090_2x", "dgx_station_gb300"],
+      AMD: ["mi300x", "mi325x", "mi355x"],
+      Huawei: [
+        "ascend_310p3",
+        "ascend_910b", "ascend_910b3", "ascend_910b4", "ascend_910b4_1_4x",
+        "ascend_910c",
+        "ascend_950pr", "ascend_950pr_8x",
+        "ascend_950dt", "ascend_950dt_8x",
+      ],
+      Zhenwu: ["810e", "m890"],
+    };
     const rankIn = (list, id) => {
       const i = list.indexOf(id);
       return i === -1 ? 9999 : i;
@@ -1024,7 +1033,7 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
       groups[brand].push([id, p]);
     }
     for (const [brand, profiles] of Object.entries(groups)) {
-      const list = brand === "NVIDIA" ? NVIDIA_ORDER : brand === "AMD" ? AMD_ORDER : brand === "Zhenwu" ? PPU_ORDER : [];
+      const list = hardwareOrder[brand] ?? [];
       profiles.sort((a, b) => {
         const ra = rankIn(list, a[0]);
         const rb = rankIn(list, b[0]);
