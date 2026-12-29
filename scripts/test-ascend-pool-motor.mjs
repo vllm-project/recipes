@@ -71,10 +71,10 @@ test("declaring Motor on non-Huawei hardware cannot enable it", () => {
   assert.equal(rendering.supported_pd_routers, undefined);
 });
 
-function layerwiseRecipe() {
+function layerwiseRecipe(transfer = { kv_connector_extra_config: { use_layerwise: true } }) {
   const recipe = sharedAscendPdRecipe("ascend_950dt");
   for (const role of Object.values(recipe.presets.ascend_pd.roles)) {
-    role.json_args["--kv-transfer-config"] = { kv_connector_extra_config: { use_layerwise: true } };
+    role.json_args["--kv-transfer-config"] = transfer;
   }
   return recipe;
 }
@@ -95,6 +95,14 @@ test("layerwise CDP uses a reachable host and one HTTP listener per internal DP 
   const page = "https://recipes.vllm.ai/test/Ascend-PD";
   const md = selectionMarkdown(recipe, result, { strategies, taxonomy, urls: { page, json: page + ".json" } });
   assert.ok(md.includes(router.command));
+});
+
+test("MooncakePushConnector selects CDP without a use_layerwise flag", () => {
+  const recipe = layerwiseRecipe({ kv_connector: "MooncakePushConnector" });
+  recipe.presets.ascend_pd.select.pd_router = "motor";
+  const { argv } = strictRender(recipe).router;
+  assert.deepEqual(values(argv, "--dispatch-mode"), ["cdp"]);
+  assert.deepEqual(values(argv, "--host"), ["$ROUTER_HOST"]);
 });
 
 test("strict rendering checks CDP even when Motor is the alternate router", () => {

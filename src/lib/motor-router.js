@@ -18,7 +18,7 @@ export function motorLayerwise(config) {
   if (["MultiConnector", "AscendMultiConnector"].includes(config?.kv_connector)) {
     return extra?.connectors?.some(motorLayerwise) ?? false;
   }
-  return config?.kv_connector === "MooncakeLayerwiseConnector"
+  return ["MooncakeLayerwiseConnector", "MooncakePushConnector"].includes(config?.kv_connector)
     || (config?.kv_connector === "MooncakeConnectorV2" && String(extra?.use_layerwise).trim().toLowerCase() === "true");
 }
 
