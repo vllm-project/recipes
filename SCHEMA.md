@@ -465,7 +465,8 @@ recipe so that what reaches other hardware is right there:
   model doesn't run on stock vLLM elsewhere, e.g. an architecture or kernel only
   the platform plugin implements: the page then keeps the "not covered" note
   instead of offering a command that can't work. It has no effect on a recipe
-  a core source owns.
+  a core source owns. Omni recipes (`meta.tasks` includes `omni`) never get
+  siblings: they need vLLM-Omni, which the stock install doesn't include.
 
 Each build renders every platform profile, variant and preset before and after
 adding the siblings. If anything differs, the recipe keeps only its platform

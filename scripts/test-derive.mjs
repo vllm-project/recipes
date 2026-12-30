@@ -146,6 +146,11 @@ test("meta.generic_variants: false opts out: no siblings, so the page keeps the 
   assert.ok(c.missing_brands.includes("NVIDIA"));
 });
 
+test("an omni recipe gets no siblings: the stock install lacks vLLM-Omni", () => {
+  const r = ascendRecipe({ meta: { ...ascendRecipe().meta, tasks: ["omni"] } });
+  assert.equal(deriveGenericVariants(r, "org/m", opts), null);
+});
+
 test("the Variant row shows one pill per checkpoint: the generic one on NVIDIA/AMD, the source on the platform", () => {
   const { recipe, derived } = deriveGenericVariants(ascendRecipe(), "org/m", opts);
   const r = { ...recipe, source: { repo: "vllm-project/vllm-ascend", source: "vllm-ascend", role: "overlay", derived } };
