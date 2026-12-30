@@ -36,6 +36,17 @@ hardware_profiles:
     vram_gb: 640
     multi_node: false
 
+  h20_3e:
+    brand: NVIDIA
+    generation: hopper
+    compute_arch: sm90
+    display_name: "H20-3e"
+    description: "NVIDIA H20-3e 141 GB HBM3e · 8-GPU node"
+    gpu_count: 8
+    vram_gb: 1128
+    multi_node: false
+    restricted: true
+
   h200:
     brand: NVIDIA
     generation: hopper
