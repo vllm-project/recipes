@@ -1007,7 +1007,7 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
   // within brand (oldest → newest; matches the semianalysis GPU timeline).
   const hwByBrand = useMemo(() => {
     const NVIDIA_ORDER = ["h100", "h200", "b200", "gb200", "b300", "gb300", "vr200", "rtx_pro_5000", "rtx_pro_6000", "dgx_spark_gb10", "rtx_4090_2x", "rtx_5090_2x", "dgx_station_gb300"];
-    const AMD_ORDER = ["mi300x", "mi325x", "mi355x"];
+    const AMD_ORDER = ["mi300x", "mi308x", "mi325x", "mi350x", "mi355x"];
     const PPU_ORDER = ["810e", "m890"];
     const rankIn = (list, id) => {
       const i = list.indexOf(id);

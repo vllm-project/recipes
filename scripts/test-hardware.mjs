@@ -36,6 +36,27 @@ const strategies = Object.fromEntries(
 );
 const IMAGE = "vllm/vllm-openai:cu134-nightly";
 
+test("MI308X is opt-in and resolves to a single GPU for a small BF16 model", () => {
+  const hw = profiles.mi308x;
+  assert.equal(hw.brand, "AMD");
+  assert.equal(hw.compute_arch, "gfx942");
+  assert.equal(hw.gpu_count, 8);
+  assert.equal(hw.vram_gb, 1536);
+  const recipe = {
+    meta: { hardware: {} },
+    model: { model_id: "org/model", base_args: [] },
+    variants: { default: { precision: "bf16", vram_minimum_gb: 67 } },
+  };
+  const query = new URLSearchParams({ hardware: "mi308x" });
+  const select = () => resolveSelection(recipe, query, strategies, taxonomy);
+  assert.ok(!select().options.hardware.includes("mi308x"));
+  recipe.meta.hardware.mi308x = "verified";
+  assert.equal(select().selection.hardware, "mi308x");
+  const out = resolveCommand(recipe, "default", "single_node_tp", "mi308x", [], strategies, taxonomy, [], 1);
+  assert.match(out.command, /--tensor-parallel-size 1\b/);
+  assert.match(computeDockerMeta(recipe, {}, hw, "mi308x").image, /vllm-openai-rocm/);
+});
+
 test("D-series and MTT S5000 nodes require explicit recipe support", () => {
   for (const [id, vram] of [["intel_d_series_8x", 1280], ["mtt_s5000_8x", 640]]) {
     const hw = profiles[id];
