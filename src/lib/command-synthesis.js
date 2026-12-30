@@ -645,12 +645,15 @@ export function fixedPdRoleMode(recipe, role, hwProfile, hwProfileId) {
 }
 
 // The first choice is the fallback for a stale shared link or builder pick.
-// PCP and independent instances pin the router and connector. Plain DP supports the
-// native router when the preset selects the Ascend router.
+// PCP and independent instances pin the router and connector. For Huawei PD
+// presets that explicitly select `pd_router: ascend`, the router is pinned to
+// Ascend Router whether the layout uses explicit DP or not; other explicit-DP
+// layouts support vLLM Router.
 export function pdLayoutRouters(recipe, hwProfile, hwProfileId, select, requiredTransfer) {
   if (requiredTransfer) return [requiredTransfer.router];
+  if (hwProfile?.brand === "Huawei" && select?.pd_router === "ascend") return ["ascend"];
   if (!["prefill", "decode"].some((role) => pdRoleValue(recipe, role, "dp", hwProfile, hwProfileId) != null)) return null;
-  return hwProfile?.brand === "Huawei" && select?.pd_router === "ascend" ? ["ascend", "vllm"] : ["vllm"];
+  return ["vllm"];
 }
 
 export const NATIVE_PD_PCP_KV_OFFLOAD_REASON =

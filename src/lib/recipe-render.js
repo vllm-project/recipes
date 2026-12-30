@@ -950,6 +950,7 @@ export function resolveSelection(recipe, query, strategies, taxonomy, { poolInpu
   let pcpDeployment = null;
   let instanceTransfer = null;
   let layoutRouters;
+  let ascendPresetLock = false;
   let decodeOptions;
   if (strategy === "pd_cluster") {
     const pdPresetKey = resolvePresetKey(recipe, hwId, strategy, presetPick ?? null, variantKey);
@@ -962,6 +963,7 @@ export function resolveSelection(recipe, query, strategies, taxonomy, { poolInpu
       pcpDeployment = pdPcpDeployment(pdRecipe, hwProfile, hwId, eff?.select);
       instanceTransfer = pdInstanceTransfer(eff?.roles);
       layoutRouters = pdLayoutRouters(pdRecipe, hwProfile, hwId, eff?.select, pcpDeployment ?? instanceTransfer);
+      ascendPresetLock = hwProfile?.brand === "Huawei" && eff?.select?.pd_router === "ascend";
       fixedRoleModes = Object.fromEntries(["prefill", "decode"].map((r) => [r, fixedPdRoleMode(pdRecipe, r, hwProfile, hwId)]));
     }
     const poolModes = pdPoolModes(recipe);
@@ -1094,7 +1096,8 @@ export function resolveSelection(recipe, query, strategies, taxonomy, { poolInpu
   if (strategy === "pd_cluster" && rendering) note("pd_router", get("pd_router"), applied.pdRouter,
     rendering.router_unavailable_reason || (instanceTransfer ? "incompatible with the selected instance layout" : pcpDeployment
       ? "incompatible with the selected PCP deployment" : layoutRouters && !layoutRouters.includes(pdRouter)
-        ? "incompatible with the selected DP topology" : "not available for this hardware or configuration"));
+        ? (ascendPresetLock ? "incompatible with the selected Ascend PD preset" : "incompatible with the selected DP topology")
+        : "not available for this hardware or configuration"));
   if (rendering?.pd_launch) {
     note("nodes", get("nodes"), applied.nodeCount, "physical hosts declared by the pool preset");
     note("pd_connector", get("pd_connector"), applied.pdConnector, "fixed by the pool preset");
