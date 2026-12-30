@@ -659,7 +659,7 @@ test("promoted JSON describes the checkpoint at its own URL", () => {
     if (variant.supported_frontends) {
       assert.equal(checkpoint.model.default_frontend, resolveFrontend(parent, undefined, taxonomy, variant), json);
       for (const id of Object.keys(taxonomy.frontends)) {
-        assert.equal(isFrontendSupported(checkpoint, id), isFrontendSupported(parent, id, variant), json);
+        assert.equal(isFrontendSupported(checkpoint, id, variant), isFrontendSupported(parent, id, variant), json);
       }
     }
     if (variant.supported_features) {
@@ -880,6 +880,49 @@ test("variant fallbacks are reported in JSON and Markdown", () => {
   assert.ok(md.includes("requested `features=reasoning,unsupported`"));
   for (const features of ["", "none", "reasoning"]) {
     assert.deepEqual(resolve({ frontend: "python", features }).selection.adjusted, []);
+  }
+});
+
+test("Auto renders no frontend variable; Rust and Python force a side", () => {
+  const recipe = { ...localRecipe, variants: { local: { ...localRecipe.variants.local, supported_frontends: undefined } } };
+  const render = (params) => resolveSelection(recipe,
+    new URLSearchParams({ hardware: "local", variant: "local", features: "tool_calling", ...params }), strategies, localTaxonomy);
+  for (const [params, frontend, env] of [
+    [{}, "auto", undefined],
+    [{ frontend: "rust" }, "rust", "1"],
+    [{ frontend: "python" }, "python", "0"],
+  ]) {
+    const { selection, rendering } = render(params);
+    assert.equal(selection.frontend, frontend);
+    assert.equal(rendering.env.VLLM_USE_RUST_FRONTEND, env);
+    // Python still needs the flag, and Auto may pick Python.
+    assert.ok(rendering.argv.includes("--enable-auto-tool-choice"));
+  }
+  const rustDefault = { ...recipe, model: { ...recipe.model, default_frontend: "rust" } };
+  const { selection } = resolveSelection(rustDefault,
+    new URLSearchParams({ hardware: "local", variant: "local" }), strategies, localTaxonomy);
+  assert.equal(selection.frontend, "rust");
+  // A variant without a usable Rust frontend forces Python, whatever the recipe default.
+  for (const model of [localRecipe.model, rustDefault.model]) {
+    const { selection, rendering } = resolveSelection({ ...localRecipe, model },
+      new URLSearchParams({ hardware: "local", variant: "local" }), strategies, localTaxonomy);
+    assert.equal(selection.frontend, "python");
+    assert.equal(rendering.env.VLLM_USE_RUST_FRONTEND, "0");
+  }
+});
+
+test("a preset that pins its own image may name a frontend the variant's install lacks", () => {
+  const recipe = { ...localRecipe, presets: {
+    pinned: { label: "Pinned", hardware: "local", strategy: "single_node_tp", image: "example/runtime:rust", select: { frontend: "rust" } },
+    unnamed: { label: "Unnamed", hardware: "local", strategy: "single_node_tp", image: "example/runtime:other" },
+    inherited: { label: "Inherited", hardware: "local", strategy: "single_node_tp", select: { frontend: "rust" } },
+  } };
+  recipe.model = { ...recipe.model, default_frontend: "rust" };
+  for (const [preset, frontend, env] of [["pinned", "rust", "1"], ["unnamed", "python", "0"], ["inherited", "python", "0"]]) {
+    const { selection, rendering } = resolveSelection(recipe,
+      new URLSearchParams({ hardware: "local", variant: "local", preset }), strategies, localTaxonomy);
+    assert.equal(selection.frontend, frontend);
+    assert.equal(rendering.env.VLLM_USE_RUST_FRONTEND, env);
   }
 });
 

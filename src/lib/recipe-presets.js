@@ -373,6 +373,11 @@ export function withPreset(recipe, key, hwId, strategyName, opts = {}) {
       if (!presetApplies(recipe, raw, hwId, strategyName, vk)) continue;
       let v = out.variants[vk];
       if (!v) continue;
+      // `supported_frontends` describes the variant's own install; this image can
+      // have the frontend the preset names.
+      if (image && v.supported_frontends && p.select?.frontend) {
+        v = { ...v, supported_frontends: [...v.supported_frontends, p.select.frontend] };
+      }
       if (image) v = { ...v, hardware_overrides: { ...(v.hardware_overrides || {}), [hwId]: { ...(v.hardware_overrides?.[hwId] || {}), docker_image: image } } };
       if (tp) v = { ...v, tp: mountKeyed(v.tp, hwId, tp) };
       out.variants[vk] = v;
@@ -582,9 +587,8 @@ export function validatePresets(recipe, taxonomy, strategyIds, kvStoreIds = [], 
         else if (c.brands?.length && !c.brands.includes(brand)) errors.push(`${at}.pd_connector: ${s.pd_connector} doesn't run on ${p.hardware} (${c.brands.join(" / ")} only)`);
         else if (s.pd_router && !(c.routers || ["vllm"]).includes(s.pd_router)) errors.push(`${at}.pd_connector: ${s.pd_connector} doesn't work behind pd_router ${s.pd_router}`);
       }
-      if (s.frontend !== undefined) {
-        if (!frontends.includes(s.frontend)) errors.push(`${at}.frontend: unknown frontend "${s.frontend}"`);
-        else if (recipe.model?.[`${s.frontend}_frontend`] === "unsupported") errors.push(`${at}.frontend: ${s.frontend} is unsupported by this recipe`);
+      if (s.frontend !== undefined && !frontends.includes(s.frontend)) {
+        errors.push(`${at}.frontend: unknown frontend "${s.frontend}"`);
       }
       for (const [f, v] of Object.entries(s.features || {})) {
         const feat = recipe.features?.[f];

@@ -285,7 +285,6 @@ test("a shared checkpoint retains unlisted hardware defaults and per-variant met
   assert.deepEqual(small.meta.supported_variants, { h200: ["default", "other"] });
   assert.equal(read(small.recommended_command.by_hardware.h100).variant, "other");
   assert.equal(small.model.default_frontend, "rust");
-  assert.equal(small.model.rust_frontend, undefined);
   assert.equal(small.model.min_vllm_version, recipe.model.min_vllm_version);
   assert.deepEqual(small.model.base_args, recipe.model.base_args);
   assert.deepEqual(small.model.install, read("example/Family.json").model.install);
@@ -320,7 +319,6 @@ test("configs sharing a checkpoint publish one endpoint without hardware lists",
   assert.deepEqual(Object.keys(small.variants), ["default", "other"]);
   // Limits both configs have hold for the checkpoint.
   assert.equal(small.model.default_frontend, "python");
-  assert.equal(small.model.rust_frontend, "unsupported");
   assert.equal(small.model.min_vllm_version, "98.0.0");
   assert.equal(small.recommended_command.hardware, "h200");
   assert.deepEqual(small.meta.default_variant, { h100: "other" });
