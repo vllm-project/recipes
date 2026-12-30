@@ -524,7 +524,9 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
     if (!searchParams.get("frontend") && rs.frontend_choice && taxonomy.frontends?.[rs.frontend_choice]) {
       const f = resolveFrontend(recipe, rs.frontend_choice, taxonomy, recipe.meta?.supported_variants?.[resolvedHwId] ? recipe.variants[restoredVariant] : undefined);
       setFrontend(f);
-      if (f !== resolveFrontend(recipe, null, taxonomy)) setParam("frontend", f);
+      // Always, like the pill: the default a link without it opens on depends on
+      // the variant (`supported_frontends`), which can still change below.
+      setParam("frontend", f);
     }
     if (!linkedPool && !linkedPreset?.strategy && !searchParams.get("strategy") && rs.strategy &&
         effectiveCompatibleStrategies(recipe).includes(rs.strategy) &&
