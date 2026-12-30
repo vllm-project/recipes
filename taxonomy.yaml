@@ -360,6 +360,15 @@ hardware_profiles:
     gpu_count: 8
     vram_gb: 2304
     multi_node: false
+  mi350p:
+    brand: AMD
+    generation: amd
+    compute_arch: gfx950
+    display_name: "MI350P"
+    description: "AMD Instinct MI350P 144 GB HBM3e · 8-GPU PCIe node (CDNA 4)"
+    gpu_count: 8
+    vram_gb: 1152
+    multi_node: false
 
   # ── Google Cloud TPU ──
   # `restricted: true` hides these from the hardware picker unless the recipe
