@@ -20,9 +20,9 @@
       "repo": "vllm-project/vllm-ascend",
       "ref": "main",
       "path": "recipes",
-      "sha": "39b0dbbd53976bc7304d0b3049bf98182bee18eb",
-      "tree_sha": "7441cf7cac5ee5ca274d587ff4d3316eb9c1da85",
-      "resolved_at": "2026-12-31T08:55:49.233Z"
+      "sha": "b20d1548674961289c9a4cd2455cfb92e1090740",
+      "tree_sha": "d390693ab780359a75ab94ebe825881cb29a364e",
+      "resolved_at": "2026-12-31T11:32:07.969Z"
     },
     "vllm-metal": {
       "repo": "vllm-project/vllm-metal",
