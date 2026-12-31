@@ -656,6 +656,21 @@ export function pdLayoutRouters(recipe, hwProfile, hwProfileId, select, required
   return ["vllm"];
 }
 
+/**
+ * When a Huawei Ascend PD preset pins the router to Ascend Router, a connector
+ * requested for the previous router (for example `nixl` from an older shared
+ * link) may be incompatible. Fall back to the preset's declared connector when
+ * that connector works behind Ascend Router on this hardware.
+ */
+export function ascendPresetConnectorFallback(strategy, hwProfile, requested, select) {
+  const connectors = strategy?.connectors || {};
+  const declared = select?.pd_connector;
+  if (!requested || !declared || requested === declared || !connectors[requested]) return null;
+  const requestedUnavailable = pdConnectorUnavailableReason(connectors[requested], hwProfile, "ascend");
+  const declaredUnavailable = pdConnectorUnavailableReason(connectors[declared], hwProfile, "ascend");
+  return requestedUnavailable && !declaredUnavailable ? declared : null;
+}
+
 export const NATIVE_PD_PCP_KV_OFFLOAD_REASON =
   "KV offload is unavailable for native PCP with NIXL until the combined configuration is validated.";
 

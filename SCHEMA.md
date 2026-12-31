@@ -912,9 +912,9 @@ its configuration. While such a Huawei preset is active, the PD Router is
 pinned to **Ascend Router** and **vLLM Router** is disabled for every PD
 topology (including explicit DP and layouts without explicit DP). The builder
 also disables PD Connector options Ascend Router cannot use (for example NIXL);
-direct URL/API requests that explicitly pass an incompatible `pd_connector` are
-not rewritten and should instead use the active preset's declared connector
-(typically `mooncake_ascend`). An overlay
+URL/API requests that explicitly pass an incompatible `pd_connector` fall back
+to the active preset's declared connector (typically `mooncake_ascend`) and
+report the change in `selection.adjusted`. An overlay
 can add an opt-in preset such as this
 illustrative MoE topology on eight-device nodes (supply the qualified variant,
 runtime image and verification source for the actual model):

@@ -31,6 +31,7 @@ import {
   pdPoolModes,
   pdPcpDeployment,
   pdLayoutRouters,
+  ascendPresetConnectorFallback,
   fixedPdRoleMode,
   resolveModeKey,
   resolveFrontend,
@@ -951,6 +952,7 @@ export function resolveSelection(recipe, query, strategies, taxonomy, { poolInpu
   let instanceTransfer = null;
   let layoutRouters;
   let ascendPresetLock = false;
+  let ascendPresetSelect = null;
   let decodeOptions;
   if (strategy === "pd_cluster") {
     const pdPresetKey = resolvePresetKey(recipe, hwId, strategy, presetPick ?? null, variantKey);
@@ -964,6 +966,7 @@ export function resolveSelection(recipe, query, strategies, taxonomy, { poolInpu
       instanceTransfer = pdInstanceTransfer(eff?.roles);
       layoutRouters = pdLayoutRouters(pdRecipe, hwProfile, hwId, eff?.select, pcpDeployment ?? instanceTransfer);
       ascendPresetLock = hwProfile?.brand === "Huawei" && eff?.select?.pd_router === "ascend";
+      ascendPresetSelect = ascendPresetLock ? eff?.select ?? null : null;
       fixedRoleModes = Object.fromEntries(["prefill", "decode"].map((r) => [r, fixedPdRoleMode(pdRecipe, r, hwProfile, hwId)]));
     }
     const poolModes = pdPoolModes(recipe);
@@ -996,6 +999,9 @@ export function resolveSelection(recipe, query, strategies, taxonomy, { poolInpu
   const advanced = (get("advanced") || "").split(",").filter((id) => advancedById[id]);
   const pdRouter = ["dynamo", "smg", "ascend"].includes(get("pd_router")) ? get("pd_router") : "vllm";
   const pdConnector = strategies.pd_cluster?.connectors?.[get("pd_connector")] ? get("pd_connector") : null;
+  const ascendConnectorFallback = ascendPresetLock
+    ? ascendPresetConnectorFallback(strategies.pd_cluster, hwProfile, pdConnector, ascendPresetSelect)
+    : null;
   const dcp = parseIntParam(get("dcp"));
 
   // Requested values the selection couldn't honor, so a reader of the
@@ -1027,7 +1033,7 @@ export function resolveSelection(recipe, query, strategies, taxonomy, { poolInpu
       pdRouter: layoutRouters && !layoutRouters.includes(pdRouter) ? layoutRouters[0] : pdRouter,
       pdTransport: recipe.model?.smg_grpc && get("pd_transport") === "grpc" ? "grpc" : "http",
       dcp: dcp >= 1 ? dcp : null,
-      pdConnector: pcpDeployment?.connector ?? instanceTransfer?.connector ?? pdConnector,
+      pdConnector: pcpDeployment?.connector ?? instanceTransfer?.connector ?? ascendConnectorFallback ?? pdConnector,
       decodeOptions,
       poolInputs: get("pool_mode") ? { ...poolInputs, pool_mode: get("pool_mode") } : poolInputs,
       linked,
@@ -1105,6 +1111,9 @@ export function resolveSelection(recipe, query, strategies, taxonomy, { poolInpu
   } else if (pcpDeployment || instanceTransfer) {
     note("pd_connector", get("pd_connector"), applied.pdConnector,
       instanceTransfer ? "incompatible with the selected instance layout" : "incompatible with the selected PCP deployment");
+  } else if (ascendConnectorFallback) {
+    note("pd_connector", get("pd_connector"), applied.pdConnector,
+      "incompatible with the selected Ascend PD preset");
   } else if (get("pd_connector") === "mooncake_ascend") {
     note("pd_connector", "mooncake_ascend", applied.pdConnector, "requires an active Ascend PD preset and compatible router");
   }
