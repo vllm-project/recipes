@@ -28,9 +28,9 @@
       "repo": "vllm-project/vllm-metal",
       "ref": "main",
       "path": "recipes",
-      "sha": "2604318fa1dee30fc1b8897f431924996d88adbb",
-      "tree_sha": "64c2d44309fdd12eb4434966d4db992251364333",
-      "resolved_at": "2026-12-30T08:18:24.580Z"
+      "sha": "75c97fab30aed2f5f056fe849db85e04a8816ba6",
+      "tree_sha": "9251bee49af742659be042fac2beae36f81fcadd",
+      "resolved_at": "2026-12-31T00:01:51.041Z"
     }
   }
 }
