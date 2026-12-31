@@ -419,7 +419,7 @@ hardware_profiles:
   # paths (isAmd in command-synthesis.js). `generation: cpu` keeps the CPU
   # render path and the recipe-level `hardware_overrides.cpu` blocks.
   # The stock CPU image has no zentorch, so Docker is off. The install pins the
-  # latest release (0.35.0) with the `vllm[zen]` extra; zentorch is documented as
+  # latest release (0.36.0) with the `vllm[zen]` extra; zentorch is documented as
   # unsupported on 0.27.x, so 0.28.0 is the floor. FP16 runs on Venice only
   # (AVX512-FP16); on Turin, FP16 checkpoints are served as BF16.
   # gpu_count: 0 because EPYC runs have no GPUs. CPU profiles skip the TP cap
@@ -442,10 +442,8 @@ hardware_profiles:
         command: |-
           uv venv --python 3.12 --seed --managed-python
           source .venv/bin/activate
-          export VLLM_VERSION=0.35.0
-          uv pip install "vllm[zen]" \
-            --extra-index-url https://wheels.vllm.ai/${VLLM_VERSION}/cpu \
-            --index-strategy first-index \
+          export VLLM_VERSION=0.36.0
+          uv pip install "vllm[zen] @ https://github.com/vllm-project/vllm/releases/download/v${VLLM_VERSION}/vllm-${VLLM_VERSION}+cpu-cp311-abi3-manylinux_2_39_x86_64.whl" \
             --torch-backend cpu
         note: "EPYC runs through zentorch, which the `zen` extra installs. The stock vLLM CPU image has no zentorch, so there is no Docker path."
       docker: false
@@ -465,10 +463,8 @@ hardware_profiles:
         command: |-
           uv venv --python 3.12 --seed --managed-python
           source .venv/bin/activate
-          export VLLM_VERSION=0.35.0
-          uv pip install "vllm[zen]" \
-            --extra-index-url https://wheels.vllm.ai/${VLLM_VERSION}/cpu \
-            --index-strategy first-index \
+          export VLLM_VERSION=0.36.0
+          uv pip install "vllm[zen] @ https://github.com/vllm-project/vllm/releases/download/v${VLLM_VERSION}/vllm-${VLLM_VERSION}+cpu-cp311-abi3-manylinux_2_39_x86_64.whl" \
             --torch-backend cpu
         note: "EPYC runs through zentorch, which the `zen` extra installs. The stock vLLM CPU image has no zentorch, so there is no Docker path."
       docker: false
