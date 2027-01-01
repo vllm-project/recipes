@@ -692,3 +692,14 @@ test("every hardware profile has the expected accelerator unit", () => {
 test("accelerator unit defaults to GPU without a generation", () => {
   assert.equal(acceleratorUnit({}), "GPU");
 });
+
+test("MI350P is an AMD node of 8 GPUs with 144 GB each", () => {
+  const mi350p = profiles.mi350p;
+  assert.equal(mi350p.brand, "AMD");
+  assert.equal(mi350p.compute_arch, "gfx950");
+  assert.equal(mi350p.gpu_count, 8);
+  assert.equal(mi350p.vram_gb, 1152);
+  const r = hoRecipe({ hardware_overrides: { default: { extra_args: ["--any"] }, amd: { extra_args: ["--amd"] } } });
+  assert.ok(hoOut(r, "mi350p").argv.includes("--amd"));
+  assert.ok(!hoOut(r, "mi350p").argv.includes("--any"));
+});
