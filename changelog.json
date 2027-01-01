@@ -1,4 +1,5 @@
 [
+{"date":"2027-01-01T02:37:55Z","repo":"vllm-project/vllm-metal","sha":"4d80f870a32de19f211663b85e3c5668894d39e0","title":"[Bugfix] Serve Qwen4 chat on MLX conversions","pr":1777,"author":"ricky-chaoju","recipes":[{"id":"Qwen/Qwen4-35B-A3B","status":"modified"}]},
 {"date":"2027-01-01T01:41:57Z","repo":"vllm-project/vllm-omni","sha":"7d63070f88c8956e164d9966fb339e38d7e87e1e","title":"[Doc] Add an eight-device Ascend A3 BF16 serving recipe for MAGI-2 Base","pr":13253,"author":"FayeSpica","recipes":[{"id":"sand-ai/MAGI-2","status":"modified"}]},
 {"date":"2026-12-31T10:55:39Z","repo":"vllm-project/vllm-ascend","sha":"b76700d4e3d271c53263ebf4157a8f4187d2d0b8","title":"[Doc][Recipe] Drop the redundant Qwen3.5-397B-A17B A3 W8A8 TP16 preset","pr":29560,"author":"troubadourHUI","recipes":[{"id":"Qwen/Qwen3.5-397B-A17B","status":"modified"}]},
 {"date":"2026-12-31T08:53:05Z","repo":"vllm-project/vllm-ascend","sha":"39b0dbbd53976bc7304d0b3049bf98182bee18eb","title":"[Doc][Recipe] Align A2 MiniMax-M3.1-Flash six-host PD preset with the tutorial","pr":28475,"author":"BlackScorpio19921109","recipes":[{"id":"MiniMaxAI/MiniMax-M3.1-Flash","status":"modified"}]},
