@@ -100,7 +100,7 @@ connectors:
     description: "Ascend Mooncake KV transfer: V2 defaults, with implementation and settings overridable by model presets."
     docs: "https://docs.vllm.ai/projects/ascend/en/latest/tutorials/features/pd_disaggregation_mooncake_multi_node.html"
     brands: [Huawei]
-    routers: [ascend]
+    routers: [ascend, motor]
     prefill:
       config:
         kv_connector: MooncakeConnectorV2
@@ -157,6 +157,12 @@ ascend:
   docker: { host_network: true }
   script: "/vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py"
   layerwise_script: "/vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_layerwise_server_example.py"
+
+motor:
+  display_name: "MindIE Motor Coordinator"
+  description: "Route requests to existing Ascend workers with the Coordinator bundled in recent vLLM Ascend images. Start it after the workers are healthy. Layerwise transfer requires a router IP reachable from Decode."
+  brands: [Huawei]
+  docs: "https://mindie-motor.readthedocs.io/zh-cn/latest/user_guide/deployment/standalone/"
 
 # HTTP PD keeps native vLLM workers; registration supplies NIXL metadata.
 smg:

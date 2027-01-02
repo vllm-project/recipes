@@ -1,3 +1,4 @@
+import { buildMotorRouter, isIPv4, motorBind } from "./motor-router.js";
 import { layerwisePush, poolConnector, reservePoolConnector } from "./ascend-pool-connectors.js";
 import { ascendDeviceNodes, ascendDockerFlags, ascendHostMounts, ascendMountTable } from "./ascend-docker.js";
 import { isEnvPassthrough } from "./env-format.js";
@@ -55,7 +56,7 @@ function validBind(bind, hosts) {
     if (!/^[a-fA-F0-9:.]+$/.test(bind)) return false;
     try { return Boolean(new URL("http://[" + bind + "]").hostname); } catch { return false; }
   }
-  if (/^[.\d]+$/.test(bind)) return bind.split(".").length === 4 && bind.split(".").every((v) => /^(?:0|[1-9]\d{0,2})$/.test(v) && Number(v) <= 255);
+  if (/^[.\d]+$/.test(bind)) return isIPv4(bind);
   return bind.length <= 253 && bind.split(".").every((v) => /^[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?$/i.test(v));
 }
 
@@ -383,7 +384,7 @@ export function validateAscendPoolLaunch(preset, hardware, architecture) {
   const layout = preset.pd_launch;
   if (!layout) return;
   const selection = preset.select || {};
-  if (!isAscendPoolOption(selection.kv_offload) || selection.pd_router !== "ascend"
+  if (!isAscendPoolOption(selection.kv_offload) || !["ascend", "motor"].includes(selection.pd_router)
       || selection.pd_connector !== "mooncake_ascend" || preset.strategy !== "pd_cluster"
       || hardware?.brand !== "Huawei") fail("requires an Ascend Store backend and Ascend PD router/connector on Huawei hardware");
   if (selection.frontend && selection.frontend !== "python") fail("requires the Python frontend");
@@ -541,7 +542,8 @@ export function validateAscendPoolLaunch(preset, hardware, architecture) {
   if (!unresolvedConnector && !storeWorkers.size) fail("a pool launch requires at least one process with AscendStoreConnector");
   // If every connector depends on defaults or JSON edits, only the final
   // worker argv can establish the live protocol. Still validate the proxy.
-  checkProxyMode(layout, proxy.bind, unresolvedConnector && !protocols.size ? null : protocols);
+  if (selection.pd_router === "ascend" || preset.supported_pd_routers?.includes("ascend"))
+    checkProxyMode(layout, proxy.bind, unresolvedConnector && !protocols.size ? null : protocols);
   if (usedHosts.size !== hosts.length) fail("every declared host must be used");
   if (stages === undefined) return;
   const started = new Set();
@@ -844,7 +846,7 @@ export function renderSingleEnginePool(preset, argv, env, poolInputs = {}) {
       inputs, preflight_command: preflight, launch_command: launch, serve_argv: argv.map((arg) => template(arg, bindings)) } };
 }
 
-export function renderAscendPoolLaunch({ preset, pdNodes, poolInputs = {}, build, proxy, selectedConnector, architecture }) {
+export function renderAscendPoolLaunch({ preset, pdNodes, poolInputs = {}, build, proxy, motor, selectedConnector, architecture }) {
   const layout = preset.pd_launch, backend = backends[preset.select.kv_offload];
   const configPath = backend === "memcache" ? "MMC_LOCAL_CONFIG_PATH" : "MOONCAKE_CONFIG_PATH";
   const hasMemcacheSteps = backend === "memcache" && !!(layout.pool_config?.length || layout.pool_service?.length);
@@ -858,7 +860,8 @@ export function renderAscendPoolLaunch({ preset, pdNodes, poolInputs = {}, build
     const key = "hosts." + host + ".address";
     const value = poolInputs[key] || poolInputs[variable];
     if (value) bindings[variable] = value;
-    addresses[host] = "$" + variable;
+    if (motor && value && !isIPv4(value)) fail("Motor requires an IPv4 address for " + host);
+    addresses[host] = motor && value ? value : "$" + variable;
     inputs.push({ key, host, variable, label: host + " address" });
   }
   const normalize = (value, host) => normalizeHostRefs(value, host, preset);
@@ -1104,17 +1107,6 @@ export function renderAscendPoolLaunch({ preset, pdNodes, poolInputs = {}, build
     const meta = poolRoleMeta(preset, role, pdNodes?.[role]?.rank);
     result[role] = { ...meta, ...node_commands[meta.currentNode], node_commands };
   }
-  const endpointArgs = roles.flatMap((role) => {
-    const label = role === "prefill" ? "prefiller" : "decoder";
-    const endpoints = preset.roles[role].processes.flatMap((i) => poolHttpPorts(i).map((port) => ({ host: i.host, port })));
-    return ["--" + label + "-hosts", ...endpoints.map((e) => addresses[e.host]),
-      "--" + label + "-ports", ...endpoints.map((e) => String(e.port))];
-  });
-  const bind = layout.proxy.bind ?? "0.0.0.0";
-  checkProxyMode(layout, template(bind, bindings), protocols);
-  const script = layout.proxy.mode === "layerwise" ? proxy.layerwise_script : proxy.script;
-  if (!script) fail("missing proxy script for the selected mode");
-  const proxyArgv = ["python", script, "--host", bind, "--port", String(preset.router_port), ...endpointArgs, ...(layout.proxy.args || [])];
   const pdLaunch = { ...layout, ...(poolMode && { pool_mode: poolMode, can_create_pool: canCreatePool }),
     backend: preset.select.kv_offload, preflight, inputs, steps };
   if (poolMode === "existing") {
@@ -1126,8 +1118,35 @@ export function renderAscendPoolLaunch({ preset, pdNodes, poolInputs = {}, build
       pdLaunch.container = container;
     }
   }
-  return { deployType: "pd_cluster", nodeCount: layout.hosts.length, pdRouter: "ascend", orchestrator: "ascend-proxy",
-    frontendRequired: "python", kvConnector: { selected: selectedConnector, install: [], unavailableReason: null },
-    pdLaunch, router: { host: layout.proxy.host, bind: template(bind, bindings), label: proxy.display_name, port: preset.router_port,
-      argv: proxyArgv.map((x) => template(x, bindings)), command: proxyArgv.map((x) => template(x, bindings, true)).join(" ") }, ...result };
+  const deployment = { deployType: "pd_cluster", nodeCount: layout.hosts.length, pdLaunch, ...result,
+    frontendRequired: "python", kvConnector: { selected: selectedConnector, install: [], unavailableReason: null } };
+  const endpoints = (processes) => processes.flatMap((i) => poolHttpPorts(i).map((port) => ({ host: addresses[i.host], port })));
+  const { host } = layout.proxy;
+  const port = preset.router_port;
+  if (motor) {
+    const layerwise = protocols.has(layerwisePush);
+    const proxyHost = "$" + poolHostVariable(host);
+    const ref = preset.coordinator?.bind ?? layout.proxy.bind ?? (layerwise ? proxyHost : undefined);
+    if (ref) pdLaunch.proxy = { ...layout.proxy, bind: ref };
+    const bind = template(motorBind(ref ?? "0.0.0.0", [proxyHost]), bindings);
+    // Stages may start ranks out of order. Each role is one service.
+    const group = (role) => [endpoints([...preset.roles[role].processes].sort((a, b) => a.dp_start - b.dp_start))];
+    const router = buildMotorRouter({ motor, host: bind, port, layerwise, coordinator: preset.coordinator,
+      prefill: group("prefill"), decode: group("decode") });
+    return { ...deployment, pdRouter: "motor", orchestrator: "motor", router: { host, bind, port, ...router } };
+  }
+  const endpointArgs = roles.flatMap((role) => {
+    const label = role === "prefill" ? "prefiller" : "decoder";
+    const workers = endpoints(preset.roles[role].processes);
+    return ["--" + label + "-hosts", ...workers.map((e) => e.host),
+      "--" + label + "-ports", ...workers.map((e) => String(e.port))];
+  });
+  const bind = layout.proxy.bind ?? "0.0.0.0";
+  checkProxyMode(layout, template(bind, bindings), protocols);
+  const script = layout.proxy.mode === "layerwise" ? proxy.layerwise_script : proxy.script;
+  if (!script) fail("missing proxy script for the selected mode");
+  const proxyArgv = ["python", script, "--host", bind, "--port", String(preset.router_port), ...endpointArgs, ...(layout.proxy.args || [])];
+  return { ...deployment, pdRouter: "ascend", orchestrator: "ascend-proxy",
+    router: { host, bind: template(bind, bindings), label: proxy.display_name, port,
+      argv: proxyArgv.map((x) => template(x, bindings)), command: proxyArgv.map((x) => template(x, bindings, true)).join(" ") } };
 }

@@ -260,7 +260,7 @@ presets:
       vllm: "vllm/vllm-openai:nightly-e68efc68…"  # pins this GPU's docker command
       dynamo: "ffbbaaa6…"                         # shown with the preset; also pip: [...], model_revision
     select:                                       # builder choices the preset implies
-      pd_router: dynamo                           # vllm | dynamo | smg | ascend (pd_cluster only)
+      pd_router: dynamo                           # vllm | dynamo | smg | ascend | motor (pd_cluster only)
       pd_connector: moriio                        # nixl | mooncake | mooncake_ascend | moriio: KV transfer
       frontend: rust
       features: { tool_calling: false, spec_decoding: false }   # true/false, or a mode key
@@ -901,10 +901,9 @@ other three nodes run headless. A preset can set `--master-port` and
 [Kimi 950DT example](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Kimi-K3.1-Pro.html#51-pd-deployment).
 
 Ascend uses the same Prefill/Decode pools and node commands as other PD routers.
-**Ascend Router** and **Mooncake (Ascend)** appear only on Ascend hardware under
-PD disaggregation. Each remains disabled unless the active model preset (including
-its selected point) explicitly declares the corresponding choice:
-`select.pd_router: ascend` or `select.pd_connector: mooncake_ascend`.
+**Ascend Router**, **MindIE Motor Coordinator** and **Mooncake (Ascend)** require
+Huawei hardware under PD disaggregation. The preset or point selects a default
+router with `select.pd_router` and a connector with `select.pd_connector`.
 The preset must match the hardware and variant;
 Baseline or an unrelated preset does not opt in, and URL/API parameters cannot
 bypass this requirement. Select the matching preset in the Presets tab to apply
@@ -1092,9 +1091,40 @@ Changing the number of devices rederives TP/TEP unless the point supplies
 `shared_node: true` drops inherited lists and uses the shared-node halves.
 Specify device IDs only on dedicated presets or points.
 
+### MindIE Motor Coordinator
+
+A Huawei `pd_cluster` preset can offer the [standalone Coordinator](https://mindie-motor.readthedocs.io/zh-cn/latest/user_guide/deployment/standalone/)
+alongside Ascend Router. This example uses host `d` in a fixed pool.
+
+```yaml
+supported_pd_routers: [ascend, motor]
+select: { pd_router: ascend, pd_connector: mooncake_ascend }
+router_port: 18085
+coordinator:
+  bind: $HOST_D
+  startup_timeout: 1500  # seconds
+  config:
+    api_config: { coordinator_api_mgmt_port: 18081, coordinator_obs_port: 18082 }
+    inference_workers_config: { worker_metaserver_base_port: 18090 }
+```
+
+For Coordinator alone, set `select.pd_router: motor` and omit the list.
+Existing Ascend presets keep their router choices. A point can change the
+default within the list and override individual `coordinator` fields.
+
+The optional `coordinator` block applies only to Motor. For direct PD, `bind`
+accepts an IPv4 address, `$ROUTER_HOST`, or a worker variable from the layout.
+Fixed pools reuse the `proxy` stage and inherit `pd_launch.proxy.bind` unless
+overridden. A host variable must refer to `proxy.host`. Only Ascend Router uses
+`proxy.args`. A fixed IPv4 address takes precedence over a saved `ROUTER_HOST`
+in cURL and Bench. Use `0.0.0.0` for a wildcard bind with CPCD.
+With `config`, the command writes `./coord-ports.json` before running
+`python3 -m coord`. Docker mounts the file read-only. Coordinator uses CDP for
+Mooncake layerwise push and CPCD otherwise.
+
 ### Independent Prefill and Decode instances
 
-An Ascend PD preset using `select.pd_router: ascend` and
+An Ascend PD preset using `select.pd_router: ascend` or `motor` and
 `select.pd_connector: mooncake_ascend` can declare `roles.<role>.instances`.
 Each list entry starts an independent vLLM service on dedicated nodes.
 The role's `nodes`, DP, PP, PCP, TP, and DP load-balancing mode apply to
@@ -1204,7 +1234,7 @@ and `argv` include the startup check. `single_engine_pool.serve_argv` holds
 the engine arguments for inspection.
 
 For an existing pool, an opt-in Huawei `pd_cluster` preset can declare a fixed
-process layout. Set `select.pd_router: ascend`, `select.pd_connector: mooncake_ascend`
+process layout. Set `select.pd_router` to `ascend` or `motor`, `select.pd_connector: mooncake_ascend`
 and `select.kv_offload` to `ascend_store_mooncake` or `ascend_store_memcache`.
 Name the qualified hardware and variants. Selecting the backend in KV Offload
 chooses the applicable preset. Ordinary PD and other hardware retain their
@@ -1240,7 +1270,7 @@ existing defaults.
     Pool Config exposes a separate `warning` in JSON and displays it above
     the file. Copying an INI keeps the original file contents.
 - `pd_launch.hosts` lists the physical host IDs. A host may serve both roles.
-  `proxy.host` selects the host that runs the proxy. `proxy.bind` selects its
+  `proxy.host` selects the router host. For Ascend Router, `proxy.bind` sets the
   listening interface, e.g. `$HOST_P0` for host ID `p0`, and defaults to
   `0.0.0.0`. `router_port` sets its HTTP port and `proxy.args` accepts
   `--workers` and `--max-retries` for the standard proxy. With

@@ -6,6 +6,7 @@
 import { FALLBACK_FRONTEND, maxVersion, hardwareInstall, hwPipOverride, isFeatureSupportedOnHardware, isPipInstallAvailable, pdPoolModes, resolveInstall } from "./command-synthesis.js";
 import { whenMatches } from "./recipe-context.js";
 import { pdNodeHost } from "./pd-instances.js";
+import { resolveClientTarget } from "./recipe-clients.js";
 import { SELECTION_PARAMS, defaultFeaturesFor, synthesizeInstall } from "./recipe-render.js";
 import { envToExports } from "./env-format.js";
 import { formatInstanceTopology } from "./instance-topology.js";
@@ -144,9 +145,13 @@ function serveSection(r) {
         }
       }
     }
-    const defaultPort = r.router?.port === undefined ? "" : 'export ROUTER_PORT="${ROUTER_PORT:-' + r.router.port + '}"\n';
+    const port = r.pd_router === "motor" ? resolveClientTarget(r).port : r.router?.port;
+    const defaultPort = port === undefined ? "" : 'export ROUTER_PORT="${ROUTER_PORT:-' + port + '}"\n';
     if (r.router?.command) {
       out.push("", `### ${r.router.label || "Router"}`, "");
+      if (r.pd_router === "motor" && r.router.argv.includes("cdp") && r.router.argv.includes("$ROUTER_HOST")) {
+        out.push("Set `ROUTER_HOST` to the Coordinator IPv4 address reachable from Decode.", "");
+      }
       if (r.router.install && !(r.orchestrator_install || []).some((i) => i.command === r.router.install)) out.push(fence(r.router.install), "");
       const command = withEnv(r.router.env, r.router.command);
       out.push(fence(defaultPort + command));
@@ -294,14 +299,17 @@ function presetOptions(recipe, strategies) {
 
 function pdOptions(recipe, resolved, strategies) {
   if (!resolved.options.strategies.includes("pd_cluster")) return [];
+  const values = (keys) => keys.map((key) => `\`${key}\``).join(", ");
+  const supported = resolved.rendering?.supported_pd_routers;
+  const routerOption = supported && `- \`pd_router\`: ${values(supported)}. This preset uses \`pd_connector=mooncake_ascend\`.`;
   if (resolved.rendering?.pd_launch) return [
-    "- This pool preset fixes the physical hosts, devices, role sizes, Ascend proxy, and transfer connector.",
+    "- This pool preset fixes the physical hosts, devices, role sizes and transfer connector.",
+    ...(routerOption ? [routerOption] : []),
     ...(resolved.rendering.pd_launch.can_create_pool ? ["- `pool_mode=existing` checks an existing Memcache pool. `pool_mode=new` prepares fresh configurations for the selected deployment."] : []),
     "- `prefill_rank` and `decode_rank` select the displayed role node. `node_commands[]` includes all hosts and their processes.",
   ];
   const pd = strategies.pd_cluster;
   const routers = ["vllm", ...["dynamo", "smg", "ascend"].filter((key) => pd?.[key])];
-  const values = (keys) => keys.map((key) => `\`${key}\``).join(", ");
   const hasInstances = resolved.rendering?.prefill?.instances || resolved.rendering?.decode?.instances;
   return [
     resolved.rendering?.shared_node
@@ -313,7 +321,7 @@ function pdOptions(recipe, resolved, strategies) {
       "- `prefill_instance`, `decode_instance`: zero-based instance index in the preset's role list. `instances[].node_commands[]` includes every instance and node.",
       "- `prefill_rank`, `decode_rank`: zero-based node index within the selected instance. `node_commands[]` includes that instance's nodes.",
     ] : ["- `prefill_rank`, `decode_rank`: zero-based node indices (`0` to the pool's node count minus one). These select the singular command; `node_commands[]` always includes every node."]),
-    ...(hasInstances ? [
+    ...(routerOption ? [routerOption] : hasInstances ? [
       `- This preset uses \`pd_router=${resolved.rendering.pd_router}\` and \`pd_connector=${resolved.rendering.pd_connector}\` for its instance lists.`,
     ] : [
       `- \`pd_router\`: ${values(routers)}. Hardware and pool compatibility applies.`,
