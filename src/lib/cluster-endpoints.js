@@ -10,6 +10,7 @@
  */
 
 const STORAGE_KEY = "vllm-recipes:cluster-endpoints";
+const variable = /\$(?:\{([A-Z_][A-Z0-9_]*)\}|([A-Z_][A-Z0-9_]*)(?![a-zA-Z0-9_]))/g;
 
 /**
  * Detect $VAR placeholders in a piece of rendered text. Returns a deduped
@@ -23,10 +24,8 @@ const STORAGE_KEY = "vllm-recipes:cluster-endpoints";
 export function detectPlaceholders(text) {
   if (!text) return [];
   const found = new Map();
-  const varRe = /\$([A-Z_][A-Z0-9_]*)/g;
-  let m;
-  while ((m = varRe.exec(text)) !== null) {
-    const name = m[1];
+  for (const [, braced, bare] of text.matchAll(variable)) {
+    const name = braced ?? bare;
     if (!found.has(name)) {
       found.set(name, { kind: "var", name, label: `$${name}` });
     }
@@ -58,18 +57,10 @@ export function detectPlaceholdersAll(...texts) {
  */
 export function substitute(text, endpoints) {
   if (!text || !endpoints) return text;
-  let out = text;
-  // $VAR — only replace whole identifiers, longest-key first to avoid
-  // $PREFILL_HOST_IP being clipped by $PREFILL.
-  const keys = Object.keys(endpoints).sort((a, b) => b.length - a.length);
-  for (const k of keys) {
-    const v = endpoints[k];
-    if (v === undefined || v === null || v === "") continue;
-    // Word-boundary aware: $FOO must not chew into $FOOBAR.
-    const re = new RegExp(`\\$${escapeRe(k)}(?![A-Z0-9_])`, "g");
-    out = out.replace(re, v);
-  }
-  return out;
+  return text.replace(variable, (match, braced, bare) => {
+    const value = endpoints[braced ?? bare];
+    return value == null || value === "" ? match : value;
+  });
 }
 
 /**
@@ -83,10 +74,6 @@ export function substituteEnv(env, endpoints) {
     out[k] = typeof v === "string" ? substitute(v, endpoints) : v;
   }
   return out;
-}
-
-function escapeRe(s) {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 export function loadEndpoints() {

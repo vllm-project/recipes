@@ -60,6 +60,11 @@ export const PROVIDERS = {
   "ibm-granite":     { display_name: "IBM Granite",              logo: "/providers/ibm-granite.png" },
   "autotrust":       { display_name: "AutoTrust",                logo: "/providers/autotrust.jpeg" },
   "adventists-ai":   { display_name: "Adventists AI",            logo: "/providers/adventists-ai.jpeg" },
+  "Amazon-FMR":      { display_name: "Amazon FMR",               logo: "/providers/Amazon-FMR.png" },
+  "GensPI":          { display_name: "Vidu (Shengshu Technology)", logo: "/providers/GensPI.png" },
+  "Zyphra":          { display_name: "Zyphra",                  logo: "/providers/Zyphra.png" },
+  "PrimeIntellect":  { display_name: "Prime Intellect",          logo: "/providers/PrimeIntellect.jpeg" },
+  "sand-ai":         { display_name: "Sand AI",                  logo: "/providers/sand-ai.jpeg" },
 };
 
 export function getProviderLogo(hfOrg) {

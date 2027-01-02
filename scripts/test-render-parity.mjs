@@ -15,12 +15,12 @@ import yaml from "js-yaml";
 import { getAllRecipes } from "../src/lib/recipes.js";
 import { loadStrategies } from "../src/lib/strategies.js";
 import { loadTaxonomy } from "../src/lib/taxonomy.js";
-import { renderCommand, resolveSelection, synthesizeInstall } from "../src/lib/recipe-render.js";
+import { pickPdNodes, renderCommand, resolveSelection, synthesizeInstall } from "../src/lib/recipe-render.js";
 import { selectionMarkdown } from "../src/lib/recipe-markdown.js";
 import { validateContextEntries } from "../src/lib/recipe-context.js";
 import { presetSelect, resolvePresetKey } from "../src/lib/recipe-presets.js";
-import { computeDockerMeta, effectiveCompatibleStrategies, isHardwareScalable, isStrategySupportedOnHardware, multiNodeFloor, needsMultiNode, isFrontendSupported, resolveFrontend, resolveOmniCommand, restoreVariantDefaults, variantRunsOnHardware, versionBelow } from "../src/lib/command-synthesis.js";
-import { ascendPdPools, ascendPdRecipe } from "./fixtures/ascend-pd.mjs";
+import { computeDockerMeta, effectiveCompatibleStrategies, isHardwareScalable, isStrategySupportedOnHardware, multiNodeFloor, needsMultiNode, pickLinkedVariant, isFrontendSupported, resolveFrontend, resolveOmniCommand, restoreVariantDefaults, variantRunsOnHardware, versionBelow } from "../src/lib/command-synthesis.js";
+import { ascendPdPools, ascendPdRecipe, sharedAscendPdRecipe } from "./fixtures/ascend-pd.mjs";
 
 const PUBLIC = process.env.RECIPES_PUBLIC_DIR ? path.resolve(process.env.RECIPES_PUBLIC_DIR) : path.join(process.cwd(), "public");
 const strategies = loadStrategies();
@@ -68,6 +68,188 @@ test("Ascend PD URL overrides cannot bypass preset declarations or misreport the
   invalidTransfer.presets.ascend_pd.roles.decode.json_args["--kv-transfer-config"] = { MooncakeConnectorV2: { kv_connector: null } };
   assert.throws(() => renderCommand(invalidTransfer, "default", "pd_cluster", "ascend_950dt", 1, [], strategies, taxonomy,
     ascendPdPools(), null, "ascend_pd", undefined, true), /PD decode:.*--kv-transfer-config/);
+});
+
+test("a four-axis preset exports the same ranks in static JSON, shared links and Markdown", () => {
+  const recipe = ascendPdRecipe();
+  const hardware = "ascend_950dt";
+  const strategy = "multi_node_dep";
+  recipe.presets = { four_axes: {
+    label: "Two replicas on four nodes", hardware, strategy, dp: 2, pp: 2, pcp: 2, tp: 2,
+    select: { nodes: 4 },
+  } };
+  const page = "https://example.org/test/Ascend-PD";
+  const query = new URLSearchParams({ hardware, strategy, nodes: "4", preset: "four_axes", features: "none" });
+  const resolved = resolveSelection(recipe, query, strategies, taxonomy);
+  const expected = renderCommand(recipe, "default", strategy, hardware, 4, [], strategies, taxonomy, null, null, "four_axes", undefined, true);
+  assert.deepEqual(resolved.rendering, expected);
+  assert.equal(expected.instance_topology.nodesPerReplica, 2);
+  const md = selectionMarkdown(recipe, resolved, { strategies, taxonomy, urls: { page, json: page + ".json" } });
+  assert.ok(md.includes("DP=2 · PP=2 · PCP=2 · TP=2"));
+  for (const command of [expected.head_command, ...expected.worker_commands]) assert.ok(md.includes(command));
+});
+
+test("a shared PD point locks old node and rank links to the topology published by the static API", () => {
+  const recipe = ascendPdRecipe();
+  const hw = "ascend_950dt";
+  const preset = recipe.presets.ascend_pd;
+  preset.points = {
+    dedicated: { default: true },
+    shared: { shared_node: true, roles: { prefill: { nodes: 1 }, decode: { nodes: 1 } } },
+  };
+  const query = new URLSearchParams({ hardware: hw, strategy: "pd_cluster", preset: "ascend_pd", point: "shared",
+    features: "none", nodes: "4", prefill_nodes: "3", decode_nodes: "2", prefill_rank: "2", decode_rank: "1" });
+  const resolved = resolveSelection(recipe, query, strategies, taxonomy);
+  const pools = pickPdNodes(taxonomy.hardware_profiles[hw], recipe.variants.default, recipe, strategies, hw, "ascend_pd", "shared", "default");
+  assert.deepEqual(pools, { prefill: 1, decode: 1 });
+  const staticRendering = renderCommand(recipe, "default", "pd_cluster", hw, 1, [], strategies, taxonomy,
+    pools, null, "ascend_pd", "shared", true);
+  assert.deepEqual(resolved.rendering, staticRendering);
+  assert.equal(resolved.rendering.shared_node, true);
+  assert.equal(resolved.rendering.node_count, 1);
+  assert.equal(resolved.selection.nodes, 1);
+  assert.deepEqual(Object.fromEntries(resolved.selection.adjusted.map(({ param, used }) => [param, used])), {
+    nodes: 1, prefill_nodes: 1, prefill_rank: 0, decode_nodes: 1, decode_rank: 0,
+  });
+  const page = "https://example.org/test/Ascend-PD";
+  const md = selectionMarkdown(recipe, resolved, { strategies, taxonomy, urls: { page, json: page + ".json" } });
+  assert.match(md, /same host, `\$PD_WORKER_HOST`/);
+  assert.doesNotMatch(md, /\$(?:PREFILL|DECODE)_NODE_1/);
+  for (const role of ["prefill", "decode"]) {
+    assert.ok(md.includes(staticRendering[role].command));
+    assert.ok(md.includes(staticRendering[role].docker_command));
+  }
+  query.set("point", "dedicated");
+  const dedicated = resolveSelection(recipe, query, strategies, taxonomy);
+  assert.equal(dedicated.rendering.shared_node, undefined);
+  assert.equal(dedicated.rendering.prefill.node_commands.length, 3);
+  assert.equal(dedicated.rendering.decode.currentNode, 1);
+});
+
+test("dedicated PD reports the node URL limit and the hardware floor separately", () => {
+  const recipe = ascendPdRecipe();
+  recipe.strategy_min_gpus = { dep: 32 };
+  const query = new URLSearchParams({ hardware: "ascend_950dt", strategy: "pd_cluster", preset: "ascend_pd",
+    prefill_nodes: "40", decode_nodes: "1" });
+  const { rendering, selection } = resolveSelection(recipe, query, strategies, taxonomy);
+  assert.equal(rendering.prefill.nodes, 16);
+  assert.equal(rendering.decode.nodes, 4);
+  assert.match(selection.adjusted.find((a) => a.param === "prefill_nodes").reason, /above the 16-node URL limit/);
+  assert.match(selection.adjusted.find((a) => a.param === "decode_nodes").reason, /minimum device count/);
+});
+
+test("PD reports the rendered rank for roles with and without an instance list", () => {
+  const recipe = ascendPdRecipe();
+  const query = new URLSearchParams({ hardware: "ascend_950dt", strategy: "pd_cluster", preset: "ascend_pd",
+    prefill_rank: "5", decode_rank: "5" });
+  for (const instances of [false, true]) {
+    if (instances) {
+      recipe.presets.ascend_pd.roles.decode.instances = [{}, {}];
+      query.set("decode_instance", "1");
+      query.set("pd_router", "vllm");
+      query.set("pd_connector", "nixl");
+    }
+    const { rendering, selection } = resolveSelection(recipe, query, strategies, taxonomy);
+    for (const role of ["prefill", "decode"]) {
+      assert.equal(selection.pd[role].rank, 3);
+      assert.equal(rendering[role].currentNode, selection.pd[role].rank);
+      assert.deepEqual(rendering[role].argv, rendering[role].node_commands[3].argv);
+      const notes = selection.adjusted.filter((a) => a.param === `${role}_rank`);
+      assert.equal(notes.length, 1);
+      assert.equal(notes[0].used, 3);
+    }
+    if (instances) {
+      assert.deepEqual(rendering.decode.node_commands, rendering.decode.instances[1].node_commands);
+      for (const [param, used] of [["pd_router", "ascend"], ["pd_connector", "mooncake_ascend"]]) {
+        const note = selection.adjusted.find((a) => a.param === param);
+        assert.equal(note.used, used);
+        assert.equal(note.reason, "incompatible with the selected instance layout");
+      }
+    }
+  }
+});
+
+test("an inapplicable instance query reports its scope without rendering a null value", () => {
+  const recipe = ascendPdRecipe();
+  const page = "https://example.org/test/Ascend-PD";
+  for (const [strategy, reason] of [["single_node_tp", "only available with `strategy=pd_cluster`"],
+    ["pd_cluster", "only available when the preset declares decode instances"]]) {
+    const query = new URLSearchParams({ hardware: "ascend_950dt", strategy, preset: "ascend_pd", decode_instance: "1" });
+    const resolved = resolveSelection(recipe, query, strategies, taxonomy);
+    assert.equal(resolved.selection.strategy, strategy);
+    const note = resolved.selection.adjusted.find((a) => a.param === "decode_instance");
+    assert.deepEqual(note, { param: "decode_instance", requested: "1", used: null, reason });
+    const md = selectionMarkdown(recipe, resolved, { strategies, taxonomy, urls: { page, json: page + ".json" } });
+    assert.ok(md.split("\n").includes(`> **Note:** requested \`decode_instance=1\` is ${reason}.`));
+  }
+});
+
+test("a dedicated PD point exports its device selection for each node in JSON and Markdown", () => {
+  const recipe = ascendPdRecipe();
+  const hw = recipe.presets.ascend_pd.hardware;
+  recipe.presets.ascend_pd.points = {
+    subset: { label: "Reserved devices", roles: { decode: { devices: [7, 5, 3, 1], tp: 2, nodes: 2 } } },
+  };
+  const query = new URLSearchParams({ hardware: hw, strategy: "pd_cluster", preset: "ascend_pd", point: "subset", features: "none" });
+  const pools = pickPdNodes(taxonomy.hardware_profiles[hw], recipe.variants.default, recipe, strategies, hw, "ascend_pd", "subset", "default");
+  const fromFile = renderCommand(recipe, "default", "pd_cluster", hw, 1, [], strategies, taxonomy,
+    pools, null, "ascend_pd", "subset", true);
+  assert.deepEqual(resolveSelection(recipe, query, strategies, taxonomy).rendering, fromFile);
+  assert.deepEqual(fromFile.decode.devices, [7, 5, 3, 1]);
+  assert.equal(fromFile.prefill.devices, undefined);
+  query.set("decode_rank", "1");
+  const selected = resolveSelection(recipe, query, strategies, taxonomy);
+  assert.equal(selected.rendering.decode.currentNode, 1);
+  assert.deepEqual(selected.rendering.decode.node_commands, fromFile.decode.node_commands);
+  const page = "https://example.org/test/Ascend-PD";
+  const md = selectionMarkdown(recipe, selected, { strategies, taxonomy, urls: { page, json: page + ".json" } });
+  for (const node of fromFile.decode.node_commands) assert.ok(md.includes(node.docker_command));
+  assert.match(md, /7,\s*5,\s*3,\s*1/);
+  assert.ok(md.includes("$DECODE_NODE_2"));
+});
+
+test("switching a multi-instance selection to a shared point resolves one host and both device halves", () => {
+  const recipe = sharedAscendPdRecipe("ascend_950dt");
+  const preset = recipe.presets.ascend_pd;
+  delete preset.shared_node;
+  Object.assign(preset.roles.prefill, { nodes: 1, devices: [6, 2], instances: [{}, {}] });
+  preset.roles.decode.nodes = 1;
+  preset.points = { dedicated: { label: "Dedicated" }, shared: { label: "Shared", shared_node: true } };
+  const query = new URLSearchParams({ hardware: preset.hardware, strategy: preset.strategy,
+    preset: "ascend_pd", point: "dedicated", prefill_instance: "1" });
+  const dedicated = resolveSelection(recipe, query, strategies, taxonomy).rendering;
+  assert.equal(dedicated.node_count, 3);
+  assert.equal(dedicated.prefill.current_instance, 1);
+  assert.deepEqual(dedicated.prefill.devices, [6, 2]);
+
+  query.set("point", "shared");
+  const { rendering, selection } = resolveSelection(recipe, query, strategies, taxonomy);
+  assert.equal(rendering.node_count, 1);
+  assert.equal(rendering.shared_node, true);
+  assert.equal(rendering.prefill.instances, undefined);
+  assert.deepEqual(rendering.prefill.devices, [0, 1, 2, 3]);
+  assert.deepEqual(rendering.decode.devices, [4, 5, 6, 7]);
+  assert.match(rendering.router.command, /\$PD_WORKER_HOST/);
+  assert.ok(selection.adjusted.some((a) => a.param === "prefill_instance" && a.used === null));
+});
+
+test("dedicated pool node defaults use the devices and capacity selected for each role", () => {
+  const recipe = ascendPdRecipe();
+  const preset = recipe.presets.ascend_pd;
+  const hw = preset.hardware;
+  const profile = taxonomy.hardware_profiles[hw];
+  const variant = recipe.variants.default;
+  variant.vram_minimum_gb = profile.vram_gb / 2;
+  preset.roles.prefill = { parallelism: "tp", devices: [7, 3] };
+  preset.roles.decode = { parallelism: "dep", tp: 2, devices: [0, 2, 4, 6] };
+  const query = new URLSearchParams({ hardware: hw, strategy: "pd_cluster", preset: "ascend_pd", features: "none" });
+  for (const [floors, expected] of [[{}, { prefill: 2, decode: 1 }], [{ tp: 8, dep: 12 }, { prefill: 4, decode: 3 }]]) {
+    recipe.strategy_min_gpus = floors;
+    const nodes = pickPdNodes(profile, variant, recipe, strategies, hw, "ascend_pd", undefined, "default");
+    assert.deepEqual(nodes, expected);
+    const published = renderCommand(recipe, "default", "pd_cluster", hw, 1, [], strategies, taxonomy, nodes, null, "ascend_pd", undefined, true);
+    assert.deepEqual(resolveSelection(recipe, query, strategies, taxonomy).rendering, published);
+  }
 });
 
 test("PD JSON and Markdown contain every node independently of the selected rank", () => {
@@ -129,6 +311,69 @@ test("PD JSON and Markdown contain every node independently of the selected rank
     assert.equal(flag(r.decode.node_commands[1].argv, "--data-parallel-start-rank"), "8");
     assert.ok(r.decode.argv.includes("--data-parallel-hybrid-lb"));
     assert.ok(!r.decode.argv.includes("--data-parallel-multi-port-external-lb"));
+  }
+});
+
+test("variant hardware remove_env filters both PD pools' shell, Docker and JSON environments", () => {
+  const recipe = ascendPdRecipe();
+  recipe.meta.hardware.ascend_910b = "supported";
+  recipe.presets.ascend_pd.hardware = "ascend_910b";
+  recipe.model.base_env = { BASE_ONLY: "base", RESTORED: "base", VLLM_USE_RUST_FRONTEND: "1" };
+  recipe.hardware_overrides = { npu: { extra_env: { GENERATION_ONLY: "npu" } } };
+  const roleEnv = { VLLM_SSM_CONV_STATE_LAYOUT: "DS" };
+  recipe.strategy_overrides = { pd_cluster: { prefill: { env: roleEnv }, decode: { env: roleEnv } } };
+  recipe.presets.ascend_pd.roles.decode.env.RESTORED = "decode";
+  const removed = ["BASE_ONLY", "GENERATION_ONLY", "VLLM_SSM_CONV_STATE_LAYOUT"];
+  recipe.variants.a2 = {
+    ...recipe.variants.default, supported_hardware: ["ascend_910b"],
+    hardware_overrides: { ascend_910b: { remove_env: [...removed, "RESTORED", "VLLM_USE_RUST_FRONTEND"] } },
+  };
+  const query = new URLSearchParams({ variant: "a2", hardware: "ascend_910b", strategy: "pd_cluster", preset: "ascend_pd" });
+  const resolved = resolveSelection(recipe, query, strategies, taxonomy);
+  assert.equal(resolved.rendering.pd_router, "ascend");
+  for (const role of ["prefill", "decode"]) {
+    const pool = resolved.rendering[role];
+    for (const node of [pool, ...pool.node_commands]) {
+      for (const key of removed) {
+        assert.ok(!Object.hasOwn(node.env, key), `${role} JSON contains ${key}`);
+        assert.ok(!node.docker_argv.some((arg) => arg.startsWith(`${key}=`)), `${role} Docker argv contains ${key}`);
+      }
+      assert.equal(node.env.RESTORED, role === "decode" ? "decode" : undefined);
+      assert.equal(node.env.VLLM_USE_RUST_FRONTEND, "0"); // Required by the Ascend router.
+    }
+  }
+  const md = selectionMarkdown(recipe, resolved, { strategies, taxonomy, urls: { page: "https://example.org/test/Ascend-PD" } });
+  for (const key of removed) assert.ok(!md.includes(`${key}=`), `shell command contains ${key}`);
+  assert.match(md, /export RESTORED=decode/);
+  assert.match(md, /-e VLLM_USE_RUST_FRONTEND=0/);
+});
+
+test("variant hardware remove_env affects only the selected variant and device in text and Omni recipes", () => {
+  for (const task of ["text", "omni"]) {
+    const recipe = {
+      meta: { tasks: [task], hardware: { ascend_910b: "supported", ascend_910c: "supported" } },
+      model: { model_id: "example/model", base_env: { LAYOUT: "old", LAYOUT_BACKUP: "keep", ENGINE_MODE: "base" } },
+      variants: { default: { precision: "bf16" }, tuned: { precision: "bf16" } },
+      compatible_strategies: ["single_node_tp"],
+    };
+    const render = (variant, hardware) => {
+      const { selection, rendering } = resolveSelection(recipe, new URLSearchParams({ variant, hardware }), strategies, taxonomy);
+      assert.equal(selection.hardware, hardware);
+      return rendering;
+    };
+    const otherVariant = render("default", "ascend_910b");
+    const otherHardware = render("tuned", "ascend_910c");
+    recipe.variants.tuned.hardware_overrides = { ascend_910b: { remove_env: ["LAYOUT", "MISSING"] } };
+    const selected = render("tuned", "ascend_910b");
+    assert.ok(!Object.hasOwn(selected.env, "LAYOUT"));
+    assert.equal(selected.env.LAYOUT_BACKUP, "keep");
+    assert.deepEqual(render("default", "ascend_910b"), otherVariant);
+    assert.deepEqual(render("tuned", "ascend_910c"), otherHardware);
+    recipe.hardware_overrides = { ascend_910b: { remove_env: ["ENGINE_MODE"] } };
+    recipe.variants.tuned.hardware_overrides.ascend_910b.extra_env = { ENGINE_MODE: "tuned" };
+    assert.equal(render("default", "ascend_910b").env.ENGINE_MODE, undefined);
+    assert.equal(render("tuned", "ascend_910b").env.ENGINE_MODE, "tuned");
+    assert.equal(render("tuned", "ascend_910c").env.ENGINE_MODE, "base");
   }
 });
 
@@ -206,6 +451,29 @@ test("Markdown respects pip availability and hardware-specific installers", () =
   for (const hardware of ["h200", "ironwood", "arc_pro_b60"]) {
     recipe.variants.default.hardware_overrides = { [hardware]: { install: { pip: { command: "hardware-pip-install" } } } };
     assert.ok(markdown(hardware).includes("hardware-pip-install"));
+  }
+});
+
+test("one PPU image supplies the resolved Docker version on both cards", () => {
+  const recipe = {
+    hf_id: "example/model",
+    meta: { hardware: { "810e": "supported", m890: "supported" } },
+    model: { model_id: "example/model", min_vllm_version: "0.34.0", nightly_required: true },
+    variants: { default: { precision: "bf16", vram_minimum_gb: 1, hardware_overrides: {
+      ppu: { docker_image: "example/ppu:tag", docker_serve_command: "vllm serve",
+        install: { pip: false, docker: { vllm_version: "0.32.0" } } },
+    } } },
+    compatible_strategies: ["single_node_tp"],
+  };
+  for (const hw of ["810e", "m890", "h200"]) {
+    const result = resolveSelection(recipe, new URLSearchParams(`hardware=${hw}`), strategies, taxonomy);
+    const isPpu = hw !== "h200";
+    assert.equal(result.rendering.docker_vllm_version, isPpu ? "0.32.0" : undefined);
+    assert.equal(result.rendering.docker_image, isPpu ? "example/ppu:tag" : "vllm/vllm-openai:nightly");
+    const md = selectionMarkdown(recipe, result, {
+      strategies, taxonomy, urls: { page: "https://example.org/example/model", json: "https://example.org/example/model.json" },
+    });
+    assert.equal(md.includes("Docker build: vLLM 0.32.0."), isPpu);
   }
 });
 
@@ -391,7 +659,7 @@ test("promoted JSON describes the checkpoint at its own URL", () => {
     if (variant.supported_frontends) {
       assert.equal(checkpoint.model.default_frontend, resolveFrontend(parent, undefined, taxonomy, variant), json);
       for (const id of Object.keys(taxonomy.frontends)) {
-        assert.equal(isFrontendSupported(checkpoint, id), isFrontendSupported(parent, id, variant), json);
+        assert.equal(isFrontendSupported(checkpoint, id, variant), isFrontendSupported(parent, id, variant), json);
       }
     }
     if (variant.supported_features) {
@@ -446,18 +714,21 @@ test("the builder's multi-node start matches resolveSelection, so a shared link 
       if (Object.values(recipe.presets || {}).some((p) => p.hardware === hwId)) continue;
       if (hw.restricted && !recipe.meta?.hardware?.[hwId]) continue;
       if (recipe.meta?.hardware?.[hwId] === "unsupported" || !isHardwareScalable(hw)) continue;
-      for (const [variantKey, variant] of Object.entries(recipe.variants || {})) {
-        if (variantKey !== "default" || !needsMultiNode(recipe, strategies, hw, variant, hwId)) continue;
-        for (const requested of [null, ...offered.filter((s) => strategies[s]?.deploy_type === "multi_node")]) {
-          if (requested && !isStrategySupportedOnHardware(recipe, requested, hw, hwId)) continue;
-          const q = new URLSearchParams({ hardware: hwId, ...(requested ? { strategy: requested } : {}) });
-          const { selection } = resolveSelection(recipe, q, strategies, taxonomy);
-          if (selection.hardware !== hwId) continue;
-          checked++;
-          const start = multiNodeFloor(recipe, strategies, hw, hwId, requested);
-          if (selection.strategy !== "pd_cluster" && selection.nodes !== start) {
-            mismatches.push(`/${recipe.hf_id}?${q}: builder ${start}, resolveSelection ${selection.nodes}`);
-          }
+      // The builder initializes its variant from the hardware-only link before
+      // deciding whether it needs multiple nodes. Do not size the default
+      // checkpoint when the link selects a different, hardware-specific one.
+      const variantKey = pickLinkedVariant(recipe, null, hwId, taxonomy.hardware_profiles);
+      const variant = recipe.variants?.[variantKey];
+      if (!variant || !needsMultiNode(recipe, strategies, hw, variant, hwId)) continue;
+      for (const requested of [null, ...offered.filter((s) => strategies[s]?.deploy_type === "multi_node")]) {
+        if (requested && !isStrategySupportedOnHardware(recipe, requested, hw, hwId)) continue;
+        const q = new URLSearchParams({ hardware: hwId, ...(requested ? { strategy: requested } : {}) });
+        const { selection } = resolveSelection(recipe, q, strategies, taxonomy);
+        if (selection.hardware !== hwId) continue;
+        checked++;
+        const start = multiNodeFloor(recipe, strategies, hw, hwId, requested);
+        if (selection.variant !== variantKey || (selection.strategy !== "pd_cluster" && selection.nodes !== start)) {
+          mismatches.push(`/${recipe.hf_id}?${q}: builder ${variantKey}/${start}, resolveSelection ${selection.variant}/${selection.nodes}`);
         }
       }
     }
@@ -481,6 +752,10 @@ test("resolveSelection renders every preset point identically from ?preset=&poin
       const rel = `${recipe.hf_id}/presets/${key}.json`;
       if (!fs.existsSync(path.join(PUBLIC, rel))) continue;
       for (const [point, expected] of Object.entries(readJson(rel).points || {})) {
+        // PD with co-located pools (pdNodes null, nodes 0) has no Nodes-row
+        // equivalent, as in the per-hardware check above.
+        if (expected.deploy_type === "pd_cluster" && !expected.shared_node
+          && (expected.prefill?.nodes === 0 || expected.decode?.nodes === 0)) continue;
         const q = new URLSearchParams({ hardware: expected.hardware, strategy: expected.serving_strategy || expected.strategy, preset: key });
         if (point !== "default") q.set("point", point);
         if (expected.variant !== "default") q.set("variant", expected.variant);
@@ -605,6 +880,49 @@ test("variant fallbacks are reported in JSON and Markdown", () => {
   assert.ok(md.includes("requested `features=reasoning,unsupported`"));
   for (const features of ["", "none", "reasoning"]) {
     assert.deepEqual(resolve({ frontend: "python", features }).selection.adjusted, []);
+  }
+});
+
+test("Auto renders no frontend variable; Rust and Python force a side", () => {
+  const recipe = { ...localRecipe, variants: { local: { ...localRecipe.variants.local, supported_frontends: undefined } } };
+  const render = (params) => resolveSelection(recipe,
+    new URLSearchParams({ hardware: "local", variant: "local", features: "tool_calling", ...params }), strategies, localTaxonomy);
+  for (const [params, frontend, env] of [
+    [{}, "auto", undefined],
+    [{ frontend: "rust" }, "rust", "1"],
+    [{ frontend: "python" }, "python", "0"],
+  ]) {
+    const { selection, rendering } = render(params);
+    assert.equal(selection.frontend, frontend);
+    assert.equal(rendering.env.VLLM_USE_RUST_FRONTEND, env);
+    // Python still needs the flag, and Auto may pick Python.
+    assert.ok(rendering.argv.includes("--enable-auto-tool-choice"));
+  }
+  const rustDefault = { ...recipe, model: { ...recipe.model, default_frontend: "rust" } };
+  const { selection } = resolveSelection(rustDefault,
+    new URLSearchParams({ hardware: "local", variant: "local" }), strategies, localTaxonomy);
+  assert.equal(selection.frontend, "rust");
+  // A variant without a usable Rust frontend forces Python, whatever the recipe default.
+  for (const model of [localRecipe.model, rustDefault.model]) {
+    const { selection, rendering } = resolveSelection({ ...localRecipe, model },
+      new URLSearchParams({ hardware: "local", variant: "local" }), strategies, localTaxonomy);
+    assert.equal(selection.frontend, "python");
+    assert.equal(rendering.env.VLLM_USE_RUST_FRONTEND, "0");
+  }
+});
+
+test("a preset that pins its own image may name a frontend the variant's install lacks", () => {
+  const recipe = { ...localRecipe, presets: {
+    pinned: { label: "Pinned", hardware: "local", strategy: "single_node_tp", image: "example/runtime:rust", select: { frontend: "rust" } },
+    unnamed: { label: "Unnamed", hardware: "local", strategy: "single_node_tp", image: "example/runtime:other" },
+    inherited: { label: "Inherited", hardware: "local", strategy: "single_node_tp", select: { frontend: "rust" } },
+  } };
+  recipe.model = { ...recipe.model, default_frontend: "rust" };
+  for (const [preset, frontend, env] of [["pinned", "rust", "1"], ["unnamed", "python", "0"], ["inherited", "python", "0"]]) {
+    const { selection, rendering } = resolveSelection(recipe,
+      new URLSearchParams({ hardware: "local", variant: "local", preset }), strategies, localTaxonomy);
+    assert.equal(selection.frontend, frontend);
+    assert.equal(rendering.env.VLLM_USE_RUST_FRONTEND, env);
   }
 });
 

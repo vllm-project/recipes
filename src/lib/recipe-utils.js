@@ -130,7 +130,7 @@ function dateTimestamp(value) {
 }
 
 /**
- * Newest catalog additions first. `date_updated` is only a compatibility
+ * Most recently released models first (`date_added` is the model's release date). `date_updated` is only a compatibility
  * fallback for recipes authored before `date_added` became part of the schema.
  */
 export function compareRecipesByDateAdded(a, b) {

@@ -92,7 +92,8 @@ function matchingVariant(recipe, precision, hardware) {
     (!precision || variant.precision === precision)
     && (!hardware || variant.hardware.includes(hardware))
   );
-  return matches.find((variant) => variant.key === "default") || matches[0];
+  const preferred = recipe.preferredVariants?.[hardware] ?? "default";
+  return matches.find((variant) => variant.key === preferred) || matches[0];
 }
 
 export function BrowseList({ recipes, hardwareOptions }) {
@@ -608,7 +609,9 @@ function Row({ recipe, hardware, precision, hardwareById }) {
   const variant = matchingVariant(r, precision, hardware);
   const displayedPrecision = variant?.precision || r.variant?.precision;
   const queryParams = new URLSearchParams();
-  if (variant?.key && variant.key !== "default") queryParams.set("variant", variant.key);
+  if (variant?.key && (variant.key !== "default" || (precision && r.preferredVariants))) {
+    queryParams.set("variant", variant.key);
+  }
   if (hardware) queryParams.set("hardware", hardware);
   const query = queryParams.toString();
   const isMoe = r.model.architecture === "moe";

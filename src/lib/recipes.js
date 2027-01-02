@@ -2,6 +2,7 @@ import fs from "fs";
 import path from "path";
 import yaml from "js-yaml";
 import { contentDir, loadProvenance } from "./content-root.js";
+import { pickDefaultHardware, pickLinkedVariant, variantUnavailableReason } from "./command-synthesis.js";
 
 let cache = null;
 
@@ -126,6 +127,44 @@ export function findVariantRedirect(org, repo) {
     }
   }
   return null;
+}
+
+// A single checkpoint may have separate variant keys for different hardware.
+// Both static and on-demand checkpoint URLs must stay within that model_id.
+// Keep explicit picks, including invalid pairs, for the resolver to report.
+export function checkpointVariantKey(recipe, modelId, query, profiles) {
+  const keys = Object.keys(recipe.variants).filter((k) => recipe.variants[k].model_id === modelId);
+  const requested = query.get("variant");
+  // Explicit "default" names the promoted JSON's primary config, even when
+  // another config sharing this checkpoint would run on the requested GPU.
+  if (requested === "default") {
+    if (keys.includes("default") && Object.entries(profiles).some(([id, profile]) =>
+      !variantUnavailableReason(recipe, "default", id, profile))) return "default";
+    return pickCheckpointVariant(recipe, keys, profiles);
+  }
+  if (requested) return keys.includes(requested) ? requested : null;
+  const preset = recipe.presets?.[query.get("preset")];
+  return pickCheckpointVariant(recipe, keys, profiles, query.get("hardware") || preset?.hardware, preset);
+}
+
+export function pickCheckpointVariant(recipe, keys, profiles, hwId, preset) {
+  if (keys.length < 2) return keys[0] ?? null;
+  const onHardware = (id) => {
+    const eligible = keys.filter((key) => !variantUnavailableReason(recipe, key, id, profiles[id]));
+    const preferred = pickLinkedVariant(recipe, null, id, profiles);
+    return (preset?.hardware === id && preset.variants?.find((key) => eligible.includes(key)))
+      || (eligible.includes(preferred) ? preferred : eligible[0]);
+  };
+  if (hwId) return onHardware(hwId) || keys[0];
+  const authored = recipe.meta?.default_hardware;
+  const preferred = authored && onHardware(authored);
+  if (preferred) return preferred;
+  for (const key of keys) {
+    const id = pickDefaultHardware(profiles, recipe.variants[key], recipe, key);
+    const fallback = id && onHardware(id);
+    if (fallback) return fallback;
+  }
+  return keys[0];
 }
 
 /**

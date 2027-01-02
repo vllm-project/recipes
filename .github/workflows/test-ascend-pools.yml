@@ -1,0 +1,35 @@
+name: Ascend KV pool launches
+on:
+  pull_request:
+    paths: &pool_paths
+      - "src/**"
+      - "strategies/**"
+      - "taxonomy.yaml"
+      - "platforms.yaml"
+      - "kv_store/**"
+      - "scripts/*ascend-pool*.mjs"
+      - "scripts/fixtures/ascend-pd.mjs"
+      - "scripts/fixtures/ascend-pool.*"
+      - "scripts/build-recipes-api.mjs"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - ".github/workflows/test-ascend-pools.yml"
+  push:
+    paths: *pool_paths
+permissions:
+  contents: read
+jobs:
+  pool-launches:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - run: pnpm test:ascend-pools

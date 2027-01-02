@@ -90,7 +90,34 @@ test("overlay can't touch out-of-scope hardware or model config", () => {
   assert.equal(errs({ meta: { default_hardware: "ascend_910c" } }).length, 1);
   for (const hw of ["default", "h200", "blackwell", "nvidia", "amd"]) {
     assert.equal(errs({ meta: { default_variant: { [hw]: "ascend_int8" } } }).length, 1, hw);
+    assert.equal(errs({ meta: { supported_variants: { [hw]: ["default"] } } }).length, 1, hw);
   }
+});
+
+test("supported variants split by hardware scope and merge as add-only lists", () => {
+  const core = {
+    meta: { supported_variants: { h200: ["default"] } },
+    variants: { default: { precision: "bf16" } },
+  };
+  const overlay = {
+    meta: {
+      hardware: { ascend_910c: "supported" },
+      supported_variants: { ascend_910c: ["default", "int8"] },
+      default_variant: { ascend_910c: "int8" },
+    },
+    variants: { int8: { precision: "int8", supported_hardware: ["ascend_910c"] } },
+  };
+  const { recipe, errors } = applyOverlay(core, overlay, { ctx, source });
+  assert.deepEqual(errors, []);
+  assert.deepEqual(recipe.meta.supported_variants, { h200: ["default"], ascend_910c: ["default", "int8"] });
+  const split = splitOverlay(recipe, { ctx, source });
+  assert.deepEqual(split.core, core);
+  assert.deepEqual(split.overlay, overlay);
+  assert.deepEqual(applyOverlay(recipe, overlay, { ctx, source }), { recipe, errors: [] });
+  const change = { meta: { supported_variants: { ascend_910c: ["int8"] } } };
+  const conflict = applyOverlay(recipe, change, { ctx, source });
+  assert.match(conflict.errors[0], /meta\.supported_variants\.ascend_910c.*add-only/);
+  assert.deepEqual(conflict.recipe, recipe);
 });
 
 test("overlay hardware defaults select a variant and survive split → merge", () => {
@@ -127,6 +154,21 @@ test("overlay may set PD role load balancing for in-scope hardware", () => {
   const overlay = (hardware) => ({ strategy_overrides: { pd_cluster: { decode: { data_parallel_lb: { [hardware]: "internal" } } } } });
   assert.deepEqual(errs(overlay("ascend_950dt")), []);
   assert.equal(errs(overlay("h200")).length, 1);
+});
+
+test("a variant overlay may remove inherited env only for its own hardware", () => {
+  const core = { model: { base_env: { SHARED: "1" } }, variants: { default: { precision: "bf16" } } };
+  const delta = { remove_env: ["SHARED"] };
+  const overlayFor = (hardware) => ({ variants: { default: { hardware_overrides: { [hardware]: delta } } } });
+  const overlay = overlayFor("ascend_910b");
+  const opts = { ctx, source };
+  const { recipe, errors } = applyOverlay(core, overlay, opts);
+  assert.deepEqual(errors, []);
+  const split = splitOverlay(recipe, opts);
+  assert.deepEqual(split.core, core);
+  assert.deepEqual(split.overlay, overlay);
+  assert.equal(applyOverlay(core, overlayFor("h200"), opts).errors.length, 1);
+  assert.equal(applyOverlay(core, { variants: { default: delta } }, opts).errors.length, 1);
 });
 
 test("overlay is add-only", () => {
@@ -195,22 +237,79 @@ test("guide sections fill their marker, else append", () => {
   assert.equal(applyOverlay(split.core, split.overlay, { ctx, source }).recipe.guide, tail.guide);
 });
 
-test("exclude_brands keeps a brand's hardware out of a core source", () => {
+test("core and overlay owners must respect hardware scope", () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "recipes-exclude-"));
   const recipe = (hardware) => yaml.dump({ meta: { title: "x", tasks: ["text"], hardware } });
   fs.mkdirSync(path.join(tmp, "core/models/org"), { recursive: true });
+  fs.mkdirSync(path.join(tmp, "ascend/models/org"), { recursive: true });
   const channel = "test-exclude";
   fs.writeFileSync(path.join(tmp, "sources.yaml"), yaml.dump({ channels: { [channel]: {
     core: { local: path.join(tmp, "core"), role: "core", scope: { exclude_brands: ["Huawei"] } },
+    ascend: { local: path.join(tmp, "ascend"), role: "overlay", scope: { brands: ["Huawei"] } },
   } } }));
   const assemble = () => spawnSync(process.execPath, [path.join(ROOT, "scripts/assemble-content.mjs")], {
     cwd: ROOT, encoding: "utf8", env: { ...process.env, RECIPES_SOURCES: path.join(tmp, "sources.yaml"), RECIPES_CHANNEL: channel },
   });
   try {
     fs.writeFileSync(path.join(tmp, "core/models/org/a.yaml"), recipe({ h200: "verified" }));
+    const ownRecipe = (id) => yaml.dump({
+      meta: { hardware: { ascend_910c: "supported" }, supported_variants: { [id]: ["default"] } },
+      variants: { default: { supported_hardware: ["ascend_910c"] } },
+    });
+    fs.writeFileSync(path.join(tmp, "ascend/models/org/b.yaml"), ownRecipe("ascend_910c"));
     assert.equal(assemble().status, 0);
     fs.writeFileSync(path.join(tmp, "core/models/org/a.yaml"), recipe({ h200: "verified", ascend_910c: "verified" }));
     assert.match(assemble().stderr, /excludes Huawei hardware, which belongs in its overlay: meta\.hardware\.ascend_910c/);
+    fs.writeFileSync(path.join(tmp, "core/models/org/a.yaml"), yaml.dump({ meta: { supported_variants: { ascend_910c: ["default"] } } }));
+    assert.match(assemble().stderr, /excludes Huawei hardware, which belongs in its overlay: meta\.supported_variants\.ascend_910c/);
+    fs.writeFileSync(path.join(tmp, "core/models/org/a.yaml"), recipe({ h200: "verified" }));
+    fs.writeFileSync(path.join(tmp, "ascend/models/org/b.yaml"), ownRecipe("h200"));
+    assert.match(assemble().stderr, /meta\.supported_variants\.h200 is outside the overlay's hardware scope/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+    fs.rmSync(path.join(ROOT, ".content", channel), { recursive: true, force: true });
+  }
+});
+
+test("an overlay source deferring to core: its copy yields, and losing its platform content is warned", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "recipes-defers-overlay-"));
+  const put = (rel, body) => {
+    fs.mkdirSync(path.dirname(path.join(tmp, rel)), { recursive: true });
+    fs.writeFileSync(path.join(tmp, rel), body);
+  };
+  const ascendOnly = yaml.dump({
+    meta: { title: "x", tasks: ["text"], hardware: { ascend_910c: "verified" } },
+    variants: { default: { precision: "bf16", vram_minimum_gb: 2, supported_hardware: ["ascend_910c"] } },
+  });
+  put("core/models/org/a.yaml", yaml.dump({ meta: { title: "x", tasks: ["text"] } }));
+  put("plat/models/org/a.yaml", ascendOnly);           // core ships it too: yields
+  put("plat/models/org/b.yaml", ascendOnly);           // only here: still renders from plat
+  const channel = "test-defers-overlay";
+  const assemble = (defers) => {
+    put("sources.yaml", yaml.dump({ channels: { [channel]: {
+      core: { local: path.join(tmp, "core"), role: "core" },
+      plat: { local: path.join(tmp, "plat"), role: "overlay", scope: { brands: ["Huawei"] }, ...(defers && { defers_to: ["core"] }) },
+    } } }));
+    return spawnSync(process.execPath, [path.join(ROOT, "scripts/assemble-content.mjs")], {
+      cwd: ROOT, encoding: "utf8", env: { ...process.env, RECIPES_SOURCES: path.join(tmp, "sources.yaml"), RECIPES_CHANNEL: channel },
+    });
+  };
+  const prov = () => JSON.parse(fs.readFileSync(path.join(ROOT, ".content", channel, "provenance.json"), "utf8")).recipes;
+  try {
+    // Without defers_to, the model core adds is owned twice: a build error.
+    assert.match(assemble(false).stderr, /org\/a: shipped by both "core" .* and "plat"/);
+    // With it, core wins, the plat-only recipe stays, and the lost content is warned.
+    const ok = assemble(true);
+    assert.equal(ok.status, 0, ok.stderr);
+    assert.deepEqual([prov()["org/a"].source, prov()["org/b"].source], ["core", "plat"]);
+    assert.equal(prov()["org/b"].role, "overlay");
+    assert.match(ok.stderr, /plat models\/org\/a\.yaml: "core" now ships org\/a, .* move it to overlays\/org\/a\.yaml/);
+    // An overlay carrying the platform content: merged into core's recipe, no warning.
+    put("plat/overlays/org/a.yaml", yaml.dump({ meta: { hardware: { ascend_910c: "verified" } } }));
+    const merged = assemble(true);
+    assert.equal(merged.status, 0, merged.stderr);
+    assert.doesNotMatch(merged.stderr, /now ships org\/a/);
+    assert.deepEqual(prov()["org/a"].overlays.map((o) => o.source), ["plat"]);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
     fs.rmSync(path.join(ROOT, ".content", channel), { recursive: true, force: true });
@@ -250,5 +349,47 @@ test("defers_to skips copies the other source ships; ownership and scope still h
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
     fs.rmSync(path.join(ROOT, ".content", channel), { recursive: true, force: true });
+  }
+});
+
+test("RECIPES_HIDDEN leaves a recipe and its overlays out", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "recipes-hidden-"));
+  const put = (rel, body) => {
+    fs.mkdirSync(path.dirname(path.join(tmp, rel)), { recursive: true });
+    fs.writeFileSync(path.join(tmp, rel), body);
+  };
+  put("core/models/org/a.yaml", yaml.dump({ meta: { title: "a", tasks: ["text"], related_recipes: ["Lab/Model-1B", "org/b"] } }));
+  put("core/models/org/b.yaml", yaml.dump({ meta: { title: "b", tasks: ["text"] }, guide: "See Lab/Model-1B." }));
+  put("core/models/Lab/Model-1B.yaml", "not: [parsed");         // skipped unparsed
+  put("ascend/overlays/Lab/Model-1B.yaml", yaml.dump({ meta: { hardware: { ascend_910c: "verified" } } }));
+  const channel = "test-hidden";
+  put("sources.yaml", yaml.dump({ channels: { [channel]: {
+    core: { local: path.join(tmp, "core"), role: "core" },
+    ascend: { local: path.join(tmp, "ascend"), role: "overlay", scope: { brands: ["Huawei"] } },
+  } } }));
+  const assemble = (hidden, ...args) => {
+    const env = { ...process.env, RECIPES_SOURCES: path.join(tmp, "sources.yaml"), RECIPES_CHANNEL: channel };
+    delete env.RECIPES_HIDDEN;
+    if (hidden !== undefined) env.RECIPES_HIDDEN = hidden;
+    return spawnSync(process.execPath, [path.join(ROOT, "scripts/assemble-content.mjs"), ...args], { cwd: ROOT, encoding: "utf8", env });
+  };
+  const out = path.join(ROOT, ".content", channel);
+  try {
+    // Case-insensitive, like Hugging Face ids; --strict doesn't trip on the orphaned overlay.
+    const ok = assemble("lab/model-1b, org/absent", "--strict");
+    assert.equal(ok.status, 0, ok.stderr);
+    assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(path.join(out, "provenance.json"), "utf8")).recipes), ["org/a", "org/b"]);
+    assert.equal(fs.existsSync(path.join(out, "models/Lab/Model-1B.yaml")), false);
+    // A sibling's related_recipes loses the entry; prose is not filtered.
+    assert.deepEqual(yaml.load(fs.readFileSync(path.join(out, "models/org/a.yaml"), "utf8")).meta.related_recipes, ["org/b"]);
+    assert.match(fs.readFileSync(path.join(out, "models/org/b.yaml"), "utf8"), /^guide: See Lab\/Model-1B\.$/m);
+    assert.match(ok.stdout, /1 hidden by RECIPES_HIDDEN: Lab\/Model-1B/);
+    assert.match(ok.stderr, /RECIPES_HIDDEN: no recipe org\/absent/);
+    // Without the entry the recipe is assembled again (here: its syntax error surfaces).
+    assert.match(assemble(undefined).stderr, /Model-1B\.yaml: invalid YAML/);
+    assert.match(assemble("model").stderr, /RECIPES_HIDDEN expects <org>\/<repo> ids/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+    fs.rmSync(out, { recursive: true, force: true });
   }
 });

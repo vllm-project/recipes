@@ -156,6 +156,7 @@ How the pieces fit:
   3. Commits the lock, which redeploys the site.
 
   If validation fails, the lock stays on the last good commit, so the site keeps serving the previous content, and a `sources-bump-failed` issue is opened. There is one issue per failure, not one per run, and it closes itself on the next successful run.
+- **Hiding recipes.** A recipe stays off the site while its Hugging Face ID is listed in the deployment's `RECIPES_HIDDEN` environment variable (`org/repo,org/repo`). It is read at build time: remove the ID and redeploy to show the recipe. A deployment that doesn't set the variable renders every recipe.
 - **Provenance.** Every recipe page links "Edit recipe" to the repository that owns the file. Every recipe JSON carries a `source` field (repo, commit, path) for tracing a command back to its YAML.
 
 ## Contributing

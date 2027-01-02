@@ -40,8 +40,8 @@ export function RecipeCardGrid({ recipes }) {
   }, [recipes]);
 
   const latest = useMemo(() => {
-    // "Latest recipes" means newly added to this catalog, not the HF repo's
-    // createdAt (a model repo may exist privately long before launch).
+    // "Latest recipes" ranks by `date_added`, the model's public release date,
+    // not the HF repo's createdAt (a model repo may exist privately long before launch).
     const sorted = [...recipes].sort(compareRecipesByDateAdded);
     const perOrg = new Map();
     const out = [];

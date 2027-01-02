@@ -44,6 +44,19 @@ test("IAXL hardware gate: Xeon CPUs and NVIDIA, minus Grace/Vera-based nodes and
   for (const id of ["gb200", "gb300", "dgx_station_gb300", "dgx_spark_gb10", "vr200", "mi300x", "arc_pro_b60"]) assert.ok(!isKvOffloadBrandSupported(iaxl, hw(id), id), id);
 });
 
+test("Huawei NPU hardware gate: Simple and LMCache are unsupported on all Ascend profiles", () => {
+  const huawei = Object.entries(taxonomy.hardware_profiles).filter(([, p]) => p.generation === "npu").map(([id]) => id);
+  assert.ok(huawei.length > 0);
+  for (const id of huawei) {
+    assert.equal(isKvOffloadBrandSupported(taxonomy.kv_offload.simple, hw(id), id), false, `simple on ${id}`);
+    assert.equal(isKvOffloadBrandSupported(taxonomy.kv_offload.lmcache, hw(id), id), false, `lmcache on ${id}`);
+  }
+  for (const id of ["h100", "h200", "mi355x"]) {
+    assert.equal(isKvOffloadBrandSupported(taxonomy.kv_offload.simple, hw(id), id), true, `simple on ${id}`);
+    assert.equal(isKvOffloadBrandSupported(taxonomy.kv_offload.lmcache, hw(id), id), true, `lmcache on ${id}`);
+  }
+});
+
 test("IAXL on Xeon CPU renders the CPU build, its env and the setvars.sh setup", () => {
   const r = run(recipe(), "xeon6", "iaxl");
   assert.equal(r.env.DEVICE, "cpu");
@@ -148,6 +161,34 @@ test("agent renderings carry IAXL's setup and install steps, and no docker comma
   assert.equal(lmcache.setup, undefined);
 });
 
+test("resolveSelection drops Simple and LMCache on Huawei NPU and records the adjusted reason", () => {
+  const r = {
+    ...recipe(),
+    meta: { title: "t", hardware: { ascend_910b: "supported", h200: "verified" } },
+    variants: { default: { precision: "bf16", vram_minimum_gb: 20, supported_hardware: ["ascend_910b", "h200"] } },
+  };
+  for (const kv of ["simple", "lmcache"]) {
+    const resolved = resolveSelection(
+      r,
+      new URLSearchParams(`hardware=ascend_910b&strategy=single_node_tp&kv_offload=${kv}`),
+      strategies,
+      taxonomy,
+    );
+    assert.equal(resolved.selection.hardware, "ascend_910b");
+    assert.equal(resolved.selection.kv_offload, null);
+    assert.ok(resolved.selection.adjusted.some((a) => a.param === "kv_offload" && a.requested === kv && a.used === "off"));
+    assert.ok(!resolved.rendering.command.includes(kv === "simple" ? "SimpleCPUOffload" : "LMCacheMPConnector"));
+  }
+  const gpu = resolveSelection(
+    r,
+    new URLSearchParams("hardware=h200&strategy=single_node_tp&kv_offload=lmcache"),
+    strategies,
+    taxonomy,
+  );
+  assert.equal(gpu.selection.kv_offload, "lmcache");
+  assert.match(gpu.rendering.command, /LMCacheMPConnector/);
+});
+
 // Options that render only from a pip install (`docker: false`) can't run on a
 // Docker-only recipe: synthesis drops them and the page query says why.
 test("an option without a published image is unavailable where the recipe has no pip install", () => {
@@ -215,4 +256,79 @@ test("setup and {tp_size} are rejected outside single-node strategies", () => {
   assert.equal(check({ strategies: ["single_node_tp"], pd: { roles: ["prefill"] }, env: { N: "{tp_size}" } }).length, 1);
   assert.equal(check({ strategies: ["single_node_tp"], hardware_overrides: { cpu: { setup: "source a.sh\n# done" } } }).length, 1, "setup ending in a comment");
   assert.deepEqual(check({ args: ["--x"] }), [], "options without setup / {tp_size} are unrestricted");
+});
+
+test("a feature's kv_connector joins the command's transfer config, sized per data-parallel replica", () => {
+  const hisparse = {
+    description: "HiSparse",
+    kv_connector: { kv_connector: "HiSparseConnector", kv_role: "kv_both", kv_connector_extra_config: {} },
+    replica_scaled: { "kv_connector_extra_config.host_pool_gib": 128 },
+    pd_roles: ["decode"],
+    hardware: { default: "unsupported", "arch:sm90": "supported", "arch:sm100": "supported" },
+  };
+  const r = recipe({
+    model: { model_id: "test/kv-offload", base_args: [], architecture: "moe" },
+    compatible_strategies: ["single_node_tp", "single_node_dep", "multi_node_tp", "pd_cluster"],
+    features: { hisparse },
+    opt_in_features: ["hisparse"],
+    kv_offload_support: { offloading_cpu: "verified" },
+  });
+  const at = (strategy, hwId, { nodes = 1, pools = null, kv = null, advanced = [], on = ["hisparse"] } = {}) =>
+    resolveCommand(r, "default", strategy, hwId, on, strategies, taxonomy, advanced, nodes, pools, {}, kv);
+  const cfg = (argv) => { const raw = flag(argv, "--kv-transfer-config"); return raw && JSON.parse(raw); };
+  const names = (c) => (c?.kv_connector === "MultiConnector" ? c.kv_connector_extra_config.connectors : [c]).map((x) => x?.kv_connector);
+  const pool = (argv) => {
+    const c = cfg(argv);
+    const hs = (c?.kv_connector === "MultiConnector" ? c.kv_connector_extra_config.connectors : [c]).find((x) => x?.kv_connector === "HiSparseConnector");
+    return hs?.kv_connector_extra_config.host_pool_gib;
+  };
+
+  assert.equal(cfg(at("single_node_tp", "h200", { on: [] }).argv), undefined, "off by default");
+  assert.deepEqual(cfg(at("single_node_tp", "h200").argv), { ...hisparse.kv_connector, kv_connector_extra_config: { host_pool_gib: 1024 } }, "alone: TP8");
+  assert.equal(pool(at("single_node_tp", "gb200").argv), 512, "TP4 on a four-GPU tray");
+  assert.equal(pool(at("single_node_dep", "h200").argv), 128, "DEP8: one GPU per replica");
+  const tp16 = at("multi_node_tp", "h200", { nodes: 2 });
+  for (const argv of [tp16.headArgv, ...tp16.workerArgvs]) assert.equal(pool(argv), 1024, "TP16 holds a copy on each node");
+  assert.equal(pool(at("single_node_tp", "h200", { advanced: ["-tp", "2", "--tensor-parallel-size", "4"] }).argv), 512, "the last TP alias wins");
+  assert.equal(cfg(at("single_node_tp", "rtx_pro_6000").argv), undefined, "no HiSparse backend on SM120");
+
+  assert.deepEqual(names(cfg(at("single_node_tp", "h200", { kv: "offloading_cpu" }).argv)), ["HiSparseConnector", "OffloadingConnector"], "composes with a KV offload tier");
+
+  const pd = at("pd_cluster", "h200", { pools: { prefill: { nodes: 1 }, decode: { nodes: 1 } } });
+  assert.deepEqual(names(cfg(pd.prefill.argv)), ["NixlConnector"], "prefill keeps its transfer connector");
+  assert.deepEqual(names(cfg(pd.decode.argv)), ["NixlConnector", "HiSparseConnector"], "decode adds HiSparse after the transfer connector");
+  const pdSimple = at("pd_cluster", "h200", { pools: { prefill: { nodes: 1 }, decode: { nodes: 1 } }, kv: "simple" });
+  assert.deepEqual(names(cfg(pdSimple.prefill.argv)), ["NixlConnector", "SimpleCPUOffloadConnector"]);
+  assert.deepEqual(names(cfg(pdSimple.decode.argv)), ["NixlConnector", "HiSparseConnector"]);
+
+  const noPd = { ...r, features: { hisparse: { ...hisparse, strategies: ["single_node_tp"] } } };
+  const pdOff = resolveCommand(noPd, "default", "pd_cluster", "h200", ["hisparse"], strategies, taxonomy, [], 1, { prefill: { nodes: 1 }, decode: { nodes: 1 } }, {}, null);
+  assert.deepEqual(names(cfg(pdOff.decode.argv)), ["NixlConnector"], "a strategies allowlist keeps it off P/D");
+});
+
+test("a feature's hardware override sets its connector's per-GPU values", () => {
+  const hisparse = {
+    description: "HiSparse",
+    kv_connector: { kv_connector: "HiSparseConnector", kv_role: "kv_both", kv_connector_extra_config: { keep: 1 } },
+    hardware_overrides: {
+      blackwell: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 702 } } },
+      b300: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 2063 } } },
+      h200: { args: ["--max-model-len", "1048576"], kv_connector: { kv_connector_extra_config: { host_pool_gib: 220 } } },
+    },
+  };
+  const r = recipe({ compatible_strategies: ["single_node_tp", "pd_cluster"], features: { hisparse }, opt_in_features: ["hisparse"] });
+  const extra = (argv) => {
+    const c = JSON.parse(flag(argv, "--kv-transfer-config"));
+    const hs = (c.kv_connector === "MultiConnector" ? c.kv_connector_extra_config.connectors : [c]).find((x) => x.kv_connector === "HiSparseConnector");
+    return hs.kv_connector_extra_config;
+  };
+  const at = (hwId, strategy = "single_node_tp") =>
+    resolveCommand(r, "default", strategy, hwId, ["hisparse"], strategies, taxonomy, [], 1,
+      strategy === "pd_cluster" ? { prefill: { nodes: 1 }, decode: { nodes: 1 } } : null, {}, null);
+
+  assert.deepEqual(extra(at("h200").argv), { keep: 1, host_pool_gib: 220 }, "exact GPU, merged into the base config, not scaled by TP");
+  assert.equal(flag(at("h200").argv, "--max-model-len"), "1048576", "the override's args still apply");
+  assert.equal(extra(at("b200").argv).host_pool_gib, 702, "generation key");
+  assert.equal(extra(at("b300").argv).host_pool_gib, 2063, "exact GPU over its generation key");
+  assert.equal(extra(at("b200", "pd_cluster").decode.argv).host_pool_gib, 702, "PD decode");
 });

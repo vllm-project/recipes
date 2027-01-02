@@ -78,6 +78,7 @@ function noteInScope(note, ctx) {
 export const OVERLAY_RULES = [
   ["meta", "hardware", "@hw"],
   ["meta", "default_variant", "@hw"],
+  ["meta", "supported_variants", "@hw"],
   ["hardware_overrides", "@hw"],
   ["hardware_notes", "@hw"],
   { path: ["notes"], append: noteInScope },
@@ -89,6 +90,7 @@ export const OVERLAY_RULES = [
   ["strategy_overrides", "single_node_tp", "pcp", "@hw"],
   ["strategy_overrides", "multi_node_tp", "pcp", "@hw"],
   ["strategy_overrides", "multi_node_tp", "tp", "@hw"],
+  ["strategy_overrides", "pd_cluster", "*", "dp", "@hw"],
   ["strategy_overrides", "pd_cluster", "*", "tp", "@hw"],
   ["strategy_overrides", "pd_cluster", "*", "pp", "@hw"],
   ["strategy_overrides", "pd_cluster", "*", "data_parallel_lb", "@hw"],

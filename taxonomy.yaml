@@ -6,6 +6,24 @@
 # NVIDIA: https://developer.nvidia.com/cuda/gpus
 # AMD: https://rocm.docs.amd.com/en/docs-7.2.4/how-to/rocm-for-ai/inference-optimization/workload.html
 
+model_hubs:
+  huggingface:
+    label: Hugging Face
+    url: "https://huggingface.co/{model_id}"
+    cache: "~/.cache/huggingface:/root/.cache/huggingface"
+    env: { VLLM_USE_MODELSCOPE: "False" }
+  modelscope:
+    label: ModelScope
+    process_wide: true
+    note: ModelScope is process-wide and also applies to external draft models and tokenizers.
+    unsupported_routers:
+      dynamo: Dynamo tokenizer loading from ModelScope has not been verified.
+      smg: SMG tokenizer loading from ModelScope has not been verified.
+    url: "https://modelscope.cn/models/{model_id}"
+    env: { VLLM_USE_MODELSCOPE: "True" }
+    cache: "~/.cache/modelscope:/root/.cache/modelscope"
+    install: "uv pip install 'modelscope>=1.18.1'"
+
 hardware_profiles:
   # ── NVIDIA Hopper ──
   h100:
@@ -397,7 +415,7 @@ hardware_profiles:
     multi_node: false
     restricted: true
 
-  # ── Intel Arc Pro XPU ──
+  # ── Intel XPU ──
   # `restricted: true` keeps it out of the picker unless a recipe explicitly
   # lists it in `meta.hardware` — XPU support ships in the separate
   # `vllm/vllm-openai-xpu` image and is only declared on validated recipes.
@@ -418,6 +436,27 @@ hardware_profiles:
     description: "Intel Arc Pro B70 32 GB · 4-card node · vLLM XPU backend"
     gpu_count: 4
     vram_gb: 128
+    multi_node: false
+    restricted: true
+
+  intel_d_series_8x:
+    brand: Intel
+    generation: xpu
+    display_name: "Intel GPU D-series 8x"
+    description: "Intel GPU D-series · 8× 160 GB · vLLM XPU backend"
+    gpu_count: 8
+    vram_gb: 1280
+    multi_node: false
+    restricted: true
+
+  # ── Moore Threads MUSA ──
+  mtt_s5000_8x:
+    brand: Moore Threads
+    generation: musa
+    display_name: "MTT S5000 8x"
+    description: "Moore Threads MTT S5000 · 8× 80 GB · MUSA backend"
+    gpu_count: 8
+    vram_gb: 640
     multi_node: false
     restricted: true
 
@@ -456,6 +495,58 @@ hardware_profiles:
     description: "Apple Silicon Mac with 64 GB unified memory, shared with macOS and other apps"
     gpu_count: 1
     vram_gb: 64
+    scalable: false
+    restricted: true
+    requires_variant_opt_in: true
+    unified_memory: true
+    requires_kv_offload_opt_in: true
+
+  apple_96gb:
+    brand: Apple
+    generation: metal
+    display_name: "96 GB Mac"
+    description: "Apple Silicon Mac with 96 GB unified memory, shared with macOS and other apps"
+    gpu_count: 1
+    vram_gb: 96
+    scalable: false
+    restricted: true
+    requires_variant_opt_in: true
+    unified_memory: true
+    requires_kv_offload_opt_in: true
+
+  apple_128gb:
+    brand: Apple
+    generation: metal
+    display_name: "128 GB Mac"
+    description: "Apple Silicon Mac with 128 GB unified memory, shared with macOS and other apps"
+    gpu_count: 1
+    vram_gb: 128
+    scalable: false
+    restricted: true
+    requires_variant_opt_in: true
+    unified_memory: true
+    requires_kv_offload_opt_in: true
+
+  apple_256gb:
+    brand: Apple
+    generation: metal
+    display_name: "256 GB Mac"
+    description: "Apple Silicon Mac with 256 GB unified memory, shared with macOS and other apps"
+    gpu_count: 1
+    vram_gb: 256
+    scalable: false
+    restricted: true
+    requires_variant_opt_in: true
+    unified_memory: true
+    requires_kv_offload_opt_in: true
+
+  apple_512gb:
+    brand: Apple
+    generation: metal
+    display_name: "512 GB Mac"
+    description: "Apple Silicon Mac with 512 GB unified memory, shared with macOS and other apps"
+    gpu_count: 1
+    vram_gb: 512
     scalable: false
     restricted: true
     requires_variant_opt_in: true
@@ -574,6 +665,50 @@ hardware_profiles:
     multi_node: false
     restricted: true
 
+  bw1100:
+    brand: Hygon
+    generation: hcu
+    compute_arch: gfx938
+    display_name: "BW1100"
+    description: "Hygon BW1100 · 1× HCU · 96 GB VRAM · DTK runtime"
+    gpu_count: 1
+    vram_gb: 96
+    multi_node: false
+    scalable: false
+    restricted: true
+    requires_variant_opt_in: true
+    requires_kv_offload_opt_in: true
+    install: { pip: false }
+
+  bw1100_144gb:
+    brand: Hygon
+    generation: hcu
+    compute_arch: gfx938
+    display_name: "BW1100 144GB"
+    description: "Hygon BW1100 · 1× HCU · 144 GB HBM · DTK runtime"
+    gpu_count: 1
+    vram_gb: 144
+    multi_node: false
+    scalable: false
+    restricted: true
+    requires_variant_opt_in: true
+    requires_kv_offload_opt_in: true
+    install: { pip: false }
+
+  bw1100_8x:
+    brand: Hygon
+    generation: hcu
+    compute_arch: gfx938
+    display_name: "BW1100 8x"
+    description: "Hygon BW1100 · 8× HCU node · 144 GB HBM each · DTK runtime"
+    gpu_count: 8
+    vram_gb: 1152
+    multi_node: false
+    scalable: false
+    restricted: true
+    requires_kv_offload_opt_in: true
+    install: { pip: false }
+
   810e:
     brand: Zhenwu
     generation: ppu
@@ -582,6 +717,9 @@ hardware_profiles:
     gpu_count: 16
     vram_gb: 1536
     multi_node: true
+    multi_node_env:
+      PCCL_NET_PLUGIN_ENABLE: "1"
+      NCCL_IB_HCA: "$NCCL_IB_HCA"
     restricted: true
     install: { pip: false }
 
@@ -624,16 +762,22 @@ strategies:
 # Frontends — options for the command builder's "Frontend" row (pill order =
 # key order). Each is `{ label, env? }`: synthesis merges the selected
 # frontend's `env` into every rendered command (head, workers, PD roles, Docker
-# `-e`). `python` is the baseline: it is what a recipe gets when it sets no
-# `model.default_frontend`, and what synthesis falls back to when a recipe opts
-# a frontend out with `model.<id>_frontend: unsupported` (e.g. `rust_frontend`).
+# `-e`). `auto` is the baseline: it sets nothing, so `vllm serve` picks Rust
+# when it can serve the configuration and Python otherwise (vLLM 0.37+; older
+# releases run Python). It is what a recipe gets when it sets no
+# `model.default_frontend`. A variant that lists `supported_frontends` falls
+# back to the first one it lists instead. `rust` and `python` force a side. These entries are the only place recipes get `VLLM_USE_RUST_FRONTEND`.
 frontends:
+  auto:
+    label: "Auto"
   rust:
     label: "Rust"
     env:
       VLLM_USE_RUST_FRONTEND: "1"
   python:
     label: "Python"
+    env:
+      VLLM_USE_RUST_FRONTEND: "0"
 
 # KV Offload — options for the command builder's "KV Offload" row that compose
 # with (rather than replace) the serving strategy. `simple` appends its args to
@@ -683,9 +827,11 @@ kv_offload:
     args:
       - "--kv-transfer-config"
       - '{"kv_connector":"SimpleCPUOffloadConnector","kv_role":"kv_both","kv_connector_extra_config":{"cpu_bytes_to_use_per_rank":236223201280,"lazy_offload":false}}'
-    # vLLM-TorchTPU has no implementation of this connector.
+    # vLLM-TorchTPU has no implementation of this connector; vllm-ascend removed
+    # its own in v0.34.0rc1 (vllm-ascend#21276) and points to OffloadingConnector.
     hardware:
       tpu: unsupported
+      npu: unsupported
       dgx_spark_gb10: unsupported  # 220 GiB per rank exceeds the node's unified memory.
     # Under Prefill/Decode it joins the prefill role's KV transfer connector
     # in a MultiConnector (a host KV tier behind prefill, as the AgentX PD
@@ -730,8 +876,6 @@ kv_offload:
     display_name: "LMCache"
     # Pill position on the KV Offload row (after the Mooncake pill at 3).
     order: 4
-    hardware:
-      dgx_spark_gb10: unsupported  # The companion server can grow its pinned pool to 512 GiB.
     description: "Offload KV cache to a shared CPU-DRAM pool via LMCacheMPConnector — prefix caching beyond GPU KV capacity, one pool per node (not per-rank segments). Adds an LMCache Server tab; run it in a separate terminal before vllm serve."
     # Single-node only: the companion MP server is node-local, so multi-node
     # engines are out (pd_cluster / kv_store_lb are already excluded for every
@@ -740,6 +884,12 @@ kv_offload:
       - single_node_tp
       - single_node_tep
       - single_node_dep
+    # Ascend supports LMCache, but needs LMCache + LMCache-Ascend installed from
+    # source, not the wheel below. Re-enable with an Ascend install in
+    # hardware_overrides.
+    hardware:
+      npu: unsupported
+      dgx_spark_gb10: unsupported  # The companion server can grow its pinned pool to 512 GiB.
     args:
       - "--kv-transfer-config"
       - '{"kv_connector":"LMCacheMPConnector","kv_role":"kv_both","kv_connector_extra_config":{"lmcache.mp.port":5555,"lmcache.mp.mq_timeout":300}}'
@@ -922,12 +1072,30 @@ kv_offload:
         # goes next to it. In a container, give the server the engine's GPU access
         # (--device=/dev/kfd --device=/dev/dri) and --ipc=host, and do not narrow
         # HIP_VISIBLE_DEVICES: it must see every GPU its clients use.
-        # Size UMBP_DRAM_CAPACITY (bytes) to the host DRAM you can dedicate; the
-        # pool is faulted in before the socket opens, which takes minutes for
-        # hundreds of GB on 4 KiB pages.
+        # Size UMBP_DRAM_CAPACITY (bytes) to the host DRAM you can dedicate (export
+        # it to replace the 512 GiB default); the pool is faulted in before the
+        # socket opens, which takes minutes for hundreds of GB on 4 KiB pages.
         MORI_DIR=$(python3 -c 'import mori, os; print(os.path.dirname(mori.__file__))')
         LD_LIBRARY_PATH="$MORI_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
           UMBP_STANDALONE_ADDRESS=unix:///dev/shm/umbp/standalone.grpc.sock \
-          UMBP_DRAM_CAPACITY=$((512 * 1024**3)) \
+          UMBP_DRAM_CAPACITY=${UMBP_DRAM_CAPACITY:-$((512 * 1024**3))} \
           UMBP_DRAM_USE_HUGEPAGES=0 \
           "$MORI_DIR/umbp_standalone_server" unix:///dev/shm/umbp/standalone.grpc.sock
+  ascend_store_mooncake:
+    display_name: "Ascend Store · Mooncake"
+    label: "Ascend Store · Mooncake"
+    description: "Reuse a prepared Mooncake KV pool with the model's qualified Ascend serving configuration."
+    brands: [Huawei]
+    strategies: [single_node_tp, single_node_tep, single_node_dep, pd_cluster]
+    requires_pool_preset: true
+    pd: { roles: [prefill, decode] }
+    docs_url: "https://docs.vllm.ai/projects/ascend/en/v0.32.0rc/user_guide/feature_guide/kv_cache_pool_ascend_store.html#scenario-1-mooncake-backend"
+  ascend_store_memcache:
+    display_name: "Ascend Store · Memcache"
+    label: "Ascend Store · Memcache"
+    description: "Reuse a prepared Memcache KV pool with the model's qualified Ascend serving configuration."
+    brands: [Huawei]
+    strategies: [single_node_tp, single_node_tep, single_node_dep, pd_cluster]
+    requires_pool_preset: true
+    pd: { roles: [prefill, decode] }
+    docs_url: "https://docs.vllm.ai/projects/ascend/en/v0.32.0rc/user_guide/feature_guide/kv_cache_pool_ascend_store.html#scenario-2-memcache-backend"

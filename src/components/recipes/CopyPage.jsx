@@ -11,17 +11,20 @@ import { useEffect, useRef, useState } from "react";
 import { track } from "@vercel/analytics";
 import { Bot, Braces, Check, ChevronDown, Copy, ExternalLink, FileText } from "lucide-react";
 import { useSelection } from "@/lib/selection-store";
+import { recipeAgentPrompt } from "@/lib/recipe-markdown";
 
 const COPIED_MS = 2000;
 
-export function CopyPage({ hfId, labels }) {
+export function CopyPage({ hfId, labels, requireSelection = false }) {
   const sel = useSelection(hfId);
   const [open, setOpen] = useState(false);
   const [status, setStatus] = useState(null); // null | "copied" | "failed"
   const [promptCopied, setPromptCopied] = useState(false);
   const root = useRef(null);
 
-  // Before the builder mounts (or without JS) the recipe default renders.
+  // A hardware-scoped recipe needs the builder to validate the URL before
+  // offering any export, including a prompt or link to the default command.
+  const disabled = requireSelection && !sel?.query;
   const query = sel?.query ? `?${sel.query}` : "";
   const mdPath = `/${hfId}.md${query}`;
   const jsonPath = `/${hfId}.json${query}`;
@@ -46,7 +49,7 @@ export function CopyPage({ hfId, labels }) {
 
   async function copyPage() {
     track("copy_page", { action: "copy", hfId });
-    const text = fetch(mdPath).then((r) => {
+    const text = sel?.copyMarkdown ? Promise.resolve().then(sel.copyMarkdown) : fetch(mdPath).then((r) => {
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       return r.text();
     });
@@ -76,14 +79,7 @@ export function CopyPage({ hfId, labels }) {
   // Markdown itself, so the prompt stays short and the recipe stays current.
   async function copyPrompt() {
     track("copy_page", { action: "copy_prompt", hfId });
-    // The URL sits on its own line, so no punctuation is read as part of it.
-    const prompt = [
-      `Deploy ${hfId} with vLLM on this machine, following this recipe${summary ? ` (rendered for ${summary})` : ""}:`,
-      `${window.location.origin}${mdPath}`,
-      "",
-      "Fetch it, check that the GPUs here match that configuration, then run the commands under \"Install\" and \"Serve\". "
-        + "If the hardware differs, change the URL's query string (the recipe lists the options under \"Other configurations\") and fetch it again.",
-    ].join("\n");
+    const prompt = recipeAgentPrompt({ hfId, summary, markdownUrl: window.location.origin + mdPath, pooled: !!sel?.copyMarkdown });
     try {
       await navigator.clipboard.writeText(prompt);
       setPromptCopied(true);
@@ -101,8 +97,9 @@ export function CopyPage({ hfId, labels }) {
         <button
           type="button"
           onClick={copyPage}
-          className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 transition-colors hover:bg-muted/60 ${status === "copied" ? "text-green-600 dark:text-green-400" : ""}`}
-          title="Copy this recipe as Markdown, for the configuration selected below"
+          disabled={disabled}
+          className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 transition-colors hover:bg-muted/60 disabled:opacity-50 ${status === "copied" ? "text-green-600 dark:text-green-400" : ""}`}
+          title={disabled ? "Choose a supported variant to copy this page" : "Copy this recipe as Markdown, for the configuration selected below"}
           aria-label="Copy page"
         >
           {status === "copied" ? <Check size={13} /> : <Copy size={13} />}
@@ -112,6 +109,7 @@ export function CopyPage({ hfId, labels }) {
         <button
           type="button"
           onClick={() => setOpen((o) => !o)}
+          disabled={disabled}
           aria-haspopup="menu"
           aria-expanded={open}
           aria-label="More ways to use this page with AI"
@@ -120,7 +118,7 @@ export function CopyPage({ hfId, labels }) {
           <ChevronDown size={13} className={`transition-transform ${open ? "rotate-180" : ""}`} />
         </button>
       </div>
-      {open && (
+      {open && !disabled && (
         <div role="menu" className="absolute right-0 z-40 mt-1.5 w-64 rounded-xl border border-border bg-card py-1 shadow-xl">
           {summary && (
             <div className="px-3 pt-1.5 pb-2 text-[11px] text-muted-foreground border-b border-border mb-1">

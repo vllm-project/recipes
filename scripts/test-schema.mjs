@@ -57,6 +57,65 @@ test("misspelled keys are rejected", () => {
   assert.ok(errorsFor((r) => { r.features.tool_calling.arg = ["--x"]; }).length);
 });
 
+test("hub is a known variant-level value", () => {
+  assert.deepEqual(errorsFor((r) => { r.variants.default.hub = "modelscope"; }), []);
+  assert.ok(errorsFor((r) => { r.variants.default.hub = "unknown"; }).length);
+  assert.ok(errorsFor((r) => { r.model.hub = "modelscope"; }).length);
+});
+
+test("remove_env takes a list of environment variable names at each override layer", () => {
+  const delta = { remove_env: ["VLLM_SSM_CONV_STATE_LAYOUT", "_MixedCase2"] };
+  const layer = { ...delta, hardware_overrides: { ascend_910b: delta } };
+  assert.deepEqual(errorsFor((r) => {
+    Object.assign(r.variants.default, layer);
+    r.hardware_overrides = layer.hardware_overrides;
+    r.strategy_overrides.pd_cluster = { ...layer, prefill: layer };
+    const point = { label: "Small", ...delta, roles: { decode: { ...delta, instances: [delta] } } };
+    r.presets = { tuned: { ...point, hardware: "h200", strategy: "pd_cluster", points: { small: point } } };
+  }), []);
+  for (const invalid of ["KEY", { KEY: true }, [42], ["1BAD"], ["KEY=value"], [""]]) {
+    const errors = errorsFor((r) => { r.variants.default.hardware_overrides = { ascend_910b: { remove_env: invalid } }; });
+    assert.ok(errors.length, JSON.stringify(invalid));
+  }
+});
+
+test("hardware_overrides accepts remove_env only for exact Huawei profiles", () => {
+  const delta = { remove_env: ["SHARED"] };
+  const profiles = Object.entries(taxonomy.hardware_profiles);
+  const huaweiIds = profiles.filter(([, p]) => p.brand === "Huawei").map(([id]) => id);
+  assert.ok(huaweiIds.includes("ascend_910b"));
+  const otherIds = profiles.filter(([, p]) => p.brand !== "Huawei").map(([id]) => id);
+  const families = ["arch:sm90", "npu", "huawei", "default"];
+  const on = (keys, block) => Object.fromEntries(keys.map((key) => [key, block]));
+  for (const [setOverrides, acceptsFamily] of [
+    [(r, map) => { r.hardware_overrides = map; }, true],
+    [(r, map) => { r.variants.default.hardware_overrides = map; }, true],
+    [(r, map) => { r.strategy_overrides.pd_cluster = { hardware_overrides: map }; }, true],
+    [(r, map) => { r.strategy_overrides.pd_cluster = { prefill: { hardware_overrides: map } }; }, false],
+  ]) {
+    assert.deepEqual(errorsFor((r) => setOverrides(r, on(huaweiIds, delta))), []);
+    const rejected = [...otherIds, ...families];
+    const errors = errorsFor((r) => setOverrides(r, on(rejected, delta)));
+    for (const key of rejected) {
+      assert.ok(errors.some((e) => e.instancePath.endsWith(`/${key}/remove_env`)), key);
+    }
+    const envKeys = acceptsFamily ? rejected : otherIds;
+    assert.deepEqual(errorsFor((r) => setOverrides(r, on(envKeys, { extra_env: { SETTING: 1 } }))), []);
+  }
+});
+
+test("features and modes accept env and reject remove_env at both scopes", () => {
+  const setLayers = (r, delta) => {
+    const layer = { ...delta, hardware_overrides: { ascend_910b: delta } };
+    Object.assign(r.features.tool_calling, layer, { modes: { on: layer } });
+  };
+  assert.deepEqual(errorsFor((r) => setLayers(r, { env: { SETTING: 1 } })), []);
+  const errors = errorsFor((r) => setLayers(r, { remove_env: ["SETTING"] }));
+  for (const path of ["", "/hardware_overrides/ascend_910b", "/modes/on", "/modes/on/hardware_overrides/ascend_910b"]) {
+    assert.ok(errors.some((e) => e.instancePath === `/features/tool_calling${path}` && e.params.additionalProperty === "remove_env"));
+  }
+});
+
 test("vocabulary and status values are checked", () => {
   assert.ok(errorsFor((r) => { r.variants.default.supported_frontends = ["go"]; }).length);
   assert.ok(errorsFor((r) => { r.meta.hardware.h999 = "verified"; }).length);
@@ -64,6 +123,18 @@ test("vocabulary and status values are checked", () => {
   assert.ok(errorsFor((r) => { r.compatible_strategies = ["single_node_tpp"]; }).length);
   assert.ok(errorsFor((r) => { r.hardware_overrides.dgx_spark_gb10 = "verified"; }).length);
   assert.deepEqual(errorsFor((r) => { r.meta.hardware.dgx_spark_gb10 = "supported"; }), []);
+});
+
+test("meta.supported_variants maps exact hardware ids to non-empty lists of distinct variant keys", () => {
+  const errors = (map) => errorsFor((r) => { r.meta.supported_variants = map; });
+  assert.deepEqual(errors({ h200: ["default", "fp8"], ascend_910c: ["default"] }), []);
+  assert.ok(errors({}).length);
+  for (const key of ["h999", "default", "hopper", "nvidia", "arch:sm90", "npu"]) {
+    assert.ok(errors({ [key]: ["default"] }).length, key);
+  }
+  for (const value of ["default", [], [""], [1], ["default", "default"]]) {
+    assert.ok(errors({ h200: value }).length, JSON.stringify(value));
+  }
 });
 
 test("build rejects inconsistent variant feature and frontend references", () => {
@@ -77,7 +148,6 @@ test("build rejects inconsistent variant feature and frontend references", () =>
     const build = (extra, modeVariants) => {
       const r = structuredClone(fixture);
       r.model.default_frontend = "python";
-      r.model.rust_frontend = "unsupported";
       r.features = { reasoning: { description: "Reasoning", modes: { on: { args: ["--reasoning-parser", "example"], variants: modeVariants } } } };
       r.variants.local = { ...r.variants.default, supported_features: [], supported_frontends: ["python"], ...extra };
       fs.writeFileSync(path.join(input, "models/TODO-org/TODO-repo.yaml"), yaml.dump(r));
@@ -88,7 +158,7 @@ test("build rejects inconsistent variant feature and frontend references", () =>
     };
     for (const [extra, field] of [
       [{ supported_features: ["reasonin"] }, "supported_features"],
-      [{ supported_frontends: ["rust"] }, "supported_frontends"],
+      [{ extra_env: { VLLM_USE_RUST_FRONTEND: "1" } }, "extra_env.VLLM_USE_RUST_FRONTEND"],
       [{ default_modes: { reasoning: "on" } }, "default_modes.reasoning"],
     ]) {
       const result = build(extra);
@@ -202,5 +272,32 @@ guide: |
     }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("platform images and exact Docker versions", () => {
+  const set = (r, version) => {
+    r.variants.default.hardware_overrides = { ppu: { docker_image: "example/ppu:tag", install: { docker: { vllm_version: version } } } };
+  };
+  assert.deepEqual(errorsFor((r) => set(r, "0.32.0")), []);
+  assert.ok(errorsFor((r) => set(r, "0.32.0+")).length);
+  assert.ok(errorsFor((r) => { r.variants.default.docker_image = { ppu: "example/ppu:tag" }; }).length);
+  assert.ok(errorsFor((r) => { r.model.docker_image = { ppu: "example/ppu:tag" }; }).length);
+});
+
+test("Docker build versions require an image in the same hardware override", () => {
+  for (const [hardware, inherited] of [["m890", { ppu: { docker_image: "example/ppu:tag" } }], ["vr200", {}]]) {
+    const errors = (docker, image) => errorsFor((r) => {
+      r.variants.default.hardware_overrides = {
+        ...inherited,
+        [hardware]: { install: { docker }, ...(image !== undefined && { docker_image: image }) },
+      };
+    });
+    const docker = { vllm_version: "0.32.0" };
+    assert.ok(errors(docker).some((e) => e.keyword === "required" && e.params.missingProperty === "docker_image"));
+    assert.ok(errors(docker, "").some((e) => e.keyword === "minLength"));
+    assert.deepEqual(errors(docker, "example/platform:tag"), []);
+    assert.deepEqual(errors({ note: "Use the platform image." }), []);
+    assert.deepEqual(errors(false), []);
   }
 });

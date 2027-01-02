@@ -21,6 +21,7 @@ import fs from "fs";
 import path from "path";
 import { execFileSync } from "child_process";
 import { LOCK_FILE, ROOT } from "./lib/content-sources.mjs";
+import { gh } from "./lib/github.mjs";
 
 const SITE = "https://recipes.vllm.ai";
 const MAX_COMMIT_PAGES = 5;
@@ -32,14 +33,6 @@ function headLock() {
   } catch {
     return {};
   }
-}
-
-async function gh(apiPath) {
-  const headers = { Accept: "application/vnd.github+json", "User-Agent": "vllm-recipes-sync" };
-  if (process.env.GITHUB_TOKEN) headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
-  const res = await fetch(`https://api.github.com${apiPath}`, { headers });
-  if (!res.ok) throw new Error(`GitHub API ${apiPath}: ${res.status}`);
-  return res.json();
 }
 
 // Commits in (prev, next] that touched the recipe directory, newest first.
