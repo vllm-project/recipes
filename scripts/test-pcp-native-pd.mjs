@@ -5,6 +5,7 @@ import { loadStrategies } from "../src/lib/strategies.js";
 import { loadTaxonomy } from "../src/lib/taxonomy.js";
 import { renderCommand, resolveSelection } from "../src/lib/recipe-render.js";
 import { selectionMarkdown } from "../src/lib/recipe-markdown.js";
+import { ascendPdRecipe, ascendPdPools } from "./fixtures/ascend-pd.mjs";
 
 const strategies = loadStrategies();
 const taxonomy = loadTaxonomy();
@@ -67,7 +68,7 @@ test("explicit DP on either role restricts router picks while strict rendering c
   }
 });
 
-test("an explicit DP preset on Huawei recovers its Ascend router for incompatible shared links", () => {
+test("an explicit DP preset on Huawei pins its Ascend router for incompatible shared links", () => {
   const r = recipe();
   r.meta = { hardware: { ascend_950dt: "supported" } };
   const preset = r.presets[key];
@@ -77,14 +78,85 @@ test("an explicit DP preset on Huawei recovers its Ascend router for incompatibl
   const query = new URLSearchParams({ hardware: preset.hardware, strategy: "pd_cluster", preset: key });
   const expected = resolveSelection(r, query, strategies, taxonomy).rendering;
   assert.equal(expected.pd_router, "ascend");
-  query.set("pd_router", "dynamo");
-  const { rendering, selection } = resolveSelection(r, query, strategies, taxonomy);
-  assert.deepEqual(rendering, expected);
-  assert.deepEqual(selection.adjusted, [{
-    param: "pd_router", requested: "dynamo", used: "ascend", reason: "incompatible with the selected DP topology",
-  }]);
+  for (const router of ["dynamo", "vllm"]) {
+    query.set("pd_router", router);
+    const { rendering, selection } = resolveSelection(r, query, strategies, taxonomy);
+    assert.deepEqual(rendering, expected);
+    assert.deepEqual(selection.adjusted, [{
+      param: "pd_router", requested: router, used: "ascend",
+      reason: "incompatible with the selected Ascend PD preset",
+    }]);
+  }
+  // Older exported links can carry the previous router's connector. The preset
+  // lock must switch both together and report both adjustments.
   query.set("pd_router", "vllm");
-  assert.equal(resolveSelection(r, query, strategies, taxonomy).rendering.pd_router, "vllm");
+  query.set("pd_connector", "nixl");
+  const fallback = resolveSelection(r, query, strategies, taxonomy);
+  assert.deepEqual(fallback.rendering, expected);
+  assert.deepEqual(fallback.selection.adjusted, [
+    { param: "pd_router", requested: "vllm", used: "ascend", reason: "incompatible with the selected Ascend PD preset" },
+    { param: "pd_connector", requested: "nixl", used: "mooncake_ascend", reason: "incompatible with the selected Ascend PD preset" },
+  ]);
+});
+
+test("a Huawei Ascend PD preset without explicit DP also pins Ascend Router", () => {
+  const r = ascendPdRecipe();
+  const query = new URLSearchParams({ hardware: "ascend_950dt", strategy: "pd_cluster", preset: "ascend_pd" });
+  const expected = resolveSelection(r, query, strategies, taxonomy).rendering;
+  assert.equal(expected.pd_router, "ascend");
+  for (const router of ["vllm", "dynamo", "smg"]) {
+    query.set("pd_router", router);
+    const { rendering, selection } = resolveSelection(r, query, strategies, taxonomy);
+    assert.deepEqual(rendering, expected);
+    assert.deepEqual(selection.adjusted, [{
+      param: "pd_router", requested: router, used: "ascend",
+      reason: "incompatible with the selected Ascend PD preset",
+    }]);
+  }
+  query.set("pd_router", "vllm");
+  query.set("pd_connector", "nixl");
+  const connectorFallback = resolveSelection(r, query, strategies, taxonomy);
+  assert.deepEqual(connectorFallback.rendering, expected);
+  assert.deepEqual(connectorFallback.selection.adjusted.map(({ param, requested, used }) => ({ param, requested, used })), [
+    { param: "pd_router", requested: "vllm", used: "ascend" },
+    { param: "pd_connector", requested: "nixl", used: "mooncake_ascend" },
+  ]);
+  // A Kimi-style preset edits MooncakeConnectorV2 through json_args; keeping
+  // the old NIXL connector used to fail synthesis after the router lock.
+  const kimi = ascendPdRecipe();
+  kimi.presets.ascend_pd.roles.prefill.json_args = {
+    "--kv-transfer-config": { MooncakeConnectorV2: { kv_connector: "MooncakeConnectorV1" } },
+  };
+  kimi.presets.ascend_pd.roles.decode.json_args = {
+    "--kv-transfer-config": { MooncakeConnectorV2: { kv_connector: "MooncakeConnectorV1" } },
+  };
+  const kimiQuery = new URLSearchParams({
+    hardware: "ascend_950dt", strategy: "pd_cluster", preset: "ascend_pd",
+    pd_router: "vllm", pd_connector: "nixl",
+  });
+  const kimiDefault = resolveSelection(kimi, new URLSearchParams({
+    hardware: "ascend_950dt", strategy: "pd_cluster", preset: "ascend_pd",
+  }), strategies, taxonomy).rendering;
+  const kimiResolved = resolveSelection(kimi, kimiQuery, strategies, taxonomy);
+  assert.ok(kimiResolved.rendering);
+  assert.deepEqual(kimiResolved.rendering, kimiDefault);
+  assert.equal(kimiResolved.rendering.pd_connector, "mooncake_ascend");
+  assert.ok(kimiResolved.selection.adjusted.some((a) => a.param === "pd_connector"));
+  // An unconfigured preset keeps its existing no-declaration behavior.
+  r.presets.ascend_pd.select = { pd_router: "ascend" };
+  query.set("pd_connector", "nixl");
+  const undeclared = resolveSelection(r, query, strategies, taxonomy);
+  assert.equal(undeclared.rendering.pd_connector, "nixl");
+  // A point or preset that explicitly switches back to vLLM Router is not pinned.
+  r.presets.ascend_pd.select.pd_router = "vllm";
+  query.set("pd_router", "vllm");
+  const explicit = resolveSelection(r, query, strategies, taxonomy);
+  assert.equal(explicit.rendering.pd_router, "vllm");
+  assert.deepEqual(explicit.selection.adjusted, []);
+  // Direct rendering with the fixture pools still honors the preset declaration.
+  r.presets.ascend_pd.select = { pd_router: "ascend", pd_connector: "mooncake_ascend" };
+  assert.equal(renderCommand(r, "default", "pd_cluster", "ascend_950dt", 1, [], strategies, taxonomy,
+    ascendPdPools(), null, "ascend_pd", undefined, true).pd_router, "ascend");
 });
 
 test("native structured PD uses the topology to select internal and external HTTP endpoints", () => {

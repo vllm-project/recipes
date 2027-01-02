@@ -776,13 +776,13 @@ replica. The second host starts at DP rank 4.
 
 For `pd_cluster`, write the widths in `roles.prefill` and `roles.decode`.
 Set `parallelism: dep` for `dp > 1`. Explicit DP on either role supports
-vLLM Router or, with an Ascend hardware preset that selects it, Ascend Router.
-A shared link requesting an incompatible router returns the supported choice
-in `selection.adjusted`. The node stepper skips counts that cannot run the
-selected layout. If a typed count or a shared link cannot fit a structured
-role, the builder restores that role's configured count and updates the URL.
-Direct Markdown requests list these adjustments, and JSON requests include
-them in `selection.adjusted`.
+vLLM Router unless the active Huawei PD preset selects `pd_router: ascend`,
+which pins the PD Router to Ascend Router. A shared link requesting an
+incompatible router returns the supported choice in `selection.adjusted`.
+The node stepper skips counts that cannot run the selected layout. If a typed
+count or a shared link cannot fit a structured role, the builder restores that
+role's configured count and updates the URL. Direct Markdown requests list
+these adjustments, and JSON requests include them in `selection.adjusted`.
 On one 16-device A3 host, the following
 layout assigns eight devices to each role. Each internal-DP role serves
 one HTTP endpoint, and the connector receives each role's global DP width.
@@ -908,7 +908,14 @@ its selected point) explicitly declares the corresponding choice:
 The preset must match the hardware and variant;
 Baseline or an unrelated preset does not opt in, and URL/API parameters cannot
 bypass this requirement. Select the matching preset in the Presets tab to apply
-its configuration. An overlay can add an opt-in preset such as this
+its configuration. While such a Huawei preset is active, the PD Router is
+pinned to **Ascend Router** and **vLLM Router** is disabled for every PD
+topology (including explicit DP and layouts without explicit DP). The builder
+also disables PD Connector options Ascend Router cannot use (for example NIXL);
+URL/API requests that explicitly pass an incompatible `pd_connector` fall back
+to the active preset's declared connector (typically `mooncake_ascend`) and
+report the change in `selection.adjusted`. An overlay
+can add an opt-in preset such as this
 illustrative MoE topology on eight-device nodes (supply the qualified variant,
 runtime image and verification source for the actual model):
 
@@ -955,11 +962,13 @@ connector. Keep child HTTP ports clear of the supervisor health port (9256 by
 default), and use the Ascend proxy script from the matching runtime. This example
 is not an NPU validation claim.
 
-With explicit `dp`, both Ascend Router and vLLM Router honor the role's
-`data_parallel_lb`. The mode resolves from point → preset → role config →
-router default. Ascend Router defaults to `external` and vLLM Router defaults
-to `internal`. Internal DP exposes one HTTP endpoint for the instance, even
-across multiple hosts. External DP exposes one endpoint per DP rank.
+With explicit `dp`, the active router honors the role's `data_parallel_lb`.
+When the active Huawei preset selects `pd_router: ascend`, only Ascend Router
+is available and vLLM Router is disabled; otherwise vLLM Router is used.
+The mode resolves from point → preset → role config → router default. Ascend
+Router defaults to `external` and vLLM Router defaults to `internal`. Internal
+DP exposes one HTTP endpoint for the instance, even across multiple hosts.
+External DP exposes one endpoint per DP rank.
 
 With inferred DP, only Ascend Router honors this setting for DEP roles.
 It defaults to `external`. A role on one dedicated host may use `internal`

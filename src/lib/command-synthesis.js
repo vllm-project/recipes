@@ -645,12 +645,30 @@ export function fixedPdRoleMode(recipe, role, hwProfile, hwProfileId) {
 }
 
 // The first choice is the fallback for a stale shared link or builder pick.
-// PCP and independent instances pin the router and connector. Plain DP supports the
-// native router when the preset selects the Ascend router.
+// PCP and independent instances pin the router and connector. For Huawei PD
+// presets that explicitly select `pd_router: ascend`, the router is pinned to
+// Ascend Router whether the layout uses explicit DP or not; other explicit-DP
+// layouts support vLLM Router.
 export function pdLayoutRouters(recipe, hwProfile, hwProfileId, select, requiredTransfer) {
   if (requiredTransfer) return [requiredTransfer.router];
+  if (hwProfile?.brand === "Huawei" && select?.pd_router === "ascend") return ["ascend"];
   if (!["prefill", "decode"].some((role) => pdRoleValue(recipe, role, "dp", hwProfile, hwProfileId) != null)) return null;
-  return hwProfile?.brand === "Huawei" && select?.pd_router === "ascend" ? ["ascend", "vllm"] : ["vllm"];
+  return ["vllm"];
+}
+
+/**
+ * When a Huawei Ascend PD preset pins the router to Ascend Router, a connector
+ * requested for the previous router (for example `nixl` from an older shared
+ * link) may be incompatible. Fall back to the preset's declared connector when
+ * that connector works behind Ascend Router on this hardware.
+ */
+export function ascendPresetConnectorFallback(strategy, hwProfile, requested, select) {
+  const connectors = strategy?.connectors || {};
+  const declared = select?.pd_connector;
+  if (!requested || !declared || requested === declared || !connectors[requested]) return null;
+  const requestedUnavailable = pdConnectorUnavailableReason(connectors[requested], hwProfile, "ascend");
+  const declaredUnavailable = pdConnectorUnavailableReason(connectors[declared], hwProfile, "ascend");
+  return requestedUnavailable && !declaredUnavailable ? declared : null;
 }
 
 export const NATIVE_PD_PCP_KV_OFFLOAD_REASON =
