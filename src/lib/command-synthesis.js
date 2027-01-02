@@ -3787,6 +3787,8 @@ function resolveCommandImpl(dcpOut, recipe, variantKey, strategyName, hwProfileI
       pdRouter: dynamo ? "dynamo" : smg ? "smg" : ascend ? "ascend" : "vllm",
       ...(ascend ? { frontendRequired: "python" } : {}),
       ...(smg ? { transport: smgGrpc ? "grpc" : "http" } : {}),
+      // The gRPC gateway parses reasoning itself (the workers' flag is stripped above); clients need to know.
+      ...(smgGrpc && enabledFeatures.includes("reasoning") ? { gatewayArgv: ["--reasoning-parser", grpcConfig.reasoning_parser] } : {}),
       ...(smgGrpc ? {
         workerInstall: `uv pip install ${smg.grpc.packages}`,
         workerDockerSetup: `python3 -m pip install --no-cache-dir ${smg.grpc.packages}`,

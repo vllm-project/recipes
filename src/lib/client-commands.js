@@ -1,4 +1,4 @@
-import { clientUrl, normalizeClientHost, optionValue, renderJsonClient } from "./recipe-clients.js";
+import { clientUrl, exampleMaxTokens, normalizeClientHost, optionValue, renderJsonClient } from "./recipe-clients.js";
 import { shellEnvValue, shellQuote } from "./env-format.js";
 import { substitute } from "./cluster-endpoints.js";
 
@@ -55,7 +55,7 @@ function poolingExample(argv, modelId, conversion) {
   return null;
 }
 
-export function resolveClientCommands({ argv = [], prefillArgv = [], tasks = [], modelId, host: rawHost, port, endpoints, omniTask, client }) {
+export function resolveClientCommands({ argv = [], prefillArgv = [], gatewayArgv = [], tasks = [], modelId, host: rawHost, port, endpoints, omniTask, client }) {
   const host = normalizeClientHost(rawHost);
   const alias = optionValue(argv, "--served-model-name") ?? optionValue(prefillArgv, "--served-model-name");
   const requestModel = substitute(alias || modelId, endpoints);
@@ -106,7 +106,7 @@ export function resolveClientCommands({ argv = [], prefillArgv = [], tasks = [],
   -d '{
     "model": ${JSON.stringify(requestModel).replaceAll("'", "'\\''")},
     "messages": [{"role": "user", "content": "Hello"}],
-    "max_tokens": 32
+    "max_tokens": ${exampleMaxTokens(32, argv, prefillArgv, gatewayArgv)}
   }'`,
     benchCmd: omniTask?.benchmark || `vllm bench serve \\
   ${benchModelArgs} \\

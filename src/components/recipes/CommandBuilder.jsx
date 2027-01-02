@@ -2954,6 +2954,7 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
     client: recipe.client,
     argv: engineArgv ?? result.headArgv ?? result.decode?.argv ?? result.vllm?.argv,
     prefillArgv: result.prefill?.argv,
+    gatewayArgv: result.gatewayArgv,
     endpoints: effectiveEndpoints,
     tasks: recipe.meta?.tasks,
     modelId,

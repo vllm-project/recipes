@@ -127,3 +127,14 @@ test("the layerwise proxy advertises a reachable callback address for live push"
   proxy.args = ["--workers", "2"];
   assert.throws(() => render(), /--workers/);
 });
+
+test("pool clients give a reasoning deployment a larger token budget", () => {
+  const worker = (...extra) => ({ processes: [{ serve_argv: ["vllm", "serve", "test/checkpoint", ...extra] }] });
+  const budget = (prefill, decode) => {
+    const result = { pdLaunch: { proxy: {} }, router: { host: "p0", port: 1999 }, prefill, decode };
+    return Number(/"max_tokens":\s*(\d+)/.exec(poolClients({}, result).verify_command)[1]);
+  };
+  assert.equal(budget(worker(), worker()), 16);
+  assert.equal(budget(worker("--reasoning-parser", "qwen3"), worker()), 1024);
+  assert.equal(budget(worker(), worker("--reasoning-parser=qwen3")), 1024);
+});
