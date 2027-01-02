@@ -12,6 +12,7 @@ import { contentDir } from "../src/lib/content-root.js";
 import { applyOverlay, resolveScope, splitOverlay } from "../src/lib/overlay-merge.js";
 import { BASELINE, applyPresetArgOps, effectivePreset, presetSelect, resolvePresetKey, validatePresets, withPreset } from "../src/lib/recipe-presets.js";
 import { ascendPdPools, ascendPdRecipe } from "./fixtures/ascend-pd.mjs";
+import { placedAscendPdRecipe } from "./fixtures/pd-instance-placement.mjs";
 
 const read = (file) => yaml.load(fs.readFileSync(path.join(contentDir(), file), "utf8"));
 const taxonomy = read("taxonomy.yaml");
@@ -475,6 +476,62 @@ test("PD instance entries accept role deltas and report invalid overrides at the
   ] } } } };
   const errors = validatePresets(r, taxonomy, r.compatible_strategies, [], strategies.pd_cluster.connectors);
   assert.deepEqual(errors, ["presets.ascend_pd.points.tuned.roles.decode.instances[1]: --max-num-seqs is both added and removed"]);
+});
+
+test("PD instance host and devices form an optional pair on presets and points", () => {
+  const { presets } = placedAscendPdRecipe();
+  const { roles, points } = presets.ascend_pd;
+  const validate = new Ajv({ strict: false }).compile(buildRecipeSchema({ taxonomy, strategies }).properties.presets);
+  roles.prefill.instances[0].host = "a3_0";
+  assert.ok(validate(presets));
+  for (const [instance, key, invalid] of [
+    [roles.prefill.instances[0], "host", [undefined, "", "A3", "a-3", "3a", 3]],
+    [points.split.roles.decode.instances[0], "devices", [undefined, [], [1, 1], [-1], [0.5], ["0"], "1,2"]],
+  ]) {
+    const original = instance[key];
+    for (const value of invalid) {
+      instance[key] = value;
+      assert.equal(validate(presets), false, key);
+    }
+    instance[key] = original;
+  }
+});
+
+const placementErrors = (r) => validatePresets(r, taxonomy, r.compatible_strategies, [], strategies.pd_cluster.connectors).join("\n");
+
+test("PD placement requires complete, disjoint single-node assignments", () => {
+  for (const [change, reason] of [
+    [(p) => { delete p.select; }, /pd_connector: mooncake_ascend/],
+    [(p) => { p.shared_node = true; }, /PD placement: .*shared_node/],
+    [(p) => { p.pd_launch = { hosts: ["a3"], proxy: { host: "a3" } }; }, /PD placement: .*pd_launch/],
+    [(p) => { p.roles.prefill.instances[1].devices = [0]; }, /equal device counts/],
+    [(_, d) => { d.nodes = 2; }, /decode.nodes/],
+    [(_, d) => { d.devices = [0, 1]; }, /devices/],
+    [(_, d) => { delete d.instances; }, /decode.instances/],
+    [(_, d) => { d.instances = [{}]; }, /decode.instances\[0\].host/],
+    [(_, d) => { d.instances[0].devices = [14, 16]; }, /device ID 16/],
+  ]) {
+    const recipe = placedAscendPdRecipe();
+    const preset = recipe.presets.ascend_pd;
+    delete preset.points;
+    change(preset, preset.roles.decode);
+    assert.match(placementErrors(recipe), reason);
+  }
+});
+
+test("PD points resize TP per instance and check assignments against inherited roles", () => {
+  const recipe = placedAscendPdRecipe();
+  const p = recipe.presets.ascend_pd;
+  p.points.shared = { label: "Equal halves", shared_node: true };
+  assert.equal(placementErrors(recipe), "");
+  const { prefill, decode } = effectivePreset(p, "split").roles;
+  assert.equal(prefill.tp, 2);
+  assert.equal(decode.tp, undefined); // TP2 no longer applies to four devices.
+  assert.equal(effectivePreset(p, "shared").roles.prefill.instances, undefined);
+  p.points.split.select = { pd_router: "vllm" };
+  assert.match(placementErrors(recipe), /points.split.*pd_router: ascend/);
+  p.points.split = { label: "One prefill", roles: { prefill: { instances: [{ host: "a3", devices: [14, 15] }] } } };
+  assert.match(placementErrors(recipe), /points.split.*device 14.*prefill.*decode/);
 });
 
 test("invalid PD instance lists return a field error from validation and rendering", () => {

@@ -18,6 +18,50 @@ const layoutEnv = new Set([
 const connectorLayout = new Set(["kv_connector", "kv_role", "engine_id"]);
 const peerLayout = new Set(["tp_size", "dp_size", "pp_size", "pcp_size", "dcp_size", "pp_layer_partition"]);
 const object = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+const pdRoles = ["prefill", "decode"];
+
+export const pdHostVariable = (host) => "HOST_" + host.toUpperCase();
+
+export function hasInstancePlacement(roles) {
+  return pdRoles.some((role) => roles?.[role]?.instances?.some((i) => i.host != null || i.devices != null));
+}
+
+// Check both effective roles together, including instances inherited by a point.
+export function validateInstancePlacement(preset, hardware) {
+  if (!hasInstancePlacement(preset?.roles)) return null;
+  const fail = (message) => { throw new RangeError("PD placement: " + message); };
+  const { roles, select } = preset;
+  const { router, connector } = pdInstanceTransfer(roles);
+  if (hardware.brand !== "Huawei" || select?.pd_router !== router || select?.pd_connector !== connector) {
+    fail(`requires Huawei hardware, pd_router: ${router} and pd_connector: ${connector}`);
+  }
+  if (preset.shared_node || preset.pd_launch) fail("instances with host and devices cannot use shared_node or pd_launch.");
+
+  const hosts = new Set();
+  const assigned = new Map();
+  let instanceCount = 0;
+  for (const role of pdRoles) {
+    const cfg = roles[role];
+    if (!cfg?.instances?.length) fail(`${role}.instances must list every instance, including a single worker.`);
+    if (cfg.devices) fail(`set devices on each ${role} instance, not on the role.`);
+    if ((cfg.nodes ?? 1) !== 1) fail(`${role}.nodes must be 1 for an instance with a host.`);
+    instanceCount += cfg.instances.length;
+    for (const [index, { host, devices }] of cfg.instances.entries()) {
+      const label = `${role}.instances[${index}]`;
+      if (!host || !/^[a-z][a-z0-9_]*$/.test(host)) fail(`${label}.host must be a lowercase host ID starting with a letter.`);
+      if (!devices?.length) fail(`${host} ${label}.devices must be a non-empty list.`);
+      if (devices.length !== cfg.instances[0].devices.length) fail(`${host} ${label}: instances of the same role must have equal device counts.`);
+      hosts.add(host);
+      for (const id of devices) {
+        const key = `${host}:${id}`;
+        if (!Number.isInteger(id) || id < 0 || id >= hardware.gpu_count) fail(`${host} ${label}: invalid device ID ${id}.`);
+        if (assigned.has(key)) fail(`${host}: device ${id} overlaps between ${assigned.get(key)} and ${label}.`);
+        assigned.set(key, label);
+      }
+    }
+  }
+  return { hosts: [...hosts], instanceCount, deviceCount: assigned.size };
+}
 
 function connectorEditErrors(edit, path) {
   if (!object(edit)) return [`${path}: expected a connector edit object`];
@@ -51,8 +95,9 @@ export function validatePdInstanceDelta(delta) {
   }
   const restricted = (token) => {
     const key = String(token).split(/[.=]/, 1)[0].replaceAll("_", "-");
-    // A DP RPC port can differ per independent group. Its address and ranks cannot.
-    return layoutFlags.has(key) || (/^--(?:no-)?data-parallel-/.test(key) && key !== "--data-parallel-rpc-port");
+    // Independent local groups can bind their own control ports.
+    const port = key === "--data-parallel-rpc-port" || (delta.host != null && key === "--data-parallel-supervisor-port");
+    return layoutFlags.has(key) || (/^--(?:no-)?data-parallel-/.test(key) && !port);
   };
   const topologyEnv = (key) => layoutEnv.has(key) || /^VLLM_DP_/.test(key);
   for (const field of ["args", "remove_args", "remove_env"]) {
@@ -82,20 +127,26 @@ export function validatePdInstanceDelta(delta) {
 // A flat physical host index preserves the existing endpoint variables even
 // when a role contains several separately ranked vLLM instances.
 export function pdNodeHost(role, meta, node) {
+  if (meta?.host) return "$" + pdHostVariable(meta.host);
   const offset = meta?.currentInstance ? meta.currentInstance * meta.nodes : 0;
   return `$${role.toUpperCase()}_NODE_${offset + node + 1}`;
 }
 
 // Only the current role's NODE_1 is relative to the instance. Retain braces
 // so concatenations such as `${DECODE_NODE_1}suffix` expand the right name.
-const roleHostRefs = {
-  prefill: /\$PREFILL_NODE_1(?![A-Za-z0-9_])|\$\{PREFILL_NODE_1\}/g,
-  decode: /\$DECODE_NODE_1(?![A-Za-z0-9_])|\$\{DECODE_NODE_1\}/g,
-};
+const roleHostRefs = /\$(?:\{((?:PREFILL|DECODE)_NODE_\d+)\}|((?:PREFILL|DECODE)_NODE_\d+)\b)/g;
 
-export function pdInstanceHostValue(value, role, host) {
+export function pdInstanceHostValue(value, role, host, roles) {
   if (typeof value !== "string" || !value.includes("$")) return value;
-  return value.replace(roleHostRefs[role], (ref) => ref[1] === "{" ? "${" + host.slice(1) + "}" : host);
+  return value.replace(roleHostRefs, (ref, braced, bare) => {
+    const key = braced || bare;
+    const [lane, , n] = key.toLowerCase().split("_");
+    if (lane === role && n === "1") return ref.replace(key, host.slice(1));
+    if (!roles) return ref;
+    const instance = roles[lane].instances[Number(n) - 1];
+    if (!instance) throw new RangeError(`PD ${role}: unknown instance host ${ref}.`);
+    return ref.replace(key, pdHostVariable(instance.host));
+  });
 }
 
 export function setPdInstanceEngineId(config, role, meta) {
@@ -142,6 +193,11 @@ export function recordPdInstanceTransfer(config, role, meta, peers, engineIds) {
   if (engineId != null) {
     if (engineIds.has(engineId)) fail(`duplicate engine_id "${engineId}" also used by ${engineIds.get(engineId)}.`);
     engineIds.set(engineId, location);
+  }
+  // V2 push and pull reverse the listening side. The proxy can route to
+  // any worker, so mixing them in a placement is not a compatible pairing.
+  if (meta.host && transfer.kv_connector === "MooncakeConnectorV2" && transfer.kv_connector_extra_config?.use_layerwise) {
+    return "MooncakeConnectorV2 (push)";
   }
   return transfer.kv_connector;
 }

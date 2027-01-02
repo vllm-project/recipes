@@ -86,6 +86,10 @@ For a role declaring independent instances,
 \`instances[].node_commands[]\` contains all launches for that role, while role-level \`node_commands[]\`
 contains the selected instance's launches.
 
+For Ascend PD with explicit placement, \`node_count\` counts distinct worker hosts.
+\`pd_placement\` lists \`hosts\`, \`instance_count\` and \`device_count\`. Each role's
+\`instances[]\` includes the assigned \`host\` and ordered local \`devices\`.
+
 ## Static files
 
 Built with the site; cheap to fetch in bulk.

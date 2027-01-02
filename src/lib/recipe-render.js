@@ -9,7 +9,7 @@ import { BASELINE, effectivePreset, isAscendPoolOption, matchingPoolPresets, pre
 import { ADVANCED_OPTIONS } from "./advanced-options.js";
 import { pdInstanceIndex, SELECTION_PARAMS } from "./selection-params.js";
 import { selectPdDecode } from "./pd-decode-selection.js";
-import { pdInstanceTransfer } from "./pd-instances.js";
+import { hasInstancePlacement, pdInstanceTransfer } from "./pd-instances.js";
 import { poolClients, renderRecipeClients } from "./recipe-clients.js";
 import { AscendMountConflictError } from "./ascend-docker.js";
 import { attachPoolContainers } from "./ascend-pool-launch.js";
@@ -176,7 +176,7 @@ export function pickPdNodes(hwProfile, variant, baseRecipe, strategies, hwId, pr
   // The pd_cluster preset this rendering bakes in may own the pools' topology.
   const presetKey = resolvePresetKey(baseRecipe, hwId, "pd_cluster", presetPick, variantKey);
   const eff = effectivePdPreset(baseRecipe.presets?.[presetKey], pointPick, baseRecipe, strategies?.pd_cluster, hwProfile, hwId);
-  if (eff?.shared_node) return { prefill: 1, decode: 1 };
+  if (eff?.shared_node || hasInstancePlacement(eff?.roles)) return { prefill: 1, decode: 1 };
   const recipe = withPreset(baseRecipe, presetKey, hwId, "pd_cluster", { variantKey, effectivePreset: eff });
   // Preserve the authored node counts for fixed layouts and explicit pipeline parallelism.
   const roles = ["prefill", "decode"];
@@ -310,7 +310,7 @@ export function renderCommand(recipe, variantKey, strategy, hwId, nodeCount, fea
     applied.unavailableKvOffload = applied.kvOffload;
     applied.kvOffload = null;
   }
-  if (result.sharedNode) applied.nodeCount = 1;
+  if (result.sharedNode || result.pdPlacement) applied.nodeCount = result.nodeCount;
   else if (result.prefill?.instanceCount || result.decode?.instanceCount) {
     applied.nodeCount = result.prefill.nodes * (result.prefill.instanceCount ?? 1) + result.decode.nodes * (result.decode.instanceCount ?? 1);
   }
@@ -425,14 +425,14 @@ export function renderCommand(recipe, variantKey, strategy, hwId, nodeCount, fea
     const renderRole = (role) => {
       const current = result[role];
       // Layout/control state stays internal; this is the published contract.
-      const fields = ["nodes", "parallelism", "devices", "tp", "pp", "dpLocal", "dpSize", "poolGpus", "currentNode", "startRank"];
+      const fields = ["nodes", "parallelism", "devices", "tp", "pp", "dpLocal", "dpSize", "poolGpus", "currentNode", "startRank", "host"];
       if (result.prefill.pcp > 1) fields.push("pcp");
       const meta = Object.fromEntries(fields.filter((k) => current[k] !== undefined).map((k) => [k, current[k]]));
       if (current.instanceTopology) meta.instance_topology = current.instanceTopology;
       const raw = pdNodes?.[role];
       const selection = typeof raw === "number" ? { nodes: raw } : (raw || {});
       const renderInstance = (instance_index) => {
-        let engineId;
+        let head;
         const node_commands = Array.from({ length: Math.max(1, current.nodes) }, (_, rank) => {
           let node = current;
           if (rank !== current.currentNode || instance_index !== (current.currentInstance ?? 0)) {
@@ -441,10 +441,15 @@ export function renderCommand(recipe, variantKey, strategy, hwId, nodeCount, fea
               [role]: { ...selection, nodes: current.nodes, parallelism: current.parallelism, rank },
             })[role];
           }
-          if (rank === 0) engineId = node.engineId;
+          if (rank === 0) head = node;
           return { node_rank: rank, ...renderNode(role, node) };
         });
-        return { instance_index, ...(engineId != null && { engine_id: engineId }), node_commands };
+        return {
+          instance_index,
+          ...(head.engineId != null && { engine_id: head.engineId }),
+          ...(result.pdPlacement && { host: head.host, devices: head.devices }),
+          node_commands,
+        };
       };
       if (current.instanceCount) {
         const instances = Array.from({ length: current.instanceCount }, (_, index) => renderInstance(index));
@@ -463,6 +468,11 @@ export function renderCommand(recipe, variantKey, strategy, hwId, nodeCount, fea
     return {
       ...base,
       ...(result.sharedNode && { shared_node: true }),
+      ...(result.pdPlacement && { pd_placement: {
+        hosts: result.pdPlacement.hosts,
+        instance_count: result.pdPlacement.instanceCount,
+        device_count: result.pdPlacement.deviceCount,
+      } }),
       pd_router: result.pdRouter ?? (result.orchestrator === "vllm-router" ? "vllm" : result.orchestrator),
       pd_connector: result.kvConnector?.selected ?? null,
       // Launch steps around the pools, in order: a composed Mooncake store
@@ -965,11 +975,14 @@ export function resolveSelection(recipe, query, strategies, taxonomy, { poolInpu
       fixedRoleModes = Object.fromEntries(["prefill", "decode"].map((r) => [r, fixedPdRoleMode(pdRecipe, r, hwProfile, hwId)]));
     }
     const poolModes = pdPoolModes(recipe);
+    const placed = hasInstancePlacement(eff?.roles);
     const role = (r) => {
+      const instance = pdInstanceIndex(get(`${r}_instance`), eff?.roles?.[r]?.instances?.length);
+      const defPar = pdRoleParallelism(pdRecipe, strategies.pd_cluster, r, hwProfile, hwId);
+      if (placed) return { nodes: 1, rank: 0, parallelism: defPar, instance };
       const devices = eff?.roles?.[r]?.devices;
       const devicesPerNode = sharedNode ? perNode / 2 : devices?.length ?? perNode;
       const available = poolModes.filter((m) => isStrategyReachable(recipe, m, sharedNode ? "single_node" : "multi_node", devicesPerNode, hwId));
-      const defPar = pdRoleParallelism(pdRecipe, strategies.pd_cluster, r, hwProfile, hwId);
       const reqPar = get(`${r}_mode`);
       const par0 = reqPar && poolModes.includes(reqPar) ? reqPar : (poolModes.includes(defPar) ? defPar : poolModes[0]);
       const fallback = (sharedNode || selectedDeviceRoles.length) && available.includes(defPar) ? defPar : (available[0] || "tp");
@@ -982,8 +995,6 @@ export function resolveSelection(recipe, query, strategies, taxonomy, { poolInpu
         decodeOptions = { modes: fixedRoleModes.decode ? [fixedRoleModes.decode] : available, defaultMode: defPar, nodesFor };
       }
       const rank = parseIntParam(get(`${r}_rank`));
-      const count = eff?.roles?.[r]?.instances?.length;
-      const instance = pdInstanceIndex(get(`${r}_instance`), count);
       return { nodes: nodesFor(parallelism), rank: !sharedNode && rank != null && rank >= 0 ? rank : 0, parallelism,
         ...(instance !== undefined && { instance }) };
     };
@@ -1055,21 +1066,21 @@ export function resolveSelection(recipe, query, strategies, taxonomy, { poolInpu
     note(`${role}_instance`, get(`${role}_instance`), instance,
       !pdNodes ? "only available with `strategy=pd_cluster`"
         : instance == null ? `only available when the preset declares ${role} instances` : "outside the preset's instance list");
-    if (pdNodes && !sharedNode && !rendering?.pd_launch && group?.currentNode != null) {
+    if (pdNodes && !sharedNode && !rendering?.pd_launch && !rendering?.pd_placement && group?.currentNode != null) {
       pdNodes[role].rank = group.currentNode;
       note(`${role}_rank`, get(`${role}_rank`), group.currentNode,
         applied.restoredNodes?.[role] ? "outside the restored node count"
           : group.instances ? "outside the selected instance's node ranks" : `outside the ${role} pool's node ranks`);
     }
   }
-  if (sharedNode) {
-    const reason = "incompatible with the preset's single shared node";
-    note("nodes", get("nodes"), 1, reason);
+  if (sharedNode || rendering?.pd_placement) {
+    const reason = sharedNode ? "incompatible with the preset's single shared node" : "incompatible with the preset's instance placement";
+    note("nodes", get("nodes"), applied.nodeCount, reason);
     for (const role of ["prefill", "decode"]) {
       note(`${role}_nodes`, get(`${role}_nodes`), 1, reason);
       note(`${role}_rank`, get(`${role}_rank`), 0, reason);
       if (role !== "decode" || !applied.decodeModeReason) {
-        note(`${role}_mode`, get(`${role}_mode`), pdNodes[role].parallelism, "not supported by the selected shared-node layout");
+        note(`${role}_mode`, get(`${role}_mode`), pdNodes[role].parallelism, sharedNode ? "not supported by the selected shared-node layout" : reason);
       }
     }
   } else if (pdNodes && !rendering?.pd_launch) {

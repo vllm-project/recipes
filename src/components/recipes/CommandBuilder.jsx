@@ -16,7 +16,7 @@ import { envToExports } from "@/lib/env-format";
 import { resolveOmniTasks, resolveOmniTaskForHardware } from "@/lib/omni-tasks";
 import { effectivePreset, isAscendPoolOption, matchingPoolPresets, matchingPresets, poolPresetForSelection, presetPoints, presetSelect, resolvePresetKey, strategySelectionUpdate, withPreset } from "@/lib/recipe-presets";
 import { applyBuilderQueryUpdates, pdInstanceIndex } from "@/lib/selection-params";
-import { pdInstanceTransfer, pdNodeHost } from "@/lib/pd-instances";
+import { hasInstancePlacement, pdInstanceTransfer, pdNodeHost } from "@/lib/pd-instances";
 import { presetNodeHint, requestedPoolPreset, resolveLinkedSelection, resolveSelection } from "@/lib/recipe-render";
 import { copySelectionMarkdown, selectionUrls } from "@/lib/recipe-markdown";
 import { poolClients, resolveClientModelId, resolveClientTarget } from "@/lib/recipe-clients";
@@ -1184,6 +1184,7 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
   const pcpDeployment = activeServingStrategy === "pd_cluster" && !activePoolPreset ? pdPcpDeployment(pdRecipe, hwProfile, hwId, pdSelect) : null;
   const instanceTransfer = useMemo(() => activeServingStrategy === "pd_cluster" && !activePoolPreset ? pdInstanceTransfer(pdPreset?.roles) : null,
     [activeServingStrategy, activePoolPreset, pdPreset]);
+  const placedInstances = hasInstancePlacement(servingPreset?.roles);
   const requiredTransfer = activePoolPreset?.pd_launch
     ? { router: activePoolPreset.select.pd_router, connector: activePoolPreset.select.pd_connector }
     : pcpDeployment ?? instanceTransfer;
@@ -1393,7 +1394,7 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
       decode: fixedDecodeMode ? [fixedDecodeMode] : supported(decodePerNode) };
   }, [pdModes, recipe, prefillPerNode, decodePerNode, hwId, sharedNode, fixedPrefillMode, fixedDecodeMode]);
   const prefillModes = pcpDeployment?.prefillMode ? [pcpDeployment.prefillMode] : pdAvailableModes.prefill;
-  const pickPoolMode = (requested, modes, fallback) => modes.includes(requested) ? requested
+  const pickPoolMode = (requested, modes, fallback) => placedInstances ? fallback : modes.includes(requested) ? requested
     : hasDeviceSelection && modes.includes(fallback) ? fallback : (modes[0] || "tp");
   const effPdPrefillPar = pickPoolMode(pdPrefillPar, prefillModes, pdDefaultPar.prefill);
   const requestedDecodeMode = pickPoolMode(pdDecodePar, pdAvailableModes.decode, pdDefaultPar.decode);
@@ -1422,7 +1423,7 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
         }
         : null;
       try {
-        const options = pdNodes && pcpDeployment?.router === "ascend" ? {
+        const options = pdNodes && !placedInstances && pcpDeployment?.router === "ascend" ? {
           modes: pdAvailableModes.decode, defaultMode: pdDefaultPar.decode, listModes: true,
           nodesFor: (mode) => sharedNode ? 1 : Math.max(pdDecodeNodes, nodesNeededFor(mode, decodePerNode)),
         } : null;
@@ -1449,7 +1450,7 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
     },
     [renderPools, recipe, variant, activeStrategy, hwId, strategies, nodeCount, requestedPrefillNodes, requestedDecodeNodes,
       requestedPrefillRank, requestedDecodeRank, pdPrefillInstance, pdDecodeInstance, effPdPrefillPar, requestedDecodeMode, workerRouter, pcpDeployment?.router,
-      pdAvailableModes, pdDefaultPar.decode, pdDecodeNodes, nodesNeededFor, decodePerNode, sharedNode,
+      pdAvailableModes, pdDefaultPar.decode, pdDecodeNodes, nodesNeededFor, decodePerNode, sharedNode, placedInstances,
       servingPresetKey, servingPreset, rawPreset]
   );
   const { result } = selection;
@@ -1464,6 +1465,8 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
   const prefillTotalNodes = effPdPrefillNodes * (result.prefill?.instanceCount ?? 1);
   const decodeTotalNodes = effPdDecodeNodes * (result.decode?.instanceCount ?? 1);
   const pdTotalNodes = sharedNode ? 1 : prefillTotalNodes + decodeTotalNodes;
+  const placementSummary = result.pdPlacement && `${result.nodeCount} host${result.nodeCount === 1 ? "" : "s"}`
+    + ` · ${result.pdPlacement.instanceCount} instances · ${result.pdPlacement.deviceCount} NPUs`;
   const sharePrefillRank = result.pdLaunch || result.prefill?.instanceCount ? result.prefill.currentNode : effPdPrefillRank;
   const shareDecodeRank = result.pdLaunch || result.decode?.instanceCount ? result.decode.currentNode : effPdDecodeRank;
 
@@ -1520,16 +1523,16 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
     }
     if (!result.pdLaunch && dcpSize != null) q.set("dcp", String(dcpSize));
     if (activeStrategy === "pd_cluster") {
-      if (!result.pdLaunch) {
+      if (!result.pdLaunch && !placedInstances) {
         // Larger authored defaults or hardware floors restore from the preset;
         // serializing them as user input would subject them to the URL limit.
         if (effPdPrefillNodes <= MAX_NODES) q.set("prefill_nodes", String(effPdPrefillNodes));
         if (effPdDecodeNodes <= MAX_NODES) q.set("decode_nodes", String(effPdDecodeNodes));
         q.set("prefill_mode", effPdPrefillPar);
         q.set("decode_mode", effPdDecodePar);
-        if (pdPrefillInstance > 0) q.set("prefill_instance", String(pdPrefillInstance));
-        if (pdDecodeInstance > 0) q.set("decode_instance", String(pdDecodeInstance));
       }
+      if (pdPrefillInstance > 0) q.set("prefill_instance", String(pdPrefillInstance));
+      if (pdDecodeInstance > 0) q.set("decode_instance", String(pdDecodeInstance));
       if (sharePrefillRank > 0) q.set("prefill_rank", String(sharePrefillRank));
       if (shareDecodeRank > 0) q.set("decode_rank", String(shareDecodeRank));
       q.set("pd_router", workerRouter === "ascend" ? result.pdRouter || "vllm" : workerRouter);
@@ -1542,7 +1545,7 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
       q.set("nodes", String(nodeCount));
     }
     return q.toString();
-  }, [recipe, hwId, variant, currentVariant, omniTask, activeStrategy, effectiveFeatures, featureModes, advanced, effectiveFrontend, result.frontendRequired, result.pdRouter, result.pdLaunch, result.kvConnector?.selected, result.deploymentError, hasDeviceSelection, instanceTransfer, selectedPreset, selectedPoint, activeKvOffload, kvInstances, kvInstanceIdx, dcpSize, effPdPrefillNodes, effPdDecodeNodes, effPdPrefillPar, effPdDecodePar, sharePrefillRank, shareDecodeRank, pdPrefillInstance, pdDecodeInstance, workerRouter, workerConnector, pdTransport, nodeCount]);
+  }, [recipe, hwId, variant, currentVariant, omniTask, activeStrategy, effectiveFeatures, featureModes, advanced, effectiveFrontend, result.frontendRequired, result.pdRouter, result.pdLaunch, result.kvConnector?.selected, result.deploymentError, hasDeviceSelection, instanceTransfer, placedInstances, selectedPreset, selectedPoint, activeKvOffload, kvInstances, kvInstanceIdx, dcpSize, effPdPrefillNodes, effPdDecodeNodes, effPdPrefillPar, effPdDecodePar, sharePrefillRank, shareDecodeRank, pdPrefillInstance, pdDecodeInstance, workerRouter, workerConnector, pdTransport, nodeCount]);
   useEffect(() => {
     const copyMarkdown = poolLayout ? () => {
       const query = new URLSearchParams(shareQuery);
@@ -1624,6 +1627,13 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
     const updates = {};
     const reasons = {};
     const query = new URLSearchParams(pendingQs.current ?? searchParams.toString());
+    // Fixed placements only expose the instance index in share links.
+    if (placedInstances) {
+      const fixed = new URLSearchParams(shareQuery);
+      for (const [key, value] of query) {
+        if (/^(prefill|decode)_(nodes|rank|mode|instance)$/.test(key) && fixed.get(key) !== value) updates[key] = fixed.get(key);
+      }
+    }
     for (const role of Object.keys(selection.restored ?? {})) {
       const { nodes, rank } = selection.pools[role];
       const prefill = role === "prefill";
@@ -1639,12 +1649,12 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
       }
     }
     if (Object.keys(updates).length) {
-      setNodeRestore({ query: shareQuery, reasons });
+      if (!placedInstances) setNodeRestore({ query: shareQuery, reasons });
       syncUrl(updates);
     } else if (nodeRestore && nodeRestore.query !== shareQuery) {
       setNodeRestore(null);
     }
-  }, [selection, searchParams, shareQuery, syncUrl, nodeRestore]);
+  }, [selection, searchParams, shareQuery, syncUrl, nodeRestore, placedInstances]);
   const restoreReasons = nodeRestore?.query === shareQuery ? nodeRestore.reasons : selection.restored;
 
   // ── Handlers ──
@@ -2355,7 +2365,7 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
     if (result.workerCommand) texts.push(result.workerCommand);
     if (result.prefill?.command) texts.push(result.prefill.command);
     if (result.decode?.command) texts.push(result.decode.command);
-    if (result.prefill?.instanceCount || result.decode?.instanceCount) {
+    if (!result.pdPlacement && (result.prefill?.instanceCount || result.decode?.instanceCount)) {
       for (const role of ["prefill", "decode"]) {
         const { nodes, instanceCount = 1 } = result[role];
         for (let currentInstance = 0; currentInstance < instanceCount; currentInstance++) {
@@ -2566,7 +2576,8 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
   const tpuHwPart = nodeCount > 1 && chipsPerNode
     ? `${nodeCount * chipsPerNode}x ${hwDisplay} (${nodeCount} nodes, ${nodeCount * (hwProfile.gpu_count || 8)} devices)`
     : null;
-  const hwPart = sharedNode ? hwDisplay : pdHasInstances ? `${pdTotalNodes}× ${hwDisplay}` : tpuHwPart || (kvTotalNodes
+  const hwPart = placementSummary ? `${hwDisplay} · ${placementSummary}`
+    : sharedNode ? hwDisplay : pdHasInstances ? `${pdTotalNodes}× ${hwDisplay}` : tpuHwPart || (kvTotalNodes
     ? (kvTotalNodes > 1 ? `${kvTotalNodes}× ${hwDisplay}` : hwDisplay)
     : nodeCount > 1 ? `${nodeCount}× ${hwDisplay}` : hwDisplay);
   // The serving strategy always names the parallelism — under Mooncake the
@@ -3849,7 +3860,24 @@ function Builder({ recipe, strategies, taxonomy, initial, searchParams, contextN
           )}
 
           {/* Nodes — two number inputs for PD (one per pool), pills otherwise */}
-          {activeStrategy === "pd_cluster" ? (
+          {placedInstances ? result.pdPlacement && (
+            <ConfigRow label="Placement" hint="Each instance runs on the listed host and local devices. Set one address per host in Env.">
+              <div className="space-y-1.5 text-xs tabular-nums">
+                <p className="font-medium">{placementSummary}</p>
+                {["prefill", "decode"].map((role) => (
+                  <div key={role} className="flex flex-wrap gap-x-3 gap-y-1">
+                    <span className="w-12 capitalize">{role}</span>
+                    {pdPreset.roles[role].instances.map(({ host, devices }, index) => (
+                      <span key={index} className="text-muted-foreground">
+                        {index + 1} · <code>{host}</code> · {deviceRange(devices)}
+                      </span>
+                    ))}
+                  </div>
+                ))}
+                {hasDcp && <div className="flex items-center gap-2">DCP {dcpPills}</div>}
+              </div>
+            </ConfigRow>
+          ) : activeStrategy === "pd_cluster" ? (
             <ConfigRow
               label={pdHasInstances ? "Nodes / Instance" : "Nodes"}
               hint={result.pdLaunch ? "The selected preset defines the hosts and devices for each role."
@@ -4200,6 +4228,7 @@ function EndpointInput({ label, hint, name, value, defaultValue, onChange }) {
 
 // Sensible per-placeholder placeholder hints (shown when the field is empty).
 function endpointHintFor(name) {
+  if (name.startsWith("HOST_")) return "host";
   if (name.endsWith("_DP_RPC_PORT")) return "12345";
   if (name.endsWith("_PORT")) return "port";
   if (name === "PD_WORKER_HOST" || /^(?:PREFILL|DECODE)_NODE_\d+$/.test(name)) return "host";
@@ -5104,6 +5133,7 @@ function PdClusterBlock({ result, verifyCmd, benchCmd, statusHeader, onRankChang
     setTab(firstTab);
   }, [firstTab, isDynamo, isSmg]);
   const active = tabs.find((t) => t.id === tab) || tabs[0];
+  const singlePlacedInstance = result.pdPlacement && active.meta?.instanceCount === 1;
   const stageNode = active.nodes?.find((node) => node.host === active.meta.host) || active.nodes?.[0];
   const processes = stageNode?.processes;
   const worker = processes?.find((p) => p.id === processId) || processes?.[0];
@@ -5163,20 +5193,23 @@ function PdClusterBlock({ result, verifyCmd, benchCmd, statusHeader, onRankChang
       )}
       {!layout && !active.isRouter && active.meta && (
         <div className="px-4 pt-3 text-[11px] text-[var(--command-fg)]/55 font-mono leading-snug">
-          # {result.sharedNode
+          # {result.pdPlacement
+            ? `Host ${active.meta.host} · ${deviceUnit} ${deviceRange(active.meta.devices)}`
+            : result.sharedNode
             ? `Shared node · ${deviceRange(active.meta.devices)} · ${active.meta.parallelism.toUpperCase()}`
             : active.meta.nodes === 0
             ? `Co-located half-node · ${active.meta.poolGpus} ${deviceUnit} · ${active.meta.parallelism.toUpperCase()}`
             : `${active.meta.nodes} node${active.meta.nodes === 1 ? "" : "s"} × ${(active.meta.poolGpus / Math.max(1, active.meta.nodes))} ${deviceUnit} = ${active.meta.poolGpus} ${deviceUnit} · ${active.meta.parallelism.toUpperCase()}`}
-          {!result.sharedNode && active.meta.devices && ` · ${deviceRange(active.meta.devices)} per node`}
+          {!result.sharedNode && !result.pdPlacement && active.meta.devices && ` · ${deviceRange(active.meta.devices)} per node`}
           {active.meta.instanceTopology ? ` · ${formatInstanceTopology(active.meta.instanceTopology)}`
             : ` · TP=${active.meta.tp}${active.meta.pp > 1 ? ` · PP=${active.meta.pp}` : ""}${result.prefill.pcp > 1 ? ` · PCP=${active.meta.pcp}` : ""}`}
+          {singlePlacedInstance && ` · engine_id ${active.meta.engineId}`}
           {!active.meta.instanceTopology && active.meta.parallelism === "dep" && (active.meta.devices || active.meta.nodes > 1 || result.prefill.pcp > 1) && (
-            <> {" · DP="}{active.meta.dpSize}{" (dp_local="}{active.meta.dpLocal}{", one vllm serve per node)"}</>
+            <> {" · DP="}{active.meta.dpSize}{" (dp_local="}{active.meta.dpLocal}{result.pdPlacement ? ")" : ", one vllm serve per node)"}</>
           )}
         </div>
       )}
-      {active.meta?.instanceCount && (
+      {active.meta?.instanceCount && !singlePlacedInstance && (
         <label className="px-4 pt-2 flex items-center gap-2 text-[11px] text-[var(--command-fg)]/70">
           Instance
           <select
